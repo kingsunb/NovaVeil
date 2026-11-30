@@ -24,7 +24,7 @@ func officialPrefix(t *testing.T, lane string) string {
 
 func TestEnsureOfficialOpencodeSystemInjectsWhenMissing(t *testing.T) {
 	body := []byte(`{"model":"m1","messages":[{"role":"user","content":"hi"}]}`)
-	out, changed := ensureOfficialOpencodeSystem(body, "v1", "m1")
+	out, changed := ensureOfficialOpencodeSystem(body, "v1", "m1", model.PromptEnvironment{})
 	if !changed {
 		t.Fatal("expected injection")
 	}
@@ -49,7 +49,7 @@ func TestEnsureOfficialOpencodeSystemInjectsWhenMissing(t *testing.T) {
 
 func TestEnsureOfficialOpencodeSystemMergesClientSystem(t *testing.T) {
 	body := []byte(`{"model":"m1","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}]}`)
-	out, changed := ensureOfficialOpencodeSystem(body, "v2", "m1")
+	out, changed := ensureOfficialOpencodeSystem(body, "v2", "m1", model.PromptEnvironment{})
 	if !changed {
 		t.Fatal("expected merge")
 	}
@@ -68,8 +68,8 @@ func TestEnsureOfficialOpencodeSystemMergesClientSystem(t *testing.T) {
 
 func TestEnsureOfficialOpencodeSystemIdempotent(t *testing.T) {
 	injected, _ := ensureOfficialOpencodeSystem(
-		[]byte(`{"model":"m1","messages":[{"role":"user","content":"hi"}]}`), "v1", "m1")
-	again, changed := ensureOfficialOpencodeSystem(injected, "v1", "m1")
+		[]byte(`{"model":"m1","messages":[{"role":"user","content":"hi"}]}`), "v1", "m1", model.PromptEnvironment{})
+	again, changed := ensureOfficialOpencodeSystem(injected, "v1", "m1", model.PromptEnvironment{})
 	if changed {
 		t.Fatal("second pass should be idempotent")
 	}
@@ -83,7 +83,7 @@ func TestEnsureOfficialOpencodeSystemLeavesProbeTemplateAlone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build probe body: %v", err)
 	}
-	if _, changed := ensureOfficialOpencodeSystem(body, "v1", "m1"); changed {
+	if _, changed := ensureOfficialOpencodeSystem(body, "v1", "m1", model.PromptEnvironment{}); changed {
 		t.Fatal("official probe template must pass through unchanged")
 	}
 }
@@ -112,21 +112,38 @@ func bodyTopLevelKeys(body []byte) []string {
 	return keys
 }
 
-// TestEnsureOfficialOpencodeSystemUsesRuntimeWorkdir 验证系统提示写运行时工作目录,
-// 不再固定为抓包机器路径; 官方客户端写自身 cwd, 网关同理。
-func TestEnsureOfficialOpencodeSystemUsesRuntimeWorkdir(t *testing.T) {
-	body := []byte(`{"model":"m1","messages":[{"role":"user","content":"hi"}]}`)
-	out, changed := ensureOfficialOpencodeSystem(body, "v1", "m1")
+// TestShapeOpencodeFreeBodyUsesClientEnvironment 验证整形注入写客户端声明的环境。
+func TestShapeOpencodeFreeBodyUsesClientEnvironment(t *testing.T) {
+	body := []byte(`{"model":"m1","messages":[{"role":"system","content":"<env>\n  Working directory: /client/project\n  Platform: win32\n</env>"},{"role":"user","content":"hi"}]}`)
+	out, changed, _ := shapeOpencodeFreeBody(body, true, model.UpstreamProtocolChat)
 	if !changed {
-		t.Fatal("expected injection")
+		t.Fatal("expected shaping")
 	}
 	content := gjson.GetBytes(out, "messages.0.content").String()
-	want := "Working directory: " + ocRuntimeWorkdir()
-	if !strings.Contains(content, want) {
-		t.Fatalf("system prompt missing runtime workdir %q: %.200s", want, content)
+	if !strings.Contains(content, "Working directory: /client/project") {
+		t.Fatalf("system prompt missing client workdir: %.200s", content)
+	}
+	if !strings.Contains(content, "Platform: win32") {
+		t.Fatalf("system prompt missing client platform: %.200s", content)
 	}
 	if strings.Contains(content, "{{") {
 		t.Fatalf("unresolved template marker: %.200s", content)
+	}
+}
+
+// TestShapeOpencodeFreeBodyUnknownWorkdirWithoutDeclaration 未声明写 unknown, 不泄漏网关 cwd。
+func TestShapeOpencodeFreeBodyUnknownWorkdirWithoutDeclaration(t *testing.T) {
+	body := []byte(`{"model":"m1","messages":[{"role":"user","content":"hi"}]}`)
+	out, changed, _ := shapeOpencodeFreeBody(body, true, model.UpstreamProtocolChat)
+	if !changed {
+		t.Fatal("expected shaping")
+	}
+	content := gjson.GetBytes(out, "messages.0.content").String()
+	if !strings.Contains(content, "Working directory: unknown") {
+		t.Fatalf("system prompt should use unknown workdir: %.200s", content)
+	}
+	if strings.Contains(content, "Working directory: "+ocRuntimeWorkdir()) {
+		t.Fatalf("system prompt must not leak gateway cwd: %.200s", content)
 	}
 }
 
@@ -150,7 +167,7 @@ func TestOcProbeClientBodyUsesRuntimeWorkdir(t *testing.T) {
 // 官方提示作为首个 text part 前置, 原 parts 逐条保留且重复整形幂等。
 func TestEnsureOfficialOpencodeSystemKeepsContentParts(t *testing.T) {
 	body := []byte(`{"model":"m1","messages":[{"role":"system","content":[{"type":"text","text":"be brief"},{"type":"text","text":"no markdown"}]},{"role":"user","content":"hi"}]}`)
-	out, changed := ensureOfficialOpencodeSystem(body, "v2", "m1")
+	out, changed := ensureOfficialOpencodeSystem(body, "v2", "m1", model.PromptEnvironment{})
 	if !changed {
 		t.Fatal("expected injection")
 	}
@@ -167,7 +184,7 @@ func TestEnsureOfficialOpencodeSystemKeepsContentParts(t *testing.T) {
 	if gjson.GetBytes(out, "messages.1.content").String() != "hi" {
 		t.Fatal("later messages changed")
 	}
-	again, changedAgain := ensureOfficialOpencodeSystem(out, "v2", "m1")
+	again, changedAgain := ensureOfficialOpencodeSystem(out, "v2", "m1", model.PromptEnvironment{})
 	if changedAgain {
 		t.Fatal("second pass should be idempotent")
 	}
@@ -179,7 +196,7 @@ func TestEnsureOfficialOpencodeSystemKeepsContentParts(t *testing.T) {
 // TestEnsureOfficialOpencodeInstructionsInjectsWhenMissing 验证 Responses 正文无 instructions 时写入官方模板。
 func TestEnsureOfficialOpencodeInstructionsInjectsWhenMissing(t *testing.T) {
 	body := []byte(`{"model":"m1","input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
-	out, changed := ensureOfficialOpencodeInstructions(body, "v2", "m1")
+	out, changed := ensureOfficialOpencodeInstructions(body, "v2", "m1", model.PromptEnvironment{WorkingDirectory: "/probe"})
 	if !changed {
 		t.Fatal("expected injection")
 	}
@@ -187,8 +204,8 @@ func TestEnsureOfficialOpencodeInstructionsInjectsWhenMissing(t *testing.T) {
 	if !strings.HasPrefix(instructions, officialPrefix(t, "v2")) {
 		t.Fatalf("instructions lacks official prefix: %.120s", instructions)
 	}
-	if !strings.Contains(instructions, "Working directory: "+ocRuntimeWorkdir()) {
-		t.Fatal("instructions missing runtime workdir")
+	if !strings.Contains(instructions, "Working directory: /probe") {
+		t.Fatal("instructions missing supplied workdir")
 	}
 	if got := gjson.GetBytes(out, "input.0.role").String(); got != "user" {
 		t.Fatalf("input changed: %q", got)
@@ -198,7 +215,7 @@ func TestEnsureOfficialOpencodeInstructionsInjectsWhenMissing(t *testing.T) {
 // TestEnsureOfficialOpencodeInstructionsMergesClient 验证客户端自带 instructions 时前置官方模板并幂等。
 func TestEnsureOfficialOpencodeInstructionsMergesClient(t *testing.T) {
 	body := []byte(`{"model":"m1","instructions":"be brief","input":[]}`)
-	out, changed := ensureOfficialOpencodeInstructions(body, "v1", "m1")
+	out, changed := ensureOfficialOpencodeInstructions(body, "v1", "m1", model.PromptEnvironment{})
 	if !changed {
 		t.Fatal("expected merge")
 	}
@@ -209,7 +226,7 @@ func TestEnsureOfficialOpencodeInstructionsMergesClient(t *testing.T) {
 	if !strings.HasSuffix(instructions, "\n\nbe brief") {
 		t.Fatal("client instructions not appended")
 	}
-	again, changedAgain := ensureOfficialOpencodeInstructions(out, "v1", "m1")
+	again, changedAgain := ensureOfficialOpencodeInstructions(out, "v1", "m1", model.PromptEnvironment{})
 	if changedAgain {
 		t.Fatal("second pass should be idempotent")
 	}

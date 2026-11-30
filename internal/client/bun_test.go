@@ -127,7 +127,8 @@ func warmBunConnection(t *testing.T, client *http.Client, url string) {
 	_ = resp.Body.Close()
 }
 
-func TestBunTransportReplaysNonIdempotentOnce(t *testing.T) {
+// TestBunTransportDoesNotReplayNonIdempotent 非幂等 POST 断连不重放, 错误上抛。
+func TestBunTransportDoesNotReplayNonIdempotent(t *testing.T) {
 	var calls atomic.Int32
 	srv := newDroppedReuseServer(t, &calls)
 	client := newDroppedReuseClient(t)
@@ -138,16 +139,11 @@ func TestBunTransportReplaysNonIdempotentOnce(t *testing.T) {
 		t.Fatalf("new request: %v", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("POST 应重放一次后成功: %v", err)
+	if _, err := client.Do(req); err == nil {
+		t.Fatal("POST 非幂等, 不应重放, 应返回连接错误")
 	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusNoContent)
-	}
-	if got := calls.Load(); got != 3 {
-		t.Fatalf("POST 请求次数 = %d, 期望 3 (预热 + 断开 + 重放)", got)
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("POST 请求次数 = %d, 期望 2 (预热 + 断开)", got)
 	}
 }
 

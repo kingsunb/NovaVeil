@@ -195,11 +195,11 @@ func TestTodoWriteToUpdatePlanArgs(t *testing.T) {
 	}
 }
 
-// TestObfuscateToolDescription 锁定描述混淆: 插零宽空格, 幂等, 无空格不变。
+// TestObfuscateToolDescription 锁定描述混淆: 空格换不换行空格, 幂等, 无空格不变。
 func TestObfuscateToolDescription(t *testing.T) {
 	got := obfuscateToolDescription("hello world")
-	if !strings.ContainsRune(got, '\u200b') {
-		t.Fatal("应插入零宽空格")
+	if !strings.ContainsRune(got, '\u00a0') {
+		t.Fatal("应替换为不换行空格")
 	}
 	if strings.Contains(got, "hello world") {
 		t.Fatal("原文不应直接出现")
@@ -212,20 +212,6 @@ func TestObfuscateToolDescription(t *testing.T) {
 	}
 	if obfuscateToolDescription("") != "" {
 		t.Fatal("空串不应改变")
-	}
-}
-
-// TestSanitizeSchemaDescriptions 锁定嵌套 description 混淆与无描述时不变。
-func TestSanitizeSchemaDescriptions(t *testing.T) {
-	raw := []byte(`{"type":"object","properties":{"x":{"type":"string","description":"hello world"}}}`)
-	got := sanitizeSchemaDescriptions(raw)
-	desc := gjson.GetBytes(got, "properties.x.description").String()
-	if !strings.ContainsRune(desc, '\u200b') {
-		t.Fatalf("嵌套 description 应被混淆: %s", got)
-	}
-	raw2 := []byte(`{"type":"object","properties":{"x":{"type":"string"}}}`)
-	if string(sanitizeSchemaDescriptions(raw2)) != string(raw2) {
-		t.Fatal("无 description 的 schema 不应改变")
 	}
 }
 

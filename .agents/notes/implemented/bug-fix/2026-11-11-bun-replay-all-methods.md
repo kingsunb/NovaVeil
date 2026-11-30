@@ -33,3 +33,5 @@ Status: implemented
 ```sh
 go test ./internal/client -count=1
 ```
+
+> 「所有方法重放」已被 [Bun 断连重放仅限安全方法](2026-11-30-bun-replay-safe-methods.md) 部分取代（2026-11-30）：重放策略翻转，sidecar 不重放与缓存/生命周期事实仍有效。

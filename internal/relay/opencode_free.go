@@ -319,13 +319,14 @@ func shapeOpencodeFreeBody(body []byte, v1Lane bool, protocol string) ([]byte, b
 	if v1Lane {
 		lane = "v1"
 	}
+	env := resolveOpencodeClientEnv(body, protocol)
 	if !gjson.GetBytes(out, "stream").Bool() {
 		if next, err := sjson.SetBytes(out, "stream", true); err == nil {
 			out, changed = next, true
 		}
 	}
 	if protocol == model.UpstreamProtocolResponses {
-		if next, injected := ensureOfficialOpencodeInstructions(out, lane, bodyModelName(out)); injected {
+		if next, injected := ensureOfficialOpencodeInstructions(out, lane, bodyModelName(out), env); injected {
 			out, changed = next, true
 		}
 	}
@@ -349,7 +350,7 @@ func shapeOpencodeFreeBody(body []byte, v1Lane bool, protocol string) ([]byte, b
 			out, changed = next, true
 		}
 	}
-	if next, injected := ensureOfficialOpencodeSystem(out, lane, bodyModelName(out)); injected {
+	if next, injected := ensureOfficialOpencodeSystem(out, lane, bodyModelName(out), env); injected {
 		out, changed = next, true
 	}
 	keyOrder := v2ChatKeyOrder
@@ -394,7 +395,7 @@ func shapeOpencodeFreeBody(body []byte, v1Lane bool, protocol string) ([]byte, b
 const ocOfficialSystemPrefixLen = 64
 
 // renderOfficialOpencodeTemplate 渲染官方系统提示, 第二返回值是幂等判定前缀。
-func renderOfficialOpencodeTemplate(lane, modelName string) (string, string, bool) {
+func renderOfficialOpencodeTemplate(lane, modelName string, env model.PromptEnvironment) (string, string, bool) {
 	templates, err := loadOcProbeTemplates()
 	if err != nil || templates[lane] == nil {
 		return "", "", false
@@ -405,10 +406,9 @@ func renderOfficialOpencodeTemplate(lane, modelName string) (string, string, boo
 		prefix = prefix[:ocOfficialSystemPrefixLen]
 	}
 	official := raw
-	env := ocPromptEnvironmentSetting()
-	workdir := ocRuntimeWorkdir()
-	if env.WorkingDirectory != "" {
-		workdir = env.WorkingDirectory
+	workdir := env.WorkingDirectory
+	if workdir == "" {
+		workdir = "unknown"
 	}
 	official = strings.ReplaceAll(official, "{{MODEL_NAME}}", modelName)
 	official = strings.ReplaceAll(official, "{{MODEL_ID}}", modelName)
@@ -474,8 +474,8 @@ func ocReplacePromptEnvLine(prompt, prefix, value string) string {
 // 直接插入; 有客户端 system 时以官方模板打头、客户端原文追加到尾部。
 // 客户端 system 是 content parts 数组时, 官方提示作为首个 text part 前置。
 // 首条 system 已是官方形态时幂等跳过, 保证体检模板与重复整形不受影响。
-func ensureOfficialOpencodeSystem(body []byte, lane, modelName string) ([]byte, bool) {
-	official, prefix, ok := renderOfficialOpencodeTemplate(lane, modelName)
+func ensureOfficialOpencodeSystem(body []byte, lane, modelName string, env model.PromptEnvironment) ([]byte, bool) {
+	official, prefix, ok := renderOfficialOpencodeTemplate(lane, modelName, env)
 	if !ok {
 		return body, false
 	}
@@ -590,8 +590,8 @@ func prefixOfficialContentPart(body []byte, official, prefix string, parts []gjs
 
 // ensureOfficialOpencodeInstructions 保证免费档 Responses 正文的 instructions 以官方模板打头。
 // Responses 的系统提示在 instructions 字段而非 messages, 上游门禁口径与 Chat 相同。
-func ensureOfficialOpencodeInstructions(body []byte, lane, modelName string) ([]byte, bool) {
-	official, prefix, ok := renderOfficialOpencodeTemplate(lane, modelName)
+func ensureOfficialOpencodeInstructions(body []byte, lane, modelName string, env model.PromptEnvironment) ([]byte, bool) {
+	official, prefix, ok := renderOfficialOpencodeTemplate(lane, modelName, env)
 	if !ok {
 		return body, false
 	}

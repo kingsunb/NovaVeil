@@ -55,8 +55,10 @@ NovaVeil 向免费上游广播官方工具集（bash、read、edit、todowrite�
 
 ## 验证
 
-- `go test ./internal/relay -run 'TestBuildOfficialToolTargetsCodexCandidates|TestTodoWriteToUpdatePlanArgs|TestObfuscateToolDescription|TestSanitizeSchemaDescriptions|TestNormalizeChatContent' -count=1`
+- `go test ./internal/relay -run 'TestBuildOfficialToolTargetsCodexCandidates|TestTodoWriteToUpdatePlanArgs|TestObfuscateToolDescription|TestNormalizeChatContent' -count=1`
 - `go test ./internal/relay -run 'ToolAlias|OfficialTool|Content|Fingerprint|PreservesSameName|ProtocolContract' -count=1`
 - `go vet ./internal/relay/...`
 
 以上命令由用户执行。
+
+> 概念 4「描述指纹混淆」已被 [OpenCode 免费档工具描述改用 NBSP 混淆](../bug-fix/2026-11-30-opencode-tool-description-nbsp.md) 部分取代（2026-11-30）：改用 NBSP、不再改写参数 schema。

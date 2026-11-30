@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
-	"unicode"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -234,74 +233,15 @@ func ocToolRename(raw string, taken map[string]bool, aliases map[string]string) 
 			return "", false
 		}
 	}
-	if params := gjson.GetBytes(next, "function.parameters"); params.Exists() {
-		if sanitized := sanitizeSchemaDescriptions([]byte(params.Raw)); string(sanitized) != params.Raw {
-			if next, err = sjson.SetRawBytes(next, "function.parameters", sanitized); err != nil {
-				return "", false
-			}
-		}
-	}
 	return string(next), true
 }
 
-// obfuscateToolDescription 在空格前插零宽空格以混淆指纹, 幂等。
+// obfuscateToolDescription 用不换行空格替换空格以混淆指纹, 幂等。
 func obfuscateToolDescription(desc string) string {
-	if desc == "" || strings.ContainsRune(desc, '\u200b') {
+	if desc == "" || strings.ContainsRune(desc, '\u00a0') {
 		return desc
 	}
-	runes := []rune(desc)
-	b := strings.Builder{}
-	for _, r := range runes {
-		if unicode.IsSpace(r) {
-			b.WriteRune('\u200b')
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
-}
-
-// sanitizeSchemaDescriptions 递归混淆 schema 内全部 description。
-func sanitizeSchemaDescriptions(raw []byte) []byte {
-	var v any
-	if json.Unmarshal(raw, &v) != nil {
-		return raw
-	}
-	if !obfuscateDescInPlace(v) {
-		return raw
-	}
-	out, err := json.Marshal(v)
-	if err != nil {
-		return raw
-	}
-	return out
-}
-
-// obfuscateDescInPlace 递归混淆 description 字段, 返回是否有改动。
-func obfuscateDescInPlace(v any) bool {
-	changed := false
-	switch t := v.(type) {
-	case map[string]any:
-		for k, val := range t {
-			if k == "description" {
-				if s, ok := val.(string); ok && s != "" {
-					ob := obfuscateToolDescription(s)
-					if ob != s {
-						t[k] = ob
-						changed = true
-					}
-				}
-			} else if obfuscateDescInPlace(val) {
-				changed = true
-			}
-		}
-	case []any:
-		for _, item := range t {
-			if obfuscateDescInPlace(item) {
-				changed = true
-			}
-		}
-	}
-	return changed
+	return strings.ReplaceAll(desc, " ", "\u00a0")
 }
 
 func rewriteToolReferences(body []byte, aliases map[string]string) []byte {

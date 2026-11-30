@@ -54,8 +54,8 @@ type BunOptions struct {
 // Idle connections are pooled per host, up to MaxIdleConnsPerHost, until
 // IdleConnTimeout. A pooled connection the server closes is dropped while it
 // is idle, and a reused connection the server drops before answering is
-// retried once on a fresh one. Unlike http.Transport it does not cap the
-// connections per host.
+// retried once on a fresh one when the request is safe to replay. Unlike
+// http.Transport it does not cap the connections per host.
 type BunTransport struct {
 	proxy                 *url.URL
 	dialer                *net.Dialer
@@ -148,11 +148,23 @@ func (t *BunTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if err == nil {
 			return resp, nil
 		}
-		if info.Reused && dropped && !retried && ctx.Err() == nil {
+		if info.Reused && dropped && !retried && ctx.Err() == nil && bunReplayable(req, body) {
 			continue
 		}
 		return nil, bunContextError(ctx, err)
 	}
+}
+
+// bunReplayable 判定断连重放是否安全, 非幂等 POST 不重放。
+func bunReplayable(req *http.Request, body []byte) bool {
+	if body != nil && req.GetBody == nil {
+		return false
+	}
+	switch req.Method {
+	case "", http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
+		return true
+	}
+	return req.Header.Get("Idempotency-Key") != "" || req.Header.Get("X-Idempotency-Key") != ""
 }
 
 // readRequestBody reads and closes the body of req. It returns nil for a

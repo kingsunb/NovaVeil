@@ -79,3 +79,5 @@ docker run --rm --read-only --tmpfs /tmp:size=64m,mode=1777,noexec \
 - 推翻 [v2 档风控调查](./2026-10-25-opencode-v2-lane-investigation.md) 中「差异只能在 TLS 实现层、暂无可行解」的消极结论：差异确实在 TLS 行为层，但用真 Bun 发送可以绕开。
 - 端点与 lane 决策见 [/zen 关闭，免费档统一到 /inference](./2026-10-26-opencode-free-zen-closed-inference-only.md)。
 - 头集合与 body 整形见 [OpenCode 免费档头集合对齐](./2026-10-20-opencode-free-lane-header-parity.md) 与 [v2 免费档整形](../feature/2026-10-21-opencode-v2-free-tier-shaping.md)。
+
+> 第 8 项「系统提示写运行时 cwd」已被 [OpenCode 免费档注入提示改写为客户端环境](2026-11-30-opencode-client-environment.md) 部分取代（2026-11-30）。
