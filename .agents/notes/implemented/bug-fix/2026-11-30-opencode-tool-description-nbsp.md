@@ -4,7 +4,7 @@ Status: implemented
 
 ## 问题
 
-免费层按客户端工具描述的字面词汇拒绝请求。 NovaVeil 此前用零宽空格（U+200B）在空格前插入来混淆，并递归改写参数 schema 里的全部 `description`（见 [Codex 工具适配与描述指纹混淆](2026-11-16-codex-tool-adapt-and-fingerprint.md) 概念 4）。零宽字符有被上游归一化后失效的风险；而对参数 schema 的递归改写对上游识别并无必要——上游比对的是顶层 `function.description` 与官方工具定义，参数 schema 逐字节改写不会带来额外收益，反而放大模型工具调用的语义漂移。
+免费层按客户端工具描述的字面词汇拒绝请求。 NovaVeil 此前用零宽空格（U+200B）在空格前插入来混淆，并递归改写参数 schema 里的全部 `description`（见 [Codex 工具适配与描述指纹混淆](../feature/2026-11-16-codex-tool-adapt-and-fingerprint.md) 概念 4）。零宽字符有被上游归一化后失效的风险；而对参数 schema 的递归改写对上游识别并无必要——上游比对的是顶层 `function.description` 与官方工具定义，参数 schema 逐字节改写不会带来额外收益，反而放大模型工具调用的语义漂移。
 
 ## 决定
 
