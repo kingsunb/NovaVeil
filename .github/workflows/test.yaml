@@ -69,5 +69,8 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm run build
 
+      - name: Test release tag validation
+        run: node --test scripts/verify-release-tag.test.mjs
+
       - name: Test Go packages
         run: go test -count=1 -timeout=10m ./...

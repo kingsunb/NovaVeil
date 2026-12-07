@@ -692,6 +692,7 @@ type conversionMiddleware struct {
 	toolAliases              map[string]string
 	toolSchemas              map[string][]string
 	officialTools            map[string]ocOfficialToolTarget
+	opencodeEnvironment      model.PromptEnvironment
 }
 
 func opencodeToolSchemaSnapshot(body []byte, format llm.APIFormat) map[string][]string {
@@ -794,7 +795,7 @@ func (m *conversionMiddleware) OnOutboundRawRequest(_ context.Context, request *
 		applyOpencodeFreeLaneHeaders(m.channel, request, bodyModelName(request.Body))
 		if isChatFormat(m.format) {
 			m.officialTools = buildOfficialToolTargets(request.Body)
-			request.Body, _, m.toolAliases = shapeOpencodeFreeBody(request.Body, isOpencodeV1Lane(m.channel), formatToProtocol(m.format))
+			request.Body, _, m.toolAliases = shapeOpencodeFreeBodyWithEnv(request.Body, isOpencodeV1Lane(m.channel), formatToProtocol(m.format), m.opencodeEnvironment)
 		}
 	}
 	return request, nil
@@ -1218,6 +1219,7 @@ func sendConverted(ctx context.Context, format llm.APIFormat, raw *httpclient.Re
 	raw = &requestCopy
 	var identityAliases *opencodeAliasState
 	if isChatFormat(format) && isOpencodeFreeModel(channel, bodyModelName(raw.Body)) {
+		middleware.opencodeEnvironment = resolveOpencodeClientEnv(raw.Body, formatToProtocol(format))
 		middleware.toolSchemas = opencodeToolSchemaSnapshot(raw.Body, format)
 		raw.Body, identityAliases, err = applyOpencodeAlias(raw.Body, format)
 		if err != nil {

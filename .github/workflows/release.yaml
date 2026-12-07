@@ -68,6 +68,11 @@ jobs:
           echo "tag=v${version}" >>"${GITHUB_OUTPUT}"
           echo "commit=${GITHUB_SHA::7}" >>"${GITHUB_OUTPUT}"
 
+      - name: Verify existing release tag
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: bash scripts/verify-release-tag.sh "${TAG}" "${GITHUB_SHA}"
+
       - name: Test Go packages
         run: go test -count=1 -timeout=10m ./...
 
@@ -93,8 +98,10 @@ jobs:
           set -euo pipefail
           assets=(build/archives/novaveil-windows-amd64.zip build/archives/SHA256SUMS)
           if gh release view "${TAG}" >/dev/null 2>&1; then
+            bash scripts/verify-release-tag.sh "${TAG}" "${GITHUB_SHA}" --require-existing
             gh release upload "${TAG}" "${assets[@]}" --clobber
           else
+            bash scripts/verify-release-tag.sh "${TAG}" "${GITHUB_SHA}"
             args=(--title "NovaVeil ${TAG}" --target "${GITHUB_SHA}" --generate-notes)
             if [ "${PRERELEASE}" = "true" ]; then args+=(--prerelease); fi
             gh release create "${TAG}" "${assets[@]}" "${args[@]}"

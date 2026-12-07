@@ -33,6 +33,8 @@
 
 ### 协议互转与透传
 
+- 媒体估算只遍历协议内容字段及一层工具结果内容，不递归元数据、工具参数定义或任意扩展字段；深层扩展字段按普通文本计数，扫描开销受请求体字节上限约束。
+- OpenCode 客户端环境在协议转换前按入站格式解析，以强类型快照传给出站整形；后台显式覆盖优先，未声明工作目录写 `unknown`，不使用网关主机目录。
 - 协议转换核心使用外部库 `github.com/looplj/axonhub/llm`：入站支持 OpenAI Chat / OpenAI Responses / Anthropic Messages。出站按渠道类型只有 openai / openai_responses / anthropic / custom 四种（`model/channel.go`）；Gemini、Volcengine 等只是内置渠道上的模型名，不是渠道类型；custom（固定回复）按 OpenAI Chat 出站构造，真实传输被固定回复顶替。
 - **完全透传 = 任意协议原样转发，但不跳过分组路由、failover、Key 轮询**（见 [CHANNEL_PASSTHROUGH.md](../CHANNEL_PASSTHROUGH.md)）。
 - OpenCode 按模型协议：`ChannelModel.upstream_protocol` 只允许空 / `chat` / `responses` / `anthropic`，空值按渠道类型转发。协议来源分三层——种子（出厂免费模型）、目录同步（仅 `OpencodeCompat` 渠道读 OpenCode 公开能力目录）、未知（留空按 Chat 渠道转发）；目录失败只跳过协议填充，不抹掉已写的非空值。目录同步还提取上下文窗口(`context_window`)、最大输出(`max_output`)、推理(`reasoning`)、工具调用(`tool_call`)与输入模态(`input_modalities`)写入 `ChannelModel`，管理台模型列表以徽章展示；其中同步窗口仅作展示，路由过滤只认 `model_limits` 的手动窗口。请求 token 估算以成功请求的上游 `usage.prompt_tokens` 为权威，按 `channel_id:model` 维度用真实流量被动校准密度（前 10 个成功样本确定密度，首条直接初始化、后续 EWMA；之后每天前 3 条验证，偏差 3% 内不更新，超差直接更新），冷启动沿用 4/7.1 默认值；密度由数据操作层统一管理缓存与落库，成功持久化后更新缓存，启动后复用，路由过滤、拒绝提示与日志兜底估算共用同一密度。设置页可逐条或全部清除；渠道 Base URL 变更或模型删除会清空对应密度，并使变更前在途请求的观测失效。基准估算对图片/音频/视频的 base64/URL 载荷不计字符，每个媒体按约 1000 token 计，避免媒体体积撑大预估并污染密度。

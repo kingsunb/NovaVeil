@@ -12,6 +12,7 @@ Status: implemented
 
 - `parseOpencodeClientEnv` 在整形前从**客户端原始请求**提取环境：Chat/Anthropic 的 system/developer 文本里的 `<env>` 块，Responses 的 `instructions` 与 user 消息里的 Codex `<environment_context>`（`cwd`/`workspace_root`/`platform`/`is_git_repo`）。只读指令通道，不扫描任意用户散文。
 - `mergeOpencodePromptEnv` 合并优先级：后台 `prompt_environment` 显式值优先，客户端声明只补空位。
+- 跨协议请求在 `sendConverted` 中按入站协议、从脱敏后的原始正文提取环境，早于身份别名替换；`conversionMiddleware.opencodeEnvironment` 持有本轮快照，`shapeOpencodeFreeBodyWithEnv` 消费快照，不按出站协议重读用户声明。同协议入口仍由 `shapeOpencodeFreeBody` 解析。
 - 路径值经 `sanitizeOpencodeEnvValue` 校验（≤256 字节、拒控制字符与 `<`/`>`、行分隔符），平台仅接受 `linux/darwin/win32`。
 
 `renderOfficialOpencodeTemplate`、`ensureOfficialOpencodeSystem`、`ensureOfficialOpencodeInstructions` 改为接收解析后的 `model.PromptEnvironment`；`Working directory` 未声明时写 `unknown`，不再回退 `os.Getwd()`。体检探针（`ocProbeClientBody`）仍用运行时 cwd，作为诊断用的合成客户端身份。
@@ -22,6 +23,7 @@ Status: implemented
 - **保留运行时 cwd（旧决定）**：实现最简单，但泄漏服务器路径且对远程客户端无意义，问题未解决。
 - **同时让工具描述跟随客户端平台**：会改写追加的官方工具定义字节，触碰上游对核心工具的逐字节比对，风险高，另行评估，本次不做。
 - **只处理 `<env>` 不处理 Codex `<environment_context>`**：Codex 类客户端拿不到自己的 cwd，覆盖不全。
+- **转换后再从 Chat user 消息识别 Codex 环境块**：改动少，但会扩张 Chat 用户文本的解释边界，也不能保留转换前的声明来源；按入站协议提取并显式传递。
 
 ## 后果
 
@@ -31,5 +33,7 @@ Status: implemented
 ## 验证
 
 ```sh
-go test ./internal/relay -run 'TestParseOpencodeClientEnv|TestMergeOpencodePromptEnv|TestShapeOpencodeFreeBody(UsesClientEnvironment|UnknownWorkdir)' -v
+go test ./internal/relay -run 'TestParseOpencodeClientEnv|TestMergeOpencodePromptEnv|TestShapeOpencodeFreeBody(UsesClientEnvironment|UnknownWorkdir)|TestOpencodeConvertedClientEnvironment' -v
 ```
+
+跨协议契约用例通过真实转换器与测试上游检查两档免费渠道、流式/非流式、后台覆盖优先及原始请求不可变；命令由用户或 CI 执行。

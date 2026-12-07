@@ -90,8 +90,7 @@ func scanMediaBytes(body []byte) (payload, count int) {
 	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
 		return 0, 0
 	}
-	walkMedia(gjson.ParseBytes(trimmed), &payload, &count)
-	return
+	return scanRequestMedia(gjson.ParseBytes(trimmed))
 }
 
 func scanMediaText(body string) (payload, count int) {
@@ -99,30 +98,58 @@ func scanMediaText(body string) (payload, count int) {
 	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') {
 		return 0, 0
 	}
-	walkMedia(gjson.Parse(trimmed), &payload, &count)
+	return scanRequestMedia(gjson.Parse(trimmed))
+}
+
+func scanRequestMedia(root gjson.Result) (payload, count int) {
+	for _, field := range []string{"messages", "input", "contents"} {
+		items := root.Get(field)
+		if !items.IsArray() {
+			continue
+		}
+		items.ForEach(func(_, item gjson.Result) bool {
+			if field == "input" {
+				countMediaPart(item, &payload, &count)
+			}
+			contentField := "content"
+			if field == "contents" {
+				contentField = "parts"
+			}
+			content := item.Get(contentField)
+			if content.IsArray() {
+				content.ForEach(func(_, part gjson.Result) bool {
+					countMediaPart(part, &payload, &count)
+					if part.Get("type").String() == "tool_result" {
+						countMediaParts(part.Get("content"), &payload, &count)
+					}
+					return true
+				})
+			}
+			if field == "input" && item.Get("type").String() == "function_call_output" {
+				countMediaParts(item.Get("output"), &payload, &count)
+			}
+			return true
+		})
+	}
 	return
 }
 
-// walkMedia 递归遍历 JSON, 命中媒体块时累计载荷长度与数量, 且不再深入该块。
-func walkMedia(v gjson.Result, payload, count *int) {
-	if v.IsObject() {
-		if isMediaObject(v) {
-			*payload += mediaPayloadLen(v)
-			*count++
-			return
-		}
-		v.ForEach(func(_, child gjson.Result) bool {
-			walkMedia(child, payload, count)
-			return true
-		})
+func countMediaParts(parts gjson.Result, payload, count *int) {
+	if !parts.IsArray() {
 		return
 	}
-	if v.IsArray() {
-		v.ForEach(func(_, child gjson.Result) bool {
-			walkMedia(child, payload, count)
-			return true
-		})
+	parts.ForEach(func(_, part gjson.Result) bool {
+		countMediaPart(part, payload, count)
+		return true
+	})
+}
+
+func countMediaPart(part gjson.Result, payload, count *int) {
+	if !part.IsObject() || !isMediaObject(part) {
+		return
 	}
+	*payload += mediaPayloadLen(part)
+	*count++
 }
 
 func isMediaObject(v gjson.Result) bool {

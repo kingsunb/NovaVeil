@@ -11,6 +11,7 @@
 - 参数矩阵：`--local`（本机架构，跳过许可证与 zip）、`--targets all`（7 个非 cgo 平台）、`--include-android`（需 NDK r28c，仅正式发布）。
 - 发布归档 = 改名二进制 + README + LICENSE + 两份许可证清单（go list -deps 取 linux 与 windows 依赖并集，pnpm licenses 归一化，fail-closed 校验）+ SHA256SUMS；linux 产物另存 `build/docker/<platform>/` 供 Dockerfile 按 TARGETPLATFORM COPY。
 - 版本注入靠 ldflags，手动 `go build` 的产物显示 dev。
+- Windows Release 构建前与上传前核对远端版本标签对应的源码提交；重复发布只允许同一提交，既有 Release 缺失标签或远端读取失败时中止。标签校验测试随 `test` 工作流运行。
 
 ### 运行与 Docker
 

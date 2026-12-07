@@ -303,6 +303,10 @@ func bodyModelName(body []byte) string {
 
 // 返回本轮新增的工具别名。
 func shapeOpencodeFreeBody(body []byte, v1Lane bool, protocol string) ([]byte, bool, map[string]string) {
+	return shapeOpencodeFreeBodyWithEnv(body, v1Lane, protocol, resolveOpencodeClientEnv(body, protocol))
+}
+
+func shapeOpencodeFreeBodyWithEnv(body []byte, v1Lane bool, protocol string, env model.PromptEnvironment) ([]byte, bool, map[string]string) {
 	if !gjson.ValidBytes(body) || !gjson.ParseBytes(body).IsObject() {
 		return body, false, nil
 	}
@@ -319,7 +323,6 @@ func shapeOpencodeFreeBody(body []byte, v1Lane bool, protocol string) ([]byte, b
 	if v1Lane {
 		lane = "v1"
 	}
-	env := resolveOpencodeClientEnv(body, protocol)
 	if !gjson.GetBytes(out, "stream").Bool() {
 		if next, err := sjson.SetBytes(out, "stream", true); err == nil {
 			out, changed = next, true

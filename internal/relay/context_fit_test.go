@@ -193,6 +193,11 @@ func TestEstimateRequestTokensMediaPayloadNotCountedAsText(t *testing.T) {
 		{"Anthropic image source", `{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + blob + `"}}]}]}`},
 		{"OpenAI input_audio", `{"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"` + blob + `","format":"wav"}}]}]}`},
 		{"OpenAI video_url", `{"messages":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"data:video/mp4;base64,` + blob + `"}}]}]}`},
+		{"Gemini inline_data", `{"contents":[{"role":"user","parts":[{"inline_data":{"mime_type":"image/png","data":"` + blob + `"}}]}]}`},
+		{"Gemini inlineData", `{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"image/png","data":"` + blob + `"}}]}]}`},
+		{"Gemini file_data", `{"contents":[{"role":"user","parts":[{"file_data":{"mime_type":"image/png","file_uri":"https://media.example/` + blob + `"}}]}]}`},
+		{"Anthropic tool_result 图片", `{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + blob + `"}}]}]}]}`},
+		{"Responses 工具输出图片", `{"input":[{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_image","image_url":"data:image/png;base64,` + blob + `"}]}]}`},
 	}
 	for _, tc := range cases {
 		base := estimateRequestTokens([]byte(tc.body))
@@ -221,5 +226,53 @@ func TestEstimateRequestTokensTextMatchesBytesWithMedia(t *testing.T) {
 	body := `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,` + strings.Repeat("A", 5000) + `"}}]}]}`
 	if got, want := estimateRequestTokensText(body), estimateRequestTokens([]byte(body)); got != want {
 		t.Fatalf("含媒体时文本与字节估算不一致: %d != %d", got, want)
+	}
+}
+
+func TestEstimateRequestTokensIgnoresMediaOutsideContent(t *testing.T) {
+	media := `{"type":"image_url","image_url":{"url":"https://example.test/image.png"}}`
+	for _, body := range []string{
+		`{"metadata":` + media + `,"messages":[{"role":"user","content":"hi"}]}`,
+		`{"tools":[{"type":"function","function":{"name":"image","parameters":{"default":` + media + `}}}]}`,
+		`{"messages":[{"role":"user","content":[{"type":"text","example":` + media + `,"text":"hi"}]}]}`,
+		`{"messages":[{"role":"assistant","tool_calls":[{"function":{"arguments":` + media + `}}]}]}`,
+	} {
+		want := len(body) / 4
+		if got := estimateRequestTokens([]byte(body)); got != want {
+			t.Fatalf("非内容字段应按文本计数: got %d, want %d", got, want)
+		}
+		if got := estimateRequestTokensText(body); got != want {
+			t.Fatalf("文本入口不应识别非内容媒体: got %d, want %d", got, want)
+		}
+	}
+}
+
+func TestEstimateRequestTokensDeepNesting(t *testing.T) {
+	const depth = 20_000
+	nested := strings.Repeat("[", depth) + "0" + strings.Repeat("]", depth)
+	for _, body := range []string{
+		`{"metadata":` + nested + `,"messages":[{"role":"user","content":"hi"}]}`,
+		`{"messages":[{"role":"user","content":[` + nested + `]}]}`,
+		`{"messages":[{"role":"user","content":[{"type":"text","text":"hi","extra":` + nested + `}]}]}`,
+	} {
+		want := len(body) / 4
+		if got := estimateRequestTokens([]byte(body)); got != want {
+			t.Fatalf("深层非媒体应保持文本口径: got %d, want %d", got, want)
+		}
+		if got := estimateRequestTokensText(body); got != want {
+			t.Fatalf("深层文本入口估算不一致: got %d, want %d", got, want)
+		}
+	}
+}
+
+func BenchmarkEstimateRequestTokensDeepNesting(b *testing.B) {
+	for _, depth := range []int{100, 1_000, 10_000} {
+		body := []byte(`{"messages":[{"role":"user","content":[` + strings.Repeat("[", depth) + "0" + strings.Repeat("]", depth) + `]}]}`)
+		b.Run(itoa(depth), func(b *testing.B) {
+			b.SetBytes(int64(len(body)))
+			for i := 0; i < b.N; i++ {
+				estimateRequestTokens(body)
+			}
+		})
 	}
 }
