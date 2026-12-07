@@ -77,12 +77,12 @@ func OpencodeSeedProtocols(baseURL string) map[string]string {
 	return out
 }
 
-// OpenCode 免费档官方客户端指纹版本, 由 2026-11-09 官方 2.2.6 / 1.19.5 实抓核实。
-// v2 UA 已核对 v2.3.0 二进制内嵌值。
+// OpenCode 免费档官方客户端指纹版本；v2 取 2026-12-06 官方 @opencode/cli 2.4.5 二进制内嵌 UA。
+// v1 沿用 2026-11-09 官方 1.19.5 实抓；Bun 1.4.4 未变，ClientHello 指纹不变。
 const (
 	opencodeV1ClientVersion = "1.19.5"
 	opencodeV1BunVersion    = "1.4.4"
-	opencodeV2ClientVersion = "2.3.0"
+	opencodeV2ClientVersion = "2.4.5"
 )
 
 // opencodeV1ProviderUtils 按 v1 出站协议返回 UA 中 ai-sdk/provider-utils 的版本。

@@ -341,7 +341,7 @@ var BuiltinOfficialChannels = []model.Channel{
 		OpencodeCompat: true,
 		CustomHeader: []model.CustomHeader{
 			{HeaderKey: "x-opencode-client", HeaderValue: "cli"},
-			{HeaderKey: "User-Agent", HeaderValue: "opencode/latest/2.3.0/cli"},
+			{HeaderKey: "User-Agent", HeaderValue: "opencode/latest/2.4.5/cli"},
 		},
 	},
 	{
