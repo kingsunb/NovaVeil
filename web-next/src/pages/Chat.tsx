@@ -17,6 +17,7 @@ import { Card } from "@/components/ui/card";
 import { Select } from "@/components/ui/select";
 import { EmptyState } from "@/components/ui/empty-state";
 import { cn } from "@/lib/utils";
+import { zhCN } from "@/locales/zh-CN";
 
 interface ChatMessage {
   role: "user" | "assistant";
@@ -89,6 +90,13 @@ function maskSessionId(): string {
   }
 }
 
+function chatText(content: unknown): string {
+  if (content == null) return "";
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) throw new Error(zhCN.chat.streamIncomplete);
+  return content.map((part) => typeof part?.text === "string" ? part.text : "").join("");
+}
+
 async function streamChatCompletion(
   model: string,
   messages: { role: string; content: string }[],
@@ -117,6 +125,7 @@ async function streamChatCompletion(
     } catch {
       // keep default
     }
+    if (signal?.aborted) return;
     // 与 api.http() 走同一套认证失败广播: 401 全局登出、403 强制改密引导(审计 FE-01)。
     broadcastStreamAuthFailure(res, msg);
     throw new Error(msg);
@@ -125,38 +134,43 @@ async function streamChatCompletion(
   const contentType = res.headers.get("content-type") || "";
   if (!contentType.includes("text/event-stream")) {
     const data = (await res.json()) as {
-      choices?: { message?: { content?: string } }[];
+      choices?: { message?: { content?: unknown } }[];
     };
-    const content = data.choices?.[0]?.message?.content;
+    const content = chatText(data.choices?.[0]?.message?.content);
     if (content) onDelta(content);
     return;
   }
 
-  const reader = res.body!.getReader();
+  const reader = res.body?.getReader();
+  if (!reader) throw new Error(zhCN.chat.streamIncomplete);
   const decoder = new TextDecoder();
   let buffer = "";
 
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("data:")) continue;
-      const payload = trimmed.slice(5).trim();
-      if (payload === "[DONE]") return;
-      try {
-        const parsed = JSON.parse(payload) as {
-          choices?: { delta?: { content?: string } }[];
-        };
-        const delta = parsed.choices?.[0]?.delta?.content;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      const lines = buffer.split("\n");
+      if (!done) buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("data:")) continue;
+        const payload = trimmed.slice(5).trim();
+        if (!payload) continue;
+        if (payload === "[DONE]") return;
+        let parsed: { choices?: { delta?: { content?: unknown } }[] };
+        try {
+          parsed = JSON.parse(payload);
+        } catch (cause) {
+          throw new Error(zhCN.chat.streamIncomplete, { cause });
+        }
+        const delta = chatText(parsed.choices?.[0]?.delta?.content);
         if (delta) onDelta(delta);
-      } catch {
-        // skip malformed
       }
+      if (done) throw new Error(zhCN.chat.streamIncomplete);
     }
+  } finally {
+    reader.releaseLock();
   }
 }
 
@@ -181,23 +195,30 @@ export default function ChatPage() {
   const hasTarget = !!groupName;
   const canSend = !!input.trim() && !streaming && hasTarget;
 
-  useEffect(() => {
-    return () => {
-      abortRef.current?.abort();
-    };
+  const cancelStream = useCallback(() => {
+    const controller = abortRef.current;
+    abortRef.current = null;
+    controller?.abort();
   }, []);
+
+  useEffect(() => cancelStream, [cancelStream]);
+
+  const handleClear = useCallback(() => {
+    cancelStream();
+    setStreaming(false);
+    stickToBottomRef.current = true;
+    setShowJumpToBottom(false);
+    setMessages([]);
+    clearSession();
+    sessionIdRef.current = maskSessionId();
+  }, [cancelStream]);
 
   useEffect(() => {
     // Chat 裸 fetch 收到 401 时由 broadcastStreamAuthFailure 广播 apiUnauthorizedEvent;
     // 这里同步清理本地会话, 避免重新登录后接着展示过期会话与旧粘合 ID(H-02 残余)。
-    const onUnauthorized = () => {
-      clearSession();
-      sessionIdRef.current = maskSessionId();
-      setMessages([]);
-    };
-    window.addEventListener(apiUnauthorizedEvent, onUnauthorized);
-    return () => window.removeEventListener(apiUnauthorizedEvent, onUnauthorized);
-  }, []);
+    window.addEventListener(apiUnauthorizedEvent, handleClear);
+    return () => window.removeEventListener(apiUnauthorizedEvent, handleClear);
+  }, [handleClear]);
 
   useEffect(() => {
     if (groupName && groupOptions.length > 0 && !groupOptions.some((g) => g.value === groupName)) {
@@ -261,9 +282,10 @@ export default function ChatPage() {
     try {
       await streamChatCompletion(
         groupName,
-        history.map((m) => ({ role: m.role, content: m.content })),
+        history.filter((m) => m.error === undefined).map(({ role, content }) => ({ role, content })),
         sessionIdRef.current,
         (delta) => {
+          if (abortRef.current !== controller) return;
           setMessages((prev) => {
             const next = [...prev];
             const last = next[next.length - 1];
@@ -275,6 +297,7 @@ export default function ChatPage() {
         },
         controller.signal,
       );
+      if (abortRef.current !== controller) return;
       setMessages((prev) => {
         const next = [...prev];
         const last = next[next.length - 1];
@@ -284,7 +307,7 @@ export default function ChatPage() {
         return next;
       });
     } catch (e) {
-      if (controller.signal.aborted) return;
+      if (abortRef.current !== controller) return;
       const msg = (e as Error).message;
       setMessages((prev) => {
         const next = [...prev];
@@ -299,13 +322,15 @@ export default function ChatPage() {
         return [...next, { role: "assistant", content: "", error: msg }];
       });
     } finally {
-      setStreaming(false);
-      abortRef.current = null;
+      if (abortRef.current === controller) {
+        cancelStream();
+        setStreaming(false);
+      }
     }
-  }, [input, groupName, streaming, messages]);
+  }, [input, groupName, streaming, messages, cancelStream]);
 
   const handleStop = useCallback(() => {
-    abortRef.current?.abort();
+    cancelStream();
     setStreaming(false);
     setMessages((prev) => {
       const next = [...prev];
@@ -315,16 +340,7 @@ export default function ChatPage() {
       }
       return next;
     });
-  }, []);
-
-  const handleClear = useCallback(() => {
-    stickToBottomRef.current = true;
-    setShowJumpToBottom(false);
-    setMessages([]);
-    clearSession();
-    // 清掉粘合 ID 后立即生成新 ID: 本周对话用全新 X-Session-Id, 不继承旧粘合。
-    sessionIdRef.current = maskSessionId();
-  }, []);
+  }, [cancelStream]);
 
   return (
     <div className="flex h-full flex-col gap-3">

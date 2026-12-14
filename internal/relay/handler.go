@@ -151,7 +151,6 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 		apiKeyID := c.GetInt("api_key_id")
 		scopeKey := sessionScopeKey(apiKeyID, sessionKey)
 		var maskMapping *mask.Mapping
-		var streamRestorer *mask.StreamRestorer
 		maskDone := false // 脱敏只执行一次的守卫
 		// 有会话键的映射跨请求保留(多轮同一占位符), 由 SessionStore TTL 回收;
 		// 无会话键时 Apply 使用请求级 Mapping, 不入表, 请求结束即释放。
@@ -165,14 +164,11 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 		requestRandomValueResolved := false
 		opencodeSessionResolved := false
 		exclude := 0                                   // 本请求已放弃的成员 ID, 重扫时跳过以免再次选中。
-		refSkips := 0                                  // 本请求内结构性跳过的引用计数, 超过成员总数说明全部引用均不可用。
-		nonRetryable := make(map[int]bool)             // 出现过确定性 4xx(400/404/422)的成员集合, 全部成员都出现时终止请求。
-		infeasibleForRequest := make(map[int]int)      // 本次请求对这些成员不可用(413/上下文超限), 不计失败也不冷却。
-		tooLargeContextHint := false                   // 413 正文是否同时指向上下文超限。
-		contextSkipped := make(map[int]bool)           // 上下文窗口装不下本请求而跳过的成员集合。
+		skippedRefs := make(map[int]bool)
+		rejections := make(map[int]error)
+		tooLargeContextHint := false
 		maxCandidateWindow := 0                        // 手动窗口候选的最大窗口值, 供拒绝消息给出量化提示。
 		maxCandidateTokens := 0                        // 最大窗口候选按当前密度估算的请求 token 数。
-		busyRejected := make(map[int]bool)             // 并发槽位满被本地准入拒绝的成员集合: 每成员满载一次即换下一优先级, 全部满载时终止请求。
 		rounds := 0                                    // 本请求已消耗的尝试轮次, 含引用链结构性跳过等一切循环路径。
 		startedAt := time.Now()                        // 请求进入转发循环的时刻, 用于整体安全截止时间判定。
 		relayConfig := model.DefaultGroupRelayConfig() // 最近一次成功读取的分组 Relay 配置, 分组暂不可得时以默认值兜底。
@@ -181,7 +177,27 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 		opencodeAccountRetries := make(map[int]int)    // 各成员本请求已换号次数。
 		allCooldownClears := 0                         // 全冷却自动清除并重试的累计次数, 用于线性退避间隔计算。
 		var failedIdx int                              // 引用链解析失败跳下标(仅当轮有效), 与 hops 一起提升以便用普通赋值接收。
-		var lastHTTPErr error                          // 最近一次带状态码的上游失败, 仅进日志
+		var lastHTTPErr error
+
+		rejectIfExhausted := func(top model.Group) bool {
+			detail := exhaustedRequestError(top, rejections, tooLargeContextHint)
+			if detail == nil {
+				return false
+			}
+			if errors.Is(detail, errContextWindowTooSmall) {
+				if maxCandidateTokens <= 0 {
+					maxCandidateTokens = estimateDefaultTokens(estimateRequestTokens(raw.Body))
+				}
+				detail = fmt.Errorf("%w（请求约 %d token，手动窗口最大值 %d token）", detail, maxCandidateTokens, maxCandidateWindow)
+			}
+			request.markFailed(detail, "", nil)
+			recordErrorLog(request)
+			if _, upstream := UpstreamStatusCode(detail); upstream {
+				detail = errNoAvailableChannels
+			}
+			rejectRequest(c, inbound, detail)
+			return true
+		}
 
 		for {
 			if ctx.Err() != nil {
@@ -245,7 +261,6 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 				raw.Body = masked
 				maskMapping = mapping
 				if maskMapping != nil {
-					streamRestorer = mask.NewStreamRestorer(maskMapping)
 					request.Masked = true
 				}
 				// 用脱敏后的请求体替换状态中的原始明文, 同时记录裁剪后的命中明细与截断标记并发布状态,
@@ -255,41 +270,35 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 				maskDone = true
 			}
 
-			selectionSkipped := contextSkipped
-			allContextSkipped := false
+			selectionSkipped := make(map[int]bool, len(rejections)+len(skippedRefs))
+			for id := range rejections {
+				selectionSkipped[id] = true
+			}
+			for id := range skippedRefs {
+				selectionSkipped[id] = true
+			}
 			estimatedTokens := estimateDefaultTokens(estimateRequestTokens(raw.Body))
 			if relayConfig.ContextFitEnabled {
 				scan := scanContextFit(group, raw.Body)
-				for itemID := range scan.skipped {
-					contextSkipped[itemID] = true
+				for id := range scan.skipped {
+					if rejections[id] == nil {
+						rejections[id] = errContextWindowTooSmall
+					}
+					selectionSkipped[id] = true
+				}
+				for id := range scan.blockedRefs {
+					selectionSkipped[id] = true
 				}
 				if scan.maxWindow > maxCandidateWindow {
 					maxCandidateWindow = scan.maxWindow
 					maxCandidateTokens = scan.maxWindowTokens
 				}
-				allContextSkipped = scan.candidates > 0 && scan.fitting == 0
 				request.setContextSummary(estimatedTokens, scan.maxWindow, len(scan.skipped), contextFitState(scan))
-				if len(scan.blockedRefs) > 0 {
-					selectionSkipped = make(map[int]bool, len(contextSkipped)+len(scan.blockedRefs))
-					for itemID := range contextSkipped {
-						selectionSkipped[itemID] = true
-					}
-					for itemID := range scan.blockedRefs {
-						selectionSkipped[itemID] = true
-					}
-				}
 			} else {
 				request.setContextSummary(estimatedTokens, 0, 0, "disabled")
 			}
-			if len(infeasibleForRequest) > 0 {
-				combined := make(map[int]bool, len(selectionSkipped)+len(infeasibleForRequest))
-				for itemID := range selectionSkipped {
-					combined[itemID] = true
-				}
-				for itemID := range infeasibleForRequest {
-					combined[itemID] = true
-				}
-				selectionSkipped = combined
+			if len(rejections) > 0 {
+				scanRoutableLeaves(group, nil, selectionSkipped)
 			}
 
 			// 会话粘合仅在故障转移模式生效, 分组配置随时可改故每轮重新判断; 先在顶层选出本层成员。
@@ -305,23 +314,11 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 				item = pickGroupItemSkipping(ctx, group, exclude, selectionSkipped, format)
 			}
 			if item.ID == 0 {
-				candidateCount := routableCandidateCount(group)
-				if allContextSkipped || (candidateCount > 0 && len(contextSkipped) >= candidateCount) {
-					requestTokens := maxCandidateTokens
-					if requestTokens <= 0 {
-						requestTokens = estimateDefaultTokens(estimateRequestTokens(raw.Body))
-					}
-					detail := fmt.Errorf(
-						"%s（请求约 %d token，手动窗口最大值 %d token）",
-						errContextWindowTooSmall.Error(),
-						requestTokens,
-						maxCandidateWindow,
-					)
-					request.markFailed(detail, "", nil)
-					recordErrorLog(request)
-					rejectRequest(c, inbound, detail)
+				if rejectIfExhausted(group) {
 					return
 				}
+				clear(skippedRefs)
+				exclude = 0
 				// 全冷却自动清除: 分组配置了 AllCooldownRetryBaseSeconds 且所有非禁用成员都在冷却中时,
 				// 清除全部冷却让 failover 依次重试每个成员, 而非空转到冷却自然到期。
 				// 退避间隔线性递增(base, 2*base, 3*base, …), 上限 AllCooldownRetryMaxSeconds,
@@ -338,9 +335,6 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 					}
 					continue
 				}
-				// 本请求已无可选成员: 先清除引用跳过标记再等待, 让等待结束后的重扫
-				// 能重新评估此前被结构性跳过的引用, 目标分组恢复后即可自动回流。
-				exclude = 0
 				if !request.wait(ctx, routeRecheckIntervalSeconds(group.RelayConfig)) {
 					return
 				}
@@ -356,21 +350,6 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 			// 嵌套引用选路也要按客户端协议做同协议优先排序, 与顶层 pickGroupItem 一致。
 			hops, failedIdx = resolveGroupRefChainSkipping(ctx, group, item, scopeKey, exclude, selectionSkipped, format)
 			if failedIdx >= 0 {
-				// 防热旋: 单个 exclude 变量记不住多个损坏的兄弟引用, 全部引用都结构性失效时
-				// 会交替重选形成紧循环。跳过次数超过成员总数即视为整组不可用, 退避一轮后
-				// 清空排除重新评估——等待窗口内目标分组的冷却可能到期恢复。
-				refSkips++
-				if refSkips > len(group.Items) {
-					refSkips = 0
-					exclude = 0
-					// 超限退避前同样整链无结论归还: 失败链沿途可能持有紧急额度或探测占用,
-					// 泄漏会累积耗尽紧急并发并虚增 SSE 汇总, 与下方非超限分支的释放语义一致。
-					releaseRefChainHops(hops)
-					if !request.wait(ctx, routeRecheckIntervalSeconds(group.RelayConfig)) {
-						return
-					}
-					continue
-				}
 				broken := hops[failedIdx]
 				// 整链按无结论归还沿途探测占用与紧急额度, 含失败跳自身可能持有的占用
 				// (原先由 recordRouteFailure 落账时归还, 现在不再走失败记账, 须在此一并释放)。
@@ -381,15 +360,14 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 				if broken.item.ID != item.ID {
 					clearSessionStickyByItem(group.ID, item.ID)
 				}
-				// 排除本轮顶层引用成员(failedIdx 为 0 时即失败跳自身), 重扫直接落到顶层下一优先级;
-				// 不留任何持久化惩罚, 下一个新请求会重新评估该引用, 目标分组恢复后自动回流。
-				exclude = item.ID
+				// 深层失败仍可选同组兄弟成员。
+				skippedRefs[broken.item.ID] = true
+				exclude = 0
 				continue
 			}
 			// 解析成功: 路由记账切到叶子分组, 统计仍记最终叶子渠道与成员。
 			group = hops[len(hops)-1].group
 			item = hops[len(hops)-1].item
-			refSkips = 0
 
 			// 叶子成员经关联取得渠道模型; 关联缺失说明渠道或其模型刚被删除(缓存快照悬空),
 			// 与成员指向已删渠道同等对待: 整链归还探测占用并清除粘合后等待重扫。
@@ -461,32 +439,17 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 			// 上下文装不下时跳过该成员, 不计成员失败。
 			contextWindow := effectiveContextWindow(channel, channelModel)
 			if relayConfig.ContextFitEnabled && !contextFitsWindow(raw.Body, contextWindow, channel.ID, channel.BaseURL, channelModel.Name) {
-				contextSkipped[item.ID] = true
+				rejections[item.ID] = errContextWindowTooSmall
 				if contextWindow > maxCandidateWindow {
 					maxCandidateWindow = contextWindow
 					maxCandidateTokens = estimateModelTokens(raw.Body, channel.ID, channel.BaseURL, channelModel.Name)
 				}
 				// 跳过不是失败, 整链占用须归还。
 				releaseRefChainHops(hops)
-				clearSessionStickyByItem(group.ID, item.ID)
-				if len(contextSkipped) >= routableCandidateCount(hops[0].group) {
-					// 报出请求规模与最大手动窗口, 调用方可据此截断请求或换模型。
-					requestTokens := maxCandidateTokens
-					if requestTokens <= 0 {
-						requestTokens = estimateDefaultTokens(estimateRequestTokens(raw.Body))
-					}
-					detail := fmt.Errorf(
-						"%s（请求约 %d token，手动窗口最大值 %d token）",
-						errContextWindowTooSmall.Error(),
-						requestTokens,
-						maxCandidateWindow,
-					)
-					request.markFailed(detail, "", nil)
-					recordErrorLog(request)
-					rejectRequest(c, inbound, detail)
+				if rejectIfExhausted(hops[0].group) {
 					return
 				}
-				exclude = item.ID
+				exclude = 0
 				continue
 			}
 
@@ -646,6 +609,9 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 				effective.ChannelProxy = &addr
 			}
 			modelLimit, _ := lookupModelLimit(channel.ModelLimits, channelModel.Name)
+			if strings.EqualFold(strings.TrimSpace(modelLimit.ThinkingLevel), "auto") {
+				effective.Models = []model.ChannelModel{*channelModel}
+			}
 			obs := observeRoundContext(channel, channelModel, raw.Body)
 			request.startRound(lifecycle.Stop, RoundTarget{
 				MemberID:      item.ID,
@@ -862,21 +828,16 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 				// 413 只说明本次请求体对当前成员过大, 不代表成员损坏:
 				// 请求内跳过并归还占用, 不写失败计数、不冷却健康成员。
 				if code, ok := UpstreamStatusCode(err); ok && code == http.StatusRequestEntityTooLarge {
-					infeasibleForRequest[item.ID] = code
+					rejections[item.ID] = errRequestTooLarge
 					if isContextOverflowRejection(err) {
 						tooLargeContextHint = true
 					}
 					request.releaseRoundLifecycle()
 					releaseRefChainHops(hops)
-					clearSessionStickyByItem(group.ID, item.ID)
-					if len(infeasibleForRequest) >= routableCandidateCount(hops[0].group) {
-						detail := requestInfeasibleError(infeasibleForRequest, tooLargeContextHint)
-						request.markFailed(detail, "", nil)
-						recordErrorLog(request)
-						rejectRequest(c, inbound, detail)
+					if rejectIfExhausted(hops[0].group) {
 						return
 					}
-					exclude = item.ID
+					exclude = 0
 					continue
 				}
 				// 渠道并发槽位满载的本地准入拒绝: acquire 等待 1 秒后仍无空位, 未发起任何
@@ -885,21 +846,14 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 				// 立即换下一优先级成员; 每个成员满载一次即记录, 全部成员都满载时按
 				// 503+Retry-After 终止请求, 让客户端稍后重试而非空耗轮次。
 				if errors.Is(err, errChannelConcurrencyFull) {
-					busyRejected[item.ID] = true
+					rejections[item.ID] = errAllChannelsBusy
 					request.releaseRoundLifecycle()
 					// 整链无结论释放(含叶子): 与清洗重试路径同语义, 防止候选占用滞留钉死整组。
 					releaseRefChainHops(hops)
-					// 分母改数"本请求自顶层可达且非禁用"的叶子成员, 而非叶子分组的 group.Items:
-					// group.Items 会混入引用成员(解析进别的分组)、禁用渠道成员、冷却成员,
-					// 它们都不会进入 busyRejected, 若直接取 len(group.Items) 要么虚高(永远凑不满, 空转烧轮次),
-					// 要么因叶子分组不含顶层其余成员而过早 503(引用场景丢弃尚未尝试的健康成员)。
-					if len(busyRejected) >= routableCandidateCount(hops[0].group) {
-						request.markFailed(errAllChannelsBusy, "", nil)
-						recordErrorLog(request)
-						rejectRequest(c, inbound, errAllChannelsBusy)
+					if rejectIfExhausted(hops[0].group) {
 						return
 					}
-					exclude = item.ID
+					exclude = 0
 					continue
 				}
 				// 上游 400 先尝试清洗请求体;
@@ -924,39 +878,19 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 				if code, ok := UpstreamStatusCode(err); ok && (code == http.StatusBadRequest || code == http.StatusNotFound || code == http.StatusUnprocessableEntity ||
 					(selectedKey.Key == "" && (code == http.StatusUnauthorized || code == http.StatusForbidden))) {
 					if isContextOverflowRejection(err) {
-						infeasibleForRequest[item.ID] = code
+						rejections[item.ID] = errContextWindowExceeded
 						releaseRefChainHops(hops)
-						clearSessionStickyByItem(group.ID, item.ID)
-						if len(infeasibleForRequest) >= routableCandidateCount(hops[0].group) {
-							detail := requestInfeasibleError(infeasibleForRequest, tooLargeContextHint)
-							request.markFailed(detail, "", nil)
-							recordErrorLog(request)
-							rejectRequest(c, inbound, detail)
+						if rejectIfExhausted(hops[0].group) {
 							return
 						}
-						exclude = item.ID
+						exclude = 0
 						continue
 					}
 					releaseRefChainHops(hops[:len(hops)-1])
-					// 同一成员反复出现确定性 4xx 只记一次, 集合按成员去重后与可达叶子数比较:
-					// 分母复用 routableLeafCount 而非 len(group.Items), 与满载终止同口径——
-					// group.Items 混入引用/禁用/冷却成员会虚高导致永不终止, 或叶子分组不含顶层其余成员导致过早终止。
 					recordRouteFailureIfReal(group, item.ID, failureCounts, err)
 					clearSessionStickyByItem(group.ID, item.ID)
-					nonRetryable[item.ID] = true
-					if len(nonRetryable)+len(infeasibleForRequest) >= routableCandidateCount(hops[0].group) {
-						infeasibleErr := requestInfeasibleError(infeasibleForRequest, tooLargeContextHint)
-						stateErr := infeasibleErr
-						if stateErr == nil {
-							stateErr = err
-						}
-						request.markFailed(stateErr, "", nil)
-						recordErrorLog(request)
-						if infeasibleErr != nil {
-							rejectRequest(c, inbound, infeasibleErr)
-						} else {
-							rejectRequest(c, inbound, errNoAvailableChannels)
-						}
+					rejections[item.ID] = err
+					if rejectIfExhausted(hops[0].group) {
 						return
 					}
 					exclude = item.ID
@@ -1062,6 +996,36 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 			// 紧随其后的 err = sse.Encode(...) 会把流内错误帧的 inspectErr 覆盖为 nil, 导致已交付
 			// 错误帧的流被误判为成功。firstErr 与外层 err(此处必为 nil)分离, 终态判定只看 firstErr。
 			var firstErr error
+			var streamRestorer *maskStream
+			var replayChunks []*httpclient.StreamEvent
+			if maskMapping != nil {
+				streamRestorer = newMaskStream(maskMapping)
+			}
+			writeEvent := func(event *httpclient.StreamEvent) error {
+				if relayConfig.EchoResponseModel {
+					event.Data = echoStreamResponseModel(event.Data, format, request.Model)
+				}
+				chunks = append(chunks, event)
+				encoded.Reset()
+				if encErr := sse.Encode(&encoded, sse.Event{Id: event.LastEventID, Event: event.Type, Data: event.Data}); encErr != nil {
+					return encErr
+				}
+				if !committed {
+					request.markCommitted()
+					committed = true
+				}
+				n, writeErr := c.Writer.Write(encoded.Bytes())
+				if writeErr == nil && n != encoded.Len() {
+					writeErr = io.ErrShortWrite
+				}
+				if writeErr != nil {
+					clientGone = true
+					return writeErr
+				}
+				c.Writer.Flush()
+				request.noteOutputChars(utf8.RuneCount(event.Data))
+				return nil
+			}
 			// 流空闲超时: 首有效内容后逐事件读取阶段, 相邻事件间隔超过配置即以明确终态终止。
 			// 计时器只覆盖阻塞的 result.events.Next(), 事件到达即重置; 不设全局 WriteTimeout,
 			// 只要事件持续到达就不会触发, 正常长 SSE 不受影响。
@@ -1166,70 +1130,32 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 					}
 					continue
 				}
-				// 脱敏还原: SSE 事件增量文本占位符→原文, StreamRestorer 跨 chunk 缓冲拼接(文档 01 §3.2、03)。
-				if streamRestorer != nil {
-					restored, restoreErr := restoreStreamEvent(event.Data, format, streamRestorer)
+				frames := []*httpclient.StreamEvent{event}
+				if streamRestorer != nil && firstErr == nil {
+					// 回放只使用还原前的推理。
+					if format == llm.APIFormatOpenAIChatCompletion {
+						replayChunks = append(replayChunks, event)
+					}
+					restored, restoreErr := streamRestorer.restore(event, format, verdict.terminal)
 					if restoreErr != nil {
+						firstErr = fmt.Errorf("restore masked stream event: %w", restoreErr)
+						break
+					}
+					frames = restored
+				}
+				for _, frame := range frames {
+					if writeErr := writeEvent(frame); writeErr != nil {
 						if firstErr == nil {
-							firstErr = fmt.Errorf("restore masked stream event: %w", restoreErr)
+							firstErr = writeErr
 						}
 						break
 					}
-					event.Data = restored
 				}
-				// 响应模型回显: 流式事件里的真实上游模型名改写回客户端请求的分组名。
-				if relayConfig.EchoResponseModel {
-					event.Data = echoStreamResponseModel(event.Data, format, request.Model)
-				}
-				chunks = append(chunks, event)
-				encoded.Reset()
-				// 编码错误独立判定, 不覆盖 firstErr(流语义错误优先); 编码失败属硬错误, 直接退出。
-				if encErr := sse.Encode(&encoded, sse.Event{Id: event.LastEventID, Event: event.Type, Data: event.Data}); encErr != nil {
-					if firstErr == nil {
-						firstErr = encErr
-					}
-					break
-				}
-				if !committed {
-					request.markCommitted()
-					committed = true
-				}
-				n, writeErr := c.Writer.Write(encoded.Bytes())
-				if writeErr == nil && n != encoded.Len() {
-					writeErr = io.ErrShortWrite
-				}
-				if writeErr != nil {
-					// 客户端写失败: 客户端已不可达, 保留首个真实失败, 不再补发终止帧。
-					if firstErr == nil {
-						firstErr = writeErr
-					}
-					clientGone = true
-					break
-				}
-				c.Writer.Flush()
-				// 累计已转发的输出字符数(按还原后 payload 的 UTF-8 字符近似)并节流发布,
-				// 供前端日志详情在流式进行中按累计字符/耗时实时折算输出速度(c/s)。
-				request.noteOutputChars(utf8.RuneCount(event.Data))
-				// 协议终态已交付: 立即结束转发, 不再阻塞等待上游关闭连接。
-				if last {
+				if last || firstErr != nil {
 					break
 				}
 			}
 			disarmIdle()
-			// 脱敏流式还原: 流结束后 Flush 各通道残留 pending, 作为各自字段的最终 delta
-			// 事件写给客户端(默认正文通道、reasoning_content 通道与每个 tool-call 槽位独立成帧)。
-			if streamRestorer != nil && firstErr == nil && !polluted && !clientGone {
-				for _, flushData := range flushStreamRestorer(streamRestorer, format) {
-					if len(flushData) == 0 {
-						continue
-					}
-					encoded.Reset()
-					if sse.Encode(&encoded, sse.Event{Data: flushData}) == nil {
-						c.Writer.Write(encoded.Bytes())
-						c.Writer.Flush()
-					}
-				}
-			}
 			// 流空闲超时以 roundCtx 取消形式浮出: 优先还原为明确错误, 不被误判为客户端取消或吞成成功。
 			if firstErr == nil && roundCtx.Err() != nil && errors.Is(context.Cause(roundCtx), errStreamIdleTimeout) {
 				firstErr = errStreamIdleTimeout
@@ -1240,17 +1166,24 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 					firstErr = streamErr
 				}
 			}
+			if streamRestorer != nil && !terminalSeen && firstErr == nil && !polluted && !noAnswerStop && !clientGone {
+				frames, flushErr := streamRestorer.flush([]string{""})
+				if flushErr != nil {
+					firstErr = fmt.Errorf("flush masked stream restore: %w", flushErr)
+				}
+				for _, frame := range frames {
+					if writeErr := writeEvent(frame); writeErr != nil {
+						firstErr = writeErr
+						break
+					}
+				}
+			}
 			result.Close()
 			request.releaseRoundLifecycle()
 			// 使用客户端协议转换器聚合已转发事件, 统一取得最终响应正文和用量。
-			responseBody, meta, aggregateErr := inbound.AggregateStreamChunks(context.WithoutCancel(ctx), chunks)
-			if aggregateErr == nil {
+			responseBody, meta, aggregateErr := aggregateRelayStream(context.WithoutCancel(ctx), format, inbound, chunks)
+			if meta.Usage != nil {
 				result.usage = meta.Usage
-			}
-			// 流式成功交付时同样采集 reasoning 回放缓存, 与非流式共用同一解析入口;
-			// 聚合失败或污染流的失败轮次不采集。
-			if firstErr == nil && !polluted && aggregateErr == nil && format == llm.APIFormatOpenAIChatCompletion {
-				collectReasonings(responseBody)
 			}
 			// 失败哨兵仅用于服务端终态记账/错误日志分类, 不再转化为发给客户端的错误帧。
 			frameFailure := firstErr
@@ -1289,15 +1222,8 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 			// 否则客户端把残缺流当成正常结束。缺 [DONE] 哨兵但终止原因合法的完整流
 			// (frameFailure == nil 且未污染) 仍合成正常终止帧规范收尾。
 			if committed && !clientGone && ctx.Err() == nil && !polluted && frameFailure == nil && !terminalSeen {
-				for _, frame := range terminalStreamFrames(format) {
-					encoded.Reset()
-					if sse.Encode(&encoded, sse.Event{Id: frame.LastEventID, Event: frame.Type, Data: frame.Data}) != nil {
-						break
-					}
-					if _, werr := c.Writer.Write(encoded.Bytes()); werr != nil {
-						break
-					}
-					c.Writer.Flush()
+				if frame := missingStreamSentinel(format); frame != nil {
+					frameFailure = writeEvent(frame)
 				}
 			}
 			if firstErr != nil || polluted || frameFailure != nil {
@@ -1337,6 +1263,15 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 				return
 			}
 			// 流已经完整交付且聚合成功, 这时才确认成员恢复并续上粘合。
+			if format == llm.APIFormatOpenAIChatCompletion {
+				if len(replayChunks) == 0 {
+					collectReasonings(responseBody)
+				} else if replay, _, replayErr := inbound.AggregateStreamChunks(context.WithoutCancel(ctx), replayChunks); replayErr != nil {
+					log.Warnf("aggregate masked reasoning replay: %v", replayErr)
+				} else {
+					collectReasonings(replay)
+				}
+			}
 			commitRouteOutcome(hops, scopeKey)
 			request.markSucceeded(string(responseBody), result.usage)
 			return
@@ -1535,20 +1470,44 @@ var errContextWindowExceeded = errors.New("请求上下文超出模型上限，�
 // errRequestTooLarge 表示全部候选均拒绝当前请求体。
 var errRequestTooLarge = errors.New("请求体超过上游限制（413），请减小上下文后重试")
 
-// requestInfeasibleError 汇总本请求的成员级不可用原因, 413 优先。
-func requestInfeasibleError(seen map[int]int, tooLargeContextHint bool) error {
-	for _, code := range seen {
-		if code == http.StatusRequestEntityTooLarge {
-			if tooLargeContextHint {
-				return fmt.Errorf("%w（输入可能超出上游上下文窗口）", errRequestTooLarge)
-			}
-			return errRequestTooLarge
+func exhaustedRequestError(top model.Group, rejections map[int]error, contextHint bool) error {
+	if len(rejections) == 0 {
+		return nil
+	}
+	var busy, tooLarge, overflow, window bool
+	var upstream error
+	for id := range routableLeaves(top) {
+		switch reason := rejections[id]; reason {
+		case nil:
+			return nil
+		case errAllChannelsBusy:
+			busy = true
+		case errRequestTooLarge:
+			tooLarge = true
+		case errContextWindowExceeded:
+			overflow = true
+		case errContextWindowTooSmall:
+			window = true
+		default:
+			upstream = reason
 		}
 	}
-	if len(seen) > 0 {
+	switch {
+	case busy:
+		return errAllChannelsBusy
+	case tooLarge && contextHint:
+		return fmt.Errorf("%w（输入可能超出上游上下文窗口）", errRequestTooLarge)
+	case tooLarge:
+		return errRequestTooLarge
+	case overflow:
 		return errContextWindowExceeded
+	case upstream != nil:
+		return upstream
+	case window:
+		return errContextWindowTooSmall
+	default:
+		return nil
 	}
-	return nil
 }
 
 // errAllRequestsStopped 在管理端「一键停止所有请求」置位期间作为入口与在途的统一终止原因;

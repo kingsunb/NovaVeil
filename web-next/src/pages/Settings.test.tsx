@@ -10,8 +10,8 @@ import { sampleChannel } from "@/test/fixtures/channels";
 
 const STORAGE_KEY = "nv-auth";
 
-function Wrapper({ children }: { children: React.ReactNode }) {
-  const qc = new QueryClient({
+function Wrapper({ children, client }: { children: React.ReactNode; client?: QueryClient }) {
+  const qc = client ?? new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return (
@@ -42,12 +42,62 @@ function jsonOk(data: unknown) {
   });
 }
 
-/**
- * 回归：Settings.tsx RetentionField 之前有
- *   useState(() => { setV(value) })
- * 的错误模式，导致 query 重新拉取后表单不更新。
- * 修后：用 useEffect 同步 value 到 localDraft。
- */
+describe("<SettingsPage /> 对话留存", () => {
+  it("各项独立加载，迟到的开关不覆盖天数草稿，重开时显示已保存值", async () => {
+    const user = userEvent.setup();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 } } });
+    let finishEnabled!: (response: Response) => void;
+    const enabled = new Promise<Response>((resolve) => { finishEnabled = resolve; });
+    let finishCap!: (response: Response) => void;
+    const cap = new Promise<Response>((resolve) => { finishCap = resolve; });
+    const writes: Array<{ key: string; value: string }> = [];
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      if (url.includes("/setting/set")) {
+        const body = JSON.parse(String(init?.body));
+        writes.push(body);
+        return Promise.resolve(jsonOk(body));
+      }
+      if (url.includes("conversation_log_enabled")) return enabled;
+      if (url.includes("conversation_dir_max_gb")) return cap;
+      if (url.includes("conversation_retention_days")) {
+        return Promise.resolve(jsonOk({ key: "conversation_retention_days", value: "7" }));
+      }
+      return Promise.resolve(jsonOk(null));
+    }));
+    render(<Wrapper client={client}><SettingsPage /></Wrapper>);
+    const open = () => user.click(screen.getByRole("button", { name: "对话留存" }));
+    await open();
+    const days = await screen.findByDisplayValue("7");
+    const toggle = screen.getByRole("switch", { name: "启用对话留存" });
+    const saveSwitch = screen.getByRole("button", { name: "保存 对话留存开关" });
+    const savePolicy = screen.getByRole("button", { name: "保存 对话留存策略" });
+    expect(toggle).toBeDisabled();
+    expect(saveSwitch).toBeDisabled();
+    await user.clear(days);
+    await user.type(days, "14");
+    expect(savePolicy).toBeDisabled();
+    finishCap(jsonOk({ key: "conversation_dir_max_gb", value: "9" }));
+    await screen.findByDisplayValue("9");
+    expect(saveSwitch).toBeDisabled();
+    finishEnabled(jsonOk({ key: "conversation_log_enabled", value: "1" }));
+    await waitFor(() => expect(toggle).toBeChecked());
+    expect(days).toHaveValue(14);
+    await user.click(toggle);
+    await user.click(saveSwitch);
+    await user.click(savePolicy);
+    await waitFor(() => expect(writes).toEqual([
+      { key: "conversation_log_enabled", value: "0" },
+      { key: "conversation_retention_days", value: "14" },
+    ]));
+    await waitFor(() => expect(savePolicy).toBeDisabled());
+    await user.click(screen.getByRole("button", { name: "外观" }));
+    await open();
+    expect(screen.getByRole("switch", { name: "启用对话留存" })).not.toBeChecked();
+    expect(screen.getByLabelText(/归档保留天数/)).toHaveValue(14);
+    expect(screen.getByLabelText(/目录硬预算/)).toHaveValue(9);
+  });
+});
+
 describe("<SettingsPage /> RetentionField 同步", () => {
   it("query 拉到 5 后，input 显示 5", async () => {
     vi.stubGlobal(
@@ -197,8 +247,8 @@ describe("<SettingsPage /> TesterSection 分组模型测试", () => {
  * STA-16: 导入成功后必须失效 channels / groups / keys 等全部受影响查询缓存，
  * 否则用户导入后立即浏览各分区仍看到旧值，基于旧值编辑会把导入覆盖回去。
  */
-describe("<SettingsPage /> BackupSection 导入后失效受影响查询", () => {
-  it("导入后 channels / groups / keys 等全部分区查询被标记为 invalidated", async () => {
+describe("<SettingsPage /> BackupSection 增量导入", () => {
+  it("先预检增量影响，确认后导入并失效受影响查询", async () => {
     const user = userEvent.setup();
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -237,12 +287,23 @@ describe("<SettingsPage /> BackupSection 导入后失效受影响查询", () => 
       vi.fn((url: string, init?: RequestInit) => {
         const method = (init?.method ?? "GET").toUpperCase();
         if (url.includes("/setting/import") && method === "POST") {
+          const data = url.includes("dry_run=true")
+            ? {
+                summary: {
+                  new: { channels: 1 },
+                  skipped: { groups: 2 },
+                  updated: { settings: 1 },
+                },
+                conflicts: [{ table: "groups", id: 2, desc: "分组 id=2 名称冲突，将跳过" }],
+                can_import: true,
+              }
+            : { rows_affected: { channels: 1, groups: 1, api_keys: 1, settings: 2 } };
           return Promise.resolve(
             new Response(
               JSON.stringify({
                 code: 200,
                 message: "success",
-                data: { rows_affected: { channels: 1, groups: 1, api_keys: 1, settings: 2 } },
+                data,
               }),
               { status: 200, headers: { "content-type": "application/json" } },
             ),
@@ -259,22 +320,33 @@ describe("<SettingsPage /> BackupSection 导入后失效受影响查询", () => 
     await user.click(screen.getByRole("button", { name: "备份" }));
     const fileInput = screen.getByLabelText("选择要导入的 JSON 文件");
     const dump = new File(
-      [JSON.stringify({ version: 1, channels: [{ key: "sk-IMPORT-PLAINTEXT" }], groups: [], api_keys: [], settings: [] })],
+      ['{"version":4, "channels":[{"id":1,"name":"test","base_url":"https://example.invalid","key":"sk-IMPORT-PLAINTEXT"}],"usage_buckets":[{"id":9007199254740993}]}'],
       "backup.json",
       { type: "application/json" },
     );
     await user.upload(fileInput, dump);
 
-    // 选文件只进入确认，不立刻导入。确认文案写明覆盖范围，交互与清空归档的 ConfirmButton 相同。
-    expect(screen.getByText(/覆盖现有渠道、分组、密钥和设置/)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("import-preview")).toBeInTheDocument());
+    expect(screen.getByText(/现有数据保留，主键或唯一键冲突行跳过，设置按 key 更新/)).toBeInTheDocument();
+    expect(screen.getByText("将跳过的冲突（1）")).toBeInTheDocument();
+    expect(screen.getByRole("table")).toHaveTextContent(/渠道\s*1\s*0\s*0/);
     const importCalls = () =>
       (fetch as unknown as { mock: { calls: Array<[string, RequestInit?]> } }).mock.calls.filter(
         ([url, init]) =>
           String(url).includes("/setting/import") &&
+          !String(url).includes("dry_run=true") &&
           (init?.method ?? "GET").toUpperCase() === "POST",
       );
+    const previewCalls = () =>
+      (fetch as unknown as { mock: { calls: Array<[string, RequestInit?]> } }).mock.calls.filter(
+        ([url, init]) =>
+          String(url).includes("/setting/import?dry_run=true") &&
+          (init?.method ?? "GET").toUpperCase() === "POST",
+      );
+    expect(previewCalls()).toHaveLength(1);
+    expect(previewCalls()[0][1]?.body).toBe(await dump.text());
     expect(importCalls()).toHaveLength(0);
-    await user.click(screen.getByRole("button", { name: "确认导入" }));
+    await user.click(screen.getByRole("button", { name: "确认增量导入" }));
     expect(importCalls()).toHaveLength(0);
     await user.click(screen.getByRole("button", { name: "再次点击确认" }));
 
@@ -282,6 +354,7 @@ describe("<SettingsPage /> BackupSection 导入后失效受影响查询", () => 
     await waitFor(() => {
       expect(screen.getByTestId("import-summary")).toBeInTheDocument();
     });
+    expect(importCalls()[0][1]?.body).toBe(await dump.text());
     const held = qc.getMutationCache().getAll().some((mutation) => {
       const blob = JSON.stringify({
         data: mutation.state.data,
@@ -303,6 +376,74 @@ describe("<SettingsPage /> BackupSection 导入后失效受影响查询", () => 
     expect(qc.getQueryState(["log-stop-all-state"])?.isInvalidated).toBe(true);
     expect(qc.getQueryState(["model-eval", "queue", "list"])?.isInvalidated).toBe(true);
 
+    vi.unstubAllGlobals();
+  });
+
+  it("重新预检期间不允许再次预检或按旧结果提交", async () => {
+    const user = userEvent.setup();
+    const summary = { new: { groups: 1 }, skipped: {}, updated: {} };
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { finish = resolve; });
+    const preview = vi.fn()
+      .mockResolvedValueOnce(jsonOk({ summary, can_import: true }))
+      .mockReturnValueOnce(pending);
+    vi.stubGlobal("fetch", vi.fn((url: string) =>
+      url.includes("/setting/import") ? preview() : Promise.resolve(jsonOk(null)),
+    ));
+    render(<SettingsPage />, { wrapper: Wrapper });
+    await user.click(screen.getByRole("button", { name: "备份" }));
+    const input = screen.getByLabelText("选择要导入的 JSON 文件");
+    await user.upload(input, new File(
+      [JSON.stringify({ version: 4, groups: [{ id: 1, name: "test" }] })],
+      "recheck.json",
+      { type: "application/json" },
+    ));
+    await user.click(await screen.findByRole("button", { name: "重新预检" }));
+    await screen.findByText(/正在预检 recheck.json/);
+    expect(input).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "重新预检" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "确认增量导入" })).not.toBeInTheDocument();
+    finish(jsonOk({ summary, can_import: false, cycles: ["分组引用循环"] }));
+    await screen.findByText(/不能提交导入/);
+    expect(input).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "确认增量导入" })).not.toBeInTheDocument();
+    expect(preview).toHaveBeenCalledTimes(2);
+    vi.unstubAllGlobals();
+  });
+
+  it("预检存在无效引用时不显示提交按钮，也不执行导入", async () => {
+    const user = userEvent.setup();
+    const fetch = vi.fn((url: string, init?: RequestInit) => {
+      if (url.includes("/setting/import") && init?.method === "POST") {
+        return Promise.resolve(jsonOk({
+          summary: { new: {}, skipped: {}, updated: {} },
+          invalid_refs: [{ table: "group_items", id: 7, desc: "成员引用的分组不存在" }],
+          can_import: false,
+        }));
+      }
+      return Promise.resolve(jsonOk(null));
+    });
+    vi.stubGlobal("fetch", fetch);
+    render(<SettingsPage />, { wrapper: Wrapper });
+    await user.click(screen.getByRole("button", { name: "备份" }));
+    await user.upload(
+      screen.getByLabelText("选择要导入的 JSON 文件"),
+      new File([JSON.stringify({ version: 4, groups: [], group_items: [{ id: 7, group_id: 8 }] })], "invalid-backup.json", {
+        type: "application/json",
+      }),
+    );
+
+    await waitFor(() => expect(screen.getByTestId("import-preview")).toBeInTheDocument());
+    expect(screen.getByText("无效引用（1）")).toBeInTheDocument();
+    expect(screen.getByText(/不能提交导入/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "确认增量导入" })).not.toBeInTheDocument();
+    const actualImportCalls = fetch.mock.calls.filter(
+      ([url, init]) =>
+        url.includes("/setting/import") &&
+        !url.includes("dry_run=true") &&
+        (init?.method ?? "GET").toUpperCase() === "POST",
+    );
+    expect(actualImportCalls).toHaveLength(0);
     vi.unstubAllGlobals();
   });
 });
@@ -355,7 +496,7 @@ describe("<SettingsPage /> 调用客户端统计", () => {
 
     // 设置控件存在
     const input = await screen.findByLabelText("客户端统计最大保留条数") as HTMLInputElement;
-    expect(input.value).toBe("5000");
+    await waitFor(() => expect(input.value).toBe("5000"));
 
     // 修改并保存
     await user.clear(input);
@@ -369,6 +510,7 @@ describe("<SettingsPage /> 调用客户端统计", () => {
       const body = JSON.parse(setCalls[setCalls.length - 1][1]?.body as string);
       expect(body.key).toBe("client_stat_max_count");
       expect(body.value).toBe("8000");
+      expect(fetchMock.mock.calls.filter(([url]) => url.includes("/log/client-stats"))).toHaveLength(2);
     });
   });
 });

@@ -3,8 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { api } from "@/lib/api";
-import type { Channel, ChannelTestResult } from "@/lib/types";
+import { toast } from "sonner";
+import { api, APIError } from "@/lib/api";
+import type { Channel, ChannelTestResult, FetchedModel } from "@/lib/types";
 import { DEFAULT_TEST_MESSAGE } from "@/lib/constants";
 import { zhCN } from "@/locales/zh-CN";
 import { sampleChannel } from "@/test/fixtures/channels";
@@ -24,12 +25,14 @@ function reply(content: string): ChannelTestResult {
   return { model: "gpt-4o", content, latency_ms: 123, prompt_tokens: 2, completion_tokens: 1 };
 }
 
-function mountEditor(initial: Channel | null = null) {
+type EditorTarget = Channel | "new" | null;
+
+function mountEditor(initial: EditorTarget = null) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   client.setQueryData(["setting", "channel_test_message"], { key: "channel_test_message", value: DEFAULT_TEST_MESSAGE });
   const onClose = vi.fn();
   const onSaved = vi.fn();
-  const view = (channel: Channel | null) => (
+  const view = (channel: EditorTarget) => (
     <StrictMode>
       <QueryClientProvider client={client}>
         <ChannelEditor channel={channel} onClose={onClose} onSaved={onSaved} />
@@ -40,7 +43,8 @@ function mountEditor(initial: Channel | null = null) {
   return {
     ...rendered,
     client,
-    show: (channel: Channel | null) => rendered.rerender(view(channel)),
+    onSaved,
+    show: (channel: EditorTarget) => rendered.rerender(view(channel)),
   };
 }
 
@@ -167,5 +171,267 @@ describe("渠道编辑器测试结果", () => {
     });
     expect(screen.queryByText("旧密钥批次错误")).not.toBeInTheDocument();
     expect(test).toHaveBeenLastCalledWith(sampleChannel.id, "gpt-4o", "自定义问题");
+  });
+});
+
+describe("渠道编辑器拉取与保存", () => {
+  async function fillNewChannel(user: ReturnType<typeof userEvent.setup>, name: string) {
+    await user.type(screen.getByPlaceholderText("例如：OpenAI-Production"), name);
+    await user.type(screen.getByPlaceholderText("https://api.example.com/v1"), "https://example.com");
+  }
+
+  it.each(["成功", "失败"])("取消后重开新建渠道，旧自动拉取%s都不创建渠道", async (outcome) => {
+    const old = deferred<FetchedModel[]>();
+    const fetchModels = vi.spyOn(api, "fetchModels").mockReturnValueOnce(old.promise);
+    const create = vi.spyOn(api, "createChannel").mockResolvedValue(sampleChannel);
+    const user = userEvent.setup();
+    const editor = mountEditor("new");
+    await fillNewChannel(user, "first");
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    expect(fetchModels).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole("button", { name: "取消" }));
+    editor.show(null);
+    editor.show("new");
+    await fillNewChannel(user, "second");
+    expect(screen.getByRole("button", { name: "保存" })).toBeEnabled();
+    await act(async () => {
+      if (outcome === "成功") old.resolve([{ name: "old-model" }]);
+      else old.reject(new Error("上游超时"));
+    });
+    expect(create).not.toHaveBeenCalled();
+    expect(screen.getByDisplayValue("second")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "模型 (0)" })).toBeInTheDocument();
+  });
+
+  it.each(["成功", "失败"])("自动拉取%s时草稿已变更，保留手动新增的模型并等待重新保存", async (outcome) => {
+    const pending = deferred<FetchedModel[]>();
+    const fetchModels = vi.spyOn(api, "fetchModels").mockReturnValueOnce(pending.promise);
+    const create = vi.spyOn(api, "createChannel").mockResolvedValue(sampleChannel);
+    const warning = vi.spyOn(toast, "warning");
+    const user = userEvent.setup();
+    mountEditor("new");
+    await fillNewChannel(user, "draft");
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    await user.click(screen.getByRole("button", { name: "模型 (0)" }));
+    expect(screen.getByRole("button", { name: "拉取" })).toBeDisabled();
+    await user.type(screen.getByPlaceholderText(/手动添加模型名/), "manual-model{Enter}");
+    await act(async () => {
+      if (outcome === "成功") pending.resolve([{ name: "auto-model" }]);
+      else pending.reject(new Error("上游不可用"));
+    });
+    expect(create).not.toHaveBeenCalled();
+    expect(warning).toHaveBeenCalledWith(zhCN.channelEditor.draftChanged("auto"));
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    expect(fetchModels).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[0][0].models).toEqual([
+      { name: "manual-model", id: 0, channel_id: 0, source: "manual" },
+    ]);
+  });
+
+  it.each(["成功", "空列表", "失败"])("未修改草稿时按自动拉取结果创建一次渠道，拉取%s", async (outcome) => {
+    const fetchModels = vi.spyOn(api, "fetchModels");
+    if (outcome === "失败") fetchModels.mockRejectedValueOnce(new Error("上游不可用"));
+    else fetchModels.mockResolvedValueOnce(outcome === "成功" ? [{ name: "a" }, { name: "a" }] : []);
+    const create = vi.spyOn(api, "createChannel").mockResolvedValue(sampleChannel);
+    const user = userEvent.setup();
+    const editor = mountEditor("new");
+    await fillNewChannel(user, "draft");
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(editor.onSaved).toHaveBeenCalledTimes(1));
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[0][0].models.map((m) => m.name)).toEqual(outcome === "成功" ? ["a"] : []);
+  });
+
+  it("切换渠道后旧手动拉取不能打开选择器或结束新请求", async () => {
+    const old = deferred<FetchedModel[]>();
+    const current = deferred<FetchedModel[]>();
+    vi.spyOn(api, "fetchModels").mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+    const user = userEvent.setup();
+    const editor = mountEditor(sampleChannel);
+    await openModels(user);
+    await user.click(screen.getByRole("button", { name: "拉取" }));
+    const second = { ...sampleChannel, id: 2, name: "second" };
+    editor.show(second);
+    await openModels(user);
+    await user.click(screen.getByRole("button", { name: "拉取" }));
+    editor.show({ ...second, enabled: false });
+    await act(async () => { old.resolve([{ name: "old-model" }]); });
+    expect(screen.queryByText("old-model")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "拉取" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "保存" })).toBeDisabled();
+    await act(async () => { current.resolve([{ name: "new-model" }]); });
+    expect(await screen.findByText("new-model")).toBeInTheDocument();
+  });
+
+  it("手动拉取中修改地址，旧地址返回的模型不能进入选择器", async () => {
+    const pending = deferred<FetchedModel[]>();
+    vi.spyOn(api, "fetchModels").mockReturnValueOnce(pending.promise);
+    const warning = vi.spyOn(toast, "warning");
+    const user = userEvent.setup();
+    mountEditor(sampleChannel);
+    await openModels(user);
+    await user.click(screen.getByRole("button", { name: "拉取" }));
+    await user.click(screen.getByRole("button", { name: "凭据" }));
+    await user.type(screen.getByDisplayValue(sampleChannel.base_url), "/v1");
+    await act(async () => { pending.resolve([{ name: "old-model" }]); });
+    expect(warning).toHaveBeenCalledWith(zhCN.channelEditor.draftChanged("manual"));
+    expect(screen.getByDisplayValue(`${sampleChannel.base_url}/v1`)).toBeInTheDocument();
+    expect(screen.queryByText("old-model")).not.toBeInTheDocument();
+  });
+
+  it("旧保存成功只刷新列表，不关闭重开的同一渠道", async () => {
+    const old = deferred<Channel>();
+    const update = vi.spyOn(api, "updateChannel").mockReturnValueOnce(old.promise);
+    const user = userEvent.setup();
+    const editor = mountEditor(sampleChannel);
+    editor.client.setQueryData(["channels"], [sampleChannel]);
+    await user.type(screen.getByDisplayValue(sampleChannel.name), "-first");
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    editor.show(null);
+    editor.show(sampleChannel);
+    await user.type(screen.getByDisplayValue(sampleChannel.name), "-second");
+    await act(async () => { old.resolve({ ...sampleChannel, name: "first" }); });
+    await waitFor(() => expect(editor.client.getQueryState(["channels"])?.isInvalidated).toBe(true));
+    expect(editor.onSaved).not.toHaveBeenCalled();
+    expect(screen.getByDisplayValue(`${sampleChannel.name}-second`)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "保存" })).toBeEnabled();
+  });
+});
+
+describe("渠道模型集合更新", () => {
+  it.each(["手动", "拉取"])("%s重加旧模型沿用原顺序，只能在新增模型间调序", async (method) => {
+    const channel = {
+      ...sampleChannel,
+      models: [{ ...sampleChannel.models[0], context_window: 12345 }, sampleChannel.models[1]],
+      model_limits: { "gpt-4o": { context_window: 8192, max_output: 2048 } },
+    };
+    const update = vi.spyOn(api, "updateChannel").mockResolvedValue(channel);
+    vi.spyOn(api, "fetchModels").mockResolvedValue([{ name: " gpt-4o " }]);
+    const user = userEvent.setup();
+    mountEditor(channel);
+    await openModels(user);
+    if (method === "手动") {
+      await user.click(screen.getByRole("button", { name: "移除 gpt-4o" }));
+    } else {
+      await user.click(screen.getByRole("checkbox", { name: "选中 gpt-4o" }));
+      await user.click(screen.getByRole("button", { name: "删除所选 (1)" }));
+    }
+    await user.type(screen.getByPlaceholderText(/手动添加模型名/), "first{Enter}second{Enter}");
+    if (method === "手动") {
+      await user.type(screen.getByPlaceholderText(/手动添加模型名/), "gpt-4o{Enter}");
+    } else {
+      await user.click(screen.getByRole("button", { name: "拉取" }));
+      await user.click(await screen.findByRole("button", { name: /确认添加 \(1\)/ }));
+    }
+    expect(screen.getByRole("button", { name: "下移 gpt-4o" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "下移 gpt-4o-mini" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "上移 first" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "上移 second" }));
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    expect(update.mock.calls[0][0]).not.toHaveProperty("model_limits");
+    expect(update.mock.calls[0][0].models).toEqual([
+      ...channel.models,
+      { id: 0, channel_id: channel.id, name: "second", source: "manual" },
+      { id: 0, channel_id: channel.id, name: "first", source: "manual" },
+    ]);
+  });
+
+  it("未修改模型时不提交 models 全量替换", async () => {
+    const update = vi.spyOn(api, "updateChannel").mockResolvedValue(sampleChannel);
+    const user = userEvent.setup();
+    const editor = mountEditor(sampleChannel);
+    const name = screen.getByDisplayValue(sampleChannel.name);
+    await user.clear(name);
+    await user.type(name, "renamed-channel");
+    editor.show({
+      ...sampleChannel,
+      enabled: false,
+      sort: 9,
+      proxy: true,
+      keys: [],
+      model_limits: { "gpt-4o": { max_output: 2048 } },
+      models: sampleChannel.models.slice(0, 1),
+    });
+    await user.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    const request = update.mock.calls[0][0];
+    expect(request).toEqual({ id: sampleChannel.id, name: "renamed-channel" });
+  });
+
+  it.each([
+    { channel: { ...sampleChannel, key_masked: undefined }, patch: { keys: [] } },
+    { channel: { ...sampleChannel, keys: [] }, patch: { key: "" } },
+    { channel: sampleChannel, patch: { key: "", keys: [] } },
+  ])("删除最后一行显式清空相应密钥字段 $patch", async ({ channel, patch }) => {
+    const update = vi.spyOn(api, "updateChannel").mockResolvedValue(sampleChannel);
+    const user = userEvent.setup();
+    mountEditor(channel);
+    await user.click(screen.getByRole("button", { name: "删除 Key" }));
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(update).toHaveBeenCalledWith({ id: sampleChannel.id, ...patch }));
+  });
+
+  it("模型有改动时提交打开时的基线，避免旧草稿覆盖同步结果", async () => {
+    const update = vi.spyOn(api, "updateChannel").mockResolvedValue(sampleChannel);
+    const user = userEvent.setup();
+    const editor = mountEditor(sampleChannel);
+
+    await openModels(user);
+    await user.click(screen.getByRole("button", { name: "移除 gpt-4o-mini" }));
+    editor.show({
+      ...sampleChannel,
+      models: [
+        ...sampleChannel.models,
+        { id: 102, channel_id: sampleChannel.id, name: "gpt-4.1", source: "auto" },
+      ],
+    });
+    await user.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    const request = update.mock.calls[0][0];
+    expect(request.models?.map((model) => model.name)).toEqual(["gpt-4o"]);
+    expect(request.models_baseline).toEqual(sampleChannel.models);
+  });
+
+  it("模型冲突后刷新渠道列表并保留待核对的草稿", async () => {
+    vi.spyOn(api, "updateChannel").mockRejectedValue(new APIError(409, "模型列表已变更", null));
+    const user = userEvent.setup();
+    const editor = mountEditor(sampleChannel);
+    editor.client.setQueryData(["channels"], [sampleChannel]);
+    await openModels(user);
+    await user.click(screen.getByRole("button", { name: "移除 gpt-4o-mini" }));
+    await user.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => expect(editor.client.getQueryState(["channels"])?.isInvalidated).toBe(true));
+    expect(screen.getByRole("button", { name: "模型 (1)" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "移除 gpt-4o-mini" })).not.toBeInTheDocument();
+  });
+
+  it("清空模型时提交空数组并仅清除已移除模型的限制", async () => {
+    const update = vi.spyOn(api, "updateChannel").mockResolvedValue({ ...sampleChannel, models: [] });
+    const user = userEvent.setup();
+    const editor = mountEditor({
+      ...sampleChannel,
+      model_limits: { "gpt-4o": { max_output: 2048 }, other: { context_window: 4096 } },
+    });
+    const affected = [["groups"], ["model-eval", "rank", "list"], ["token-densities"]];
+    for (const key of affected) editor.client.setQueryData(key, []);
+    await openModels(user);
+    for (const model of sampleChannel.models) {
+      await user.click(screen.getByRole("button", { name: `移除 ${model.name}` }));
+    }
+    await user.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => expect(editor.onSaved).toHaveBeenCalledTimes(1));
+    for (const key of affected) expect(editor.client.getQueryState(key)?.isInvalidated).toBe(true);
+    expect(update.mock.calls[0][0]).toMatchObject({
+      models: [],
+      models_baseline: sampleChannel.models,
+      model_limits: { other: { context_window: 4096 } },
+    });
   });
 });

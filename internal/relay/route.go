@@ -72,84 +72,59 @@ func channelDisabledForRouting(item model.GroupItem) bool {
 	return isWarpProxy(channel) && warpChannelBlocked(channel.ID)
 }
 
-// routableLeafCount 统计从指定分组可达、且真的会触及渠道并发准入(可能命中 errChannelConcurrencyFull)
-// 的叶子渠道成员数量, 作为"全部成员满载"判定的分母。只计入非引用、渠道未禁用的成员:
-// 引用成员只是跨分组跳板, 会被引用链解析进别的分组, 本身不参与并发准入;
-// 禁用渠道成员在选路阶段即被跳过, 二者都不可能进入 busyRejected——
-// 若计入分母会虚高, 使"全部满载"永远凑不满而空转烧轮次; 引用可跨组, 因此计数沿引用链展开。
-// 冷却成员仍计入: 冷却到期后会被重试并可能满载, 计入可避免过早按 503 终止。
-// 沿引用链展开时以 visited 按分组 ID 去重截断环形/复引用, 与转发解析的防环口径一致。
-func routableLeafCount(top model.Group) int {
-	return routableLeafCountFrom(top, make(map[int]bool))
+// 从顶层收集可达叶子，冷却成员仍计入。
+func routableLeaves(top model.Group) map[int]bool {
+	leaves := make(map[int]bool)
+	scanRoutableLeaves(top, leaves, nil)
+	return leaves
 }
 
-func routableLeafCountFrom(g model.Group, visited map[int]bool) int {
-	if visited[g.ID] {
-		return 0
-	}
-	visited[g.ID] = true
-	n := 0
-	for _, item := range g.Items {
-		if item.IsGroupRef() {
-			ref, err := groupLookupFunc(item.RefGroupName)
-			if err != nil {
-				continue // 目标分组不可得: 该引用不可达, 不落到任何叶子。
-			}
-			if visited[ref.ID] {
+// 非空子树全部被拒时跳过其引用。
+func scanRoutableLeaves(top model.Group, leaves, skipped map[int]bool) {
+	type availability uint8
+	const (
+		empty availability = iota
+		allSkipped
+		hasCandidate
+	)
+	visited := make(map[int]availability)
+	var visit func(model.Group) availability
+	visit = func(group model.Group) availability {
+		if known, ok := visited[group.ID]; ok {
+			return known
+		}
+		visited[group.ID] = empty
+		state := empty
+		for _, item := range group.Items {
+			if group.Mode == model.GroupModeManual && item.ID != group.ActiveItemID {
 				continue
 			}
-			if ref.Mode == model.GroupModeManual {
-				// 手动分组只尝试激活成员。
-				visited[ref.ID] = true
-				if next := itemOf(ref, ref.ActiveItemID); next.ID != 0 {
-					n += routableItemLeafCount(next, visited)
+			if item.IsGroupRef() {
+				if ref, err := groupLookupFunc(item.RefGroupName); err == nil {
+					child := visit(ref)
+					if child == allSkipped {
+						skipped[item.ID] = true
+					}
+					state = max(state, child)
 				}
 				continue
 			}
-			n += routableLeafCountFrom(ref, visited)
-			continue
+			if channelDisabledForRouting(item) {
+				continue
+			}
+			if leaves != nil {
+				leaves[item.ID] = true
+			}
+			if skipped[item.ID] {
+				state = max(state, allSkipped)
+			} else {
+				state = hasCandidate
+			}
 		}
-		if channelDisabledForRouting(item) {
-			continue
-		}
-		n++
+		visited[group.ID] = state
+		return state
 	}
-	return n
-}
-
-// 按模式返回实际候选数。
-func routableCandidateCount(group model.Group) int {
-	if group.Mode != model.GroupModeManual {
-		return routableLeafCount(group)
-	}
-	item := itemOf(group, group.ActiveItemID)
-	if item.ID == 0 {
-		return 0
-	}
-	return routableItemLeafCount(item, map[int]bool{group.ID: true})
-}
-
-// 统计手动当前成员实际可达的叶子数。
-func routableItemLeafCount(item model.GroupItem, visited map[int]bool) int {
-	if !item.IsGroupRef() {
-		if channelDisabledForRouting(item) {
-			return 0
-		}
-		return 1
-	}
-	ref, err := groupLookupFunc(item.RefGroupName)
-	if err != nil || visited[ref.ID] {
-		return 0
-	}
-	if ref.Mode == model.GroupModeManual {
-		visited[ref.ID] = true
-		next := itemOf(ref, ref.ActiveItemID)
-		if next.ID == 0 {
-			return 0
-		}
-		return routableItemLeafCount(next, visited)
-	}
-	return routableLeafCountFrom(ref, visited)
+	visit(top)
 }
 
 // pickGroupItem 按分组模式选择本轮目标成员, 没有可用成员时返回零值; group.Items 已按 Priority 升序排列。

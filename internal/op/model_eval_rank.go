@@ -83,8 +83,32 @@ func ModelEvalRankUpsert(ctx context.Context, rank *model.ModelEvalRank) error {
 	if !isRankableOutcome(rank.Outcome) {
 		return nil
 	}
+	if rank.SourceEvalID != 0 {
+		channelCacheWriteMu.Lock()
+		defer channelCacheWriteMu.Unlock()
+	}
+	return upsertModelEvalRank(ctx, rank, false)
+}
+
+func upsertModelEvalRank(ctx context.Context, rank *model.ModelEvalRank, fromHistory bool) error {
 	modelEvalRankMu.Lock()
 	defer modelEvalRankMu.Unlock()
+	if rank.SourceEvalID != 0 {
+		var current model.ChannelModel
+		err := db.GetDB().WithContext(ctx).
+			Select("id", "channel_id", "name").
+			First(&current, rank.ChannelModelID).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrEvalRankModelUnavailable
+		}
+		if err != nil {
+			return err
+		}
+		// 丢弃已失效模型的迟到评估。
+		if current.ChannelID != rank.ChannelID || current.Name != rank.ModelName {
+			return ErrEvalRankModelUnavailable
+		}
+	}
 	if len(rank.Content) > model.ModelEvalMaxContentBytes {
 		rank.Content = truncateUTF8Bytes(rank.Content, model.ModelEvalMaxContentBytes)
 		rank.ContentTruncated = true
@@ -106,7 +130,12 @@ func ModelEvalRankUpsert(ctx context.Context, rank *model.ModelEvalRank) error {
 		} else {
 			rank.Position = pos
 		}
-		return db.GetDB().WithContext(ctx).Model(&model.ModelEvalRank{}).Where("id = ?", existing.ID).Updates(map[string]interface{}{
+		update := db.GetDB().WithContext(ctx).Model(&model.ModelEvalRank{}).Where("id = ?", existing.ID)
+		if !fromHistory && rank.SourceEvalID != 0 {
+			// 手选历史允许切回旧结果
+			update = update.Where("source_eval_id IS NULL OR source_eval_id <= ?", rank.SourceEvalID)
+		}
+		return update.Updates(map[string]interface{}{
 			"channel_model_id":  rank.ChannelModelID,
 			"channel_name":      rank.ChannelName,
 			"channel_type":      rank.ChannelType,
@@ -233,9 +262,8 @@ func ModelEvalRankFromHistory(ctx context.Context, evalID int64) ([]model.ModelE
 	if !isRankableOutcome(record.Outcome) {
 		return nil, ErrEvalRankErrorOutcome
 	}
-	if _, err := ChannelModelGet(record.ChannelModelID); err != nil {
-		return nil, ErrEvalRankModelUnavailable
-	}
+	channelCacheWriteMu.Lock()
+	defer channelCacheWriteMu.Unlock()
 	channel, err := ChannelGetCore(record.ChannelID)
 	if err != nil {
 		return nil, ErrEvalRankModelUnavailable
@@ -259,7 +287,7 @@ func ModelEvalRankFromHistory(ctx context.Context, evalID int64) ([]model.ModelE
 		LatencyMS:        record.LatencyMS,
 		SourceEvalID:     record.ID,
 	}
-	if err := ModelEvalRankUpsert(ctx, rank); err != nil {
+	if err := upsertModelEvalRank(ctx, rank, true); err != nil {
 		return nil, err
 	}
 	return ModelEvalRankList(ctx)
@@ -274,7 +302,8 @@ func ModelEvalRankManualAdd(ctx context.Context, channelModelIDs []int) ([]model
 		return []model.ModelEvalRankSummary{}, nil
 	}
 
-	// 先解析渠道模型快照, 事务外失败不占锁; 命中缓存即返回。
+	channelCacheWriteMu.Lock()
+	defer channelCacheWriteMu.Unlock()
 	type candidate struct {
 		key  string
 		rank model.ModelEvalRank

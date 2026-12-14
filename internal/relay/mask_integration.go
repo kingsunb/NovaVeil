@@ -3,6 +3,7 @@ package relay
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/kingsunb/NovaVeil/internal/op"
 	"github.com/kingsunb/NovaVeil/internal/relay/mask"
 	"github.com/looplj/axonhub/llm"
+	"github.com/looplj/axonhub/llm/httpclient"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -118,90 +120,409 @@ func restoreNonStream(body []byte, mapping *mask.Mapping) []byte {
 	return mask.RestoreJSONBytes(body, mapping)
 }
 
-// restoreStreamEvent 对单个 SSE 事件的增量文本执行占位符还原。
-//
-// 按客户端协议提取增量文本字段, 用 StreamRestorer.Push 做跨 chunk 缓冲拼接还原后写回。
-// sjson.SetBytes 自动处理 JSON 转义, 保证还原后的 JSON 结构合法。
-// reasoning_content 使用独立通道 "reasoning" 缓冲, 避免与 content 通道的 pending 混合。
-// tool_calls.N.function.arguments 按槽位独立缓冲还原(跨 chunk 拆分的占位符可闭合)。
-// 缓冲字段置空，保留事件其余字段。
-func restoreStreamEvent(data []byte, format llm.APIFormat, restorer *mask.StreamRestorer) ([]byte, error) {
+const (
+	maxMaskPendingChannels = 256
+	maxMaskTemplateBytes   = 16 * 1024
+)
+
+type maskStream struct {
+	*mask.StreamRestorer
+	tails          map[string]maskTail
+	sequenceOffset int64
+}
+
+type maskTail struct {
+	event httpclient.StreamEvent
+	path  string
+}
+
+type maskDelta struct {
+	path  string
+	kind  string
+	index int
+	part  int
+}
+
+func newMaskStream(mapping *mask.Mapping) *maskStream {
+	return &maskStream{StreamRestorer: mask.NewStreamRestorer(mapping), tails: make(map[string]maskTail)}
+}
+
+func streamEventIndex(value gjson.Result, path string) (int, error) {
+	var index int
+	if value.Type != gjson.Number {
+		return 0, fmt.Errorf("%s must be a non-negative integer", path)
+	}
+	if err := json.Unmarshal([]byte(value.Raw), &index); err != nil || index < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative integer", path)
+	}
+	return index, nil
+}
+
+func chatChoiceIndex(choice gjson.Result, pos, count int) (int, error) {
+	value := choice.Get("index")
+	if !value.Exists() && count == 1 {
+		return 0, nil
+	}
+	return streamEventIndex(value, fmt.Sprintf("choices[%d].index", pos))
+}
+
+func chatMaskDeltas(data []byte) ([]maskDelta, error) {
+	var fields []maskDelta
+	choices := gjson.GetBytes(data, "choices").Array()
+	for i, choice := range choices {
+		index, err := chatChoiceIndex(choice, i, len(choices))
+		if err != nil {
+			return nil, err
+		}
+		base := "choices." + itoa(i) + ".delta."
+		delta := choice.Get("delta")
+		for _, kind := range []string{"content", "reasoning_content", "reasoning", "refusal", "function_call.arguments"} {
+			if delta.Get(kind).Type == gjson.String {
+				fields = append(fields, maskDelta{path: base + kind, kind: kind, index: index})
+			}
+		}
+		if content := delta.Get("content"); content.IsArray() {
+			blocks := content.Array()
+			for j, block := range blocks {
+				kind := block.Get("type").String()
+				if kind != "text" && kind != "output_text" {
+					continue
+				}
+				part := j
+				if block.Get("index").Exists() {
+					part, err = streamEventIndex(block.Get("index"), fmt.Sprintf("choices[%d].delta.content[%d].index", i, j))
+					if err != nil {
+						return nil, err
+					}
+				}
+				fields = append(fields, maskDelta{base + "content." + itoa(j) + ".text", kind, index, part})
+			}
+		}
+		calls := delta.Get("tool_calls")
+		if calls.Type == gjson.Null {
+			continue
+		}
+		if !calls.IsArray() {
+			return nil, fmt.Errorf("choices[%d].delta.tool_calls must be an array", i)
+		}
+		for j, call := range calls.Array() {
+			part, err := streamEventIndex(call.Get("index"), fmt.Sprintf("choices[%d].delta.tool_calls[%d].index", i, j))
+			if err != nil {
+				return nil, err
+			}
+			path := base + "tool_calls." + itoa(j) + ".function.arguments"
+			fields = append(fields, maskDelta{path, "tool_calls", index, part})
+		}
+	}
+	return fields, nil
+}
+
+func maskStreamDeltas(data []byte, format llm.APIFormat) ([]maskDelta, error) {
+	event := gjson.GetBytes(data, "type").String()
+	switch format {
+	case llm.APIFormatOpenAIChatCompletion:
+		return chatMaskDeltas(data)
+	case llm.APIFormatAnthropicMessage:
+		base := "delta."
+		switch event {
+		case "content_block_start":
+			base = "content_block."
+		case "content_block_delta":
+		default:
+			return nil, nil
+		}
+		kind := strings.TrimSuffix(gjson.GetBytes(data, base+"type").String(), "_delta")
+		field := kind
+		switch kind {
+		case "text", "thinking":
+		case "input_json":
+			field = "partial_json"
+		default:
+			return nil, nil
+		}
+		index, err := streamEventIndex(gjson.GetBytes(data, "index"), event+".index")
+		if err != nil {
+			return nil, err
+		}
+		return []maskDelta{{path: base + field, kind: kind, index: index}}, nil
+	case llm.APIFormatOpenAIResponse:
+		partKey := ""
+		switch event {
+		case "response.output_text.delta", "response.reasoning_text.delta", "response.refusal.delta":
+			partKey = "content_index"
+		case "response.reasoning_summary_text.delta":
+			partKey = "summary_index"
+		case "response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
+		default:
+			return nil, nil
+		}
+		index, err := streamEventIndex(gjson.GetBytes(data, "output_index"), event+".output_index")
+		if err != nil {
+			return nil, err
+		}
+		part := 0
+		if partKey != "" {
+			part, err = streamEventIndex(gjson.GetBytes(data, partKey), event+"."+partKey)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return []maskDelta{{"delta", event, index, part}}, nil
+	}
+	return nil, nil
+}
+
+func (f maskDelta) key() string {
+	return itoa(f.index) + ":" + f.kind + ":" + itoa(f.part)
+}
+
+func (f maskDelta) template(data []byte, format llm.APIFormat) (maskTail, error) {
+	root := make(map[string]any)
+	copyFields := func(names ...string) {
+		for _, name := range names {
+			if value := gjson.GetBytes(data, name); value.Exists() {
+				root[name] = json.RawMessage(value.Raw)
+			}
+		}
+	}
+	var eventType, path string
+	switch format {
+	case llm.APIFormatOpenAIChatCompletion:
+		copyFields("id", "object", "created", "model", "system_fingerprint", "service_tier")
+		delta := make(map[string]any)
+		path = "choices.0.delta." + f.kind
+		switch f.kind {
+		case "tool_calls":
+			delta["tool_calls"] = []any{map[string]int{"index": f.part}}
+			path = "choices.0.delta.tool_calls.0.function.arguments"
+		case "text", "output_text":
+			delta["content"] = []any{map[string]any{"type": f.kind, "index": f.part}}
+			path = "choices.0.delta.content.0.text"
+		}
+		root["choices"] = []any{map[string]any{"index": f.index, "delta": delta}}
+	case llm.APIFormatAnthropicMessage:
+		eventType = "content_block_delta"
+		root["type"], root["index"] = eventType, f.index
+		root["delta"] = map[string]string{"type": f.kind + "_delta"}
+		path = "delta." + f.kind
+		if f.kind == "input_json" {
+			path = "delta.partial_json"
+		}
+	case llm.APIFormatOpenAIResponse:
+		eventType, path = f.kind, "delta"
+		root["type"] = eventType
+		copyFields("item_id", "output_index", "content_index", "summary_index")
+	}
+	body, err := json.Marshal(root)
+	if err != nil {
+		return maskTail{}, err
+	}
+	if len(body)+len(eventType)+len(path) > maxMaskTemplateBytes {
+		return maskTail{}, fmt.Errorf("mask delta template exceeds %d bytes", maxMaskTemplateBytes)
+	}
+	return maskTail{event: httpclient.StreamEvent{Type: eventType, Data: body}, path: path}, nil
+}
+
+func restoreStreamEvent(data []byte, format llm.APIFormat, restorer *maskStream) ([]byte, error) {
 	if restorer == nil {
 		return data, nil
 	}
-	// content / text 主文本字段: 使用默认通道。
-	if path := streamContentPath(data, format); path != "" {
-		text := gjson.GetBytes(data, path).String()
-		if text != "" {
-			restored := restorer.Push([]byte(text))
-			out, err := sjson.SetBytes(data, path, string(restored))
-			if err != nil {
-				return nil, err
-			}
-			data = out
-		}
+	fields, err := maskStreamDeltas(data, format)
+	if err != nil {
+		return nil, err
 	}
-	// reasoning_content: DeepSeek/Qwen 等推理字段, 使用独立通道避免与 content pending 混合。
-	if rcPath := streamReasoningPath(data, format); rcPath != "" {
-		text := gjson.GetBytes(data, rcPath).String()
-		if text != "" {
-			restored := restorer.PushChannel(mask.ReasoningChannel, []byte(text))
-			out, err := sjson.SetBytes(data, rcPath, string(restored))
-			if err != nil {
-				return nil, err
+	if len(fields) == 0 {
+		switch format {
+		case llm.APIFormatOpenAIResponse:
+			switch gjson.GetBytes(data, "type").String() {
+			case "response.output_text.done", "response.reasoning_text.done", "response.reasoning_summary_text.done",
+				"response.function_call_arguments.done", "response.custom_tool_call_input.done", "response.refusal.done",
+				"response.output_item.added", "response.output_item.done",
+				"response.content_part.added", "response.content_part.done", "response.reasoning_summary_part.added",
+				"response.reasoning_summary_part.done", "response.completed", "response.in_progress", "response.created":
+				return mask.RestoreJSONBytes(data, restorer.Mapping()), nil
 			}
-			data = out
+		case llm.APIFormatAnthropicMessage:
+			switch gjson.GetBytes(data, "type").String() {
+			case "content_block_start", "message_start":
+				return mask.RestoreJSONBytes(data, restorer.Mapping()), nil
+			}
 		}
-	}
-	// tool-call arguments: 按槽位独立缓冲还原。
-	return restoreToolCallArgs(data, format, restorer)
-}
-
-// restoreToolCallArgs 还原 OpenAI Chat 流式 tool_calls 的 function.arguments 占位符。
-// arguments 是 JSON 字符串增量, 按 tool-call index 使用独立通道缓冲, 使跨 chunk 拆分的占位符可闭合。
-func restoreToolCallArgs(data []byte, format llm.APIFormat, restorer *mask.StreamRestorer) ([]byte, error) {
-	if format != llm.APIFormatOpenAIChatCompletion {
 		return data, nil
 	}
-	toolCalls := gjson.GetBytes(data, "choices.0.delta.tool_calls")
-	if !toolCalls.Exists() || toolCalls.Type == gjson.Null {
-		return data, nil
-	}
-	if !toolCalls.IsArray() {
-		return nil, fmt.Errorf("choices[0].delta.tool_calls must be an array")
-	}
-	arr := toolCalls.Array()
-	indices := make([]int, len(arr))
-	for i, call := range arr {
-		index := call.Get("index")
-		if index.Type != gjson.Number {
-			return nil, fmt.Errorf("choices[0].delta.tool_calls[%d].index must be a non-negative integer", i)
-		}
-		if err := json.Unmarshal([]byte(index.Raw), &indices[i]); err != nil || indices[i] < 0 {
-			return nil, fmt.Errorf("choices[0].delta.tool_calls[%d].index must be a non-negative integer", i)
-		}
-	}
-	for i := range arr {
-		argPath := "choices.0.delta.tool_calls." + itoa(i) + ".function.arguments"
-		argVal := gjson.GetBytes(data, argPath)
-		if !argVal.Exists() || argVal.Type != gjson.String {
+	for _, field := range fields {
+		value := gjson.GetBytes(data, field.path)
+		if value.Type != gjson.String || value.String() == "" {
 			continue
 		}
-		s := argVal.String()
-		if s == "" {
-			continue
+		key := field.key()
+		var out []byte
+		switch field.kind {
+		case "tool_calls", "function_call.arguments", "input_json", "response.function_call_arguments.delta":
+			out = restorer.PushChannelJSONString(key, []byte(value.String()))
+		default:
+			out = restorer.PushChannel(key, []byte(value.String()))
 		}
-		channel := mask.ToolChannelPrefix + itoa(indices[i])
-		restored := restorer.PushChannel(channel, []byte(s))
-		if string(restored) != s {
-			out, err := sjson.SetBytes(data, argPath, string(restored))
+		// 末帧自带增量时就地补尾。
+		if format == llm.APIFormatOpenAIChatCompletion && restorer.HasPending(key) {
+			choice, _, _ := strings.Cut(field.path, ".delta.")
+			if gjson.GetBytes(data, choice+".finish_reason").String() != "" {
+				out = append(out, restorer.FlushChannel(key)...)
+			}
+		}
+		if restorer.HasPending(key) {
+			if _, exists := restorer.tails[key]; !exists && len(restorer.tails) >= maxMaskPendingChannels {
+				return nil, fmt.Errorf("mask pending channels exceed %d", maxMaskPendingChannels)
+			}
+			template, err := field.template(data, format)
 			if err != nil {
 				return nil, err
 			}
-			data = out
+			restorer.tails[key] = template
+		} else {
+			delete(restorer.tails, key)
+		}
+		if string(out) != value.String() {
+			data, err = sjson.SetBytes(data, field.path, string(out))
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	return data, nil
+}
+
+func closingMaskChannels(data []byte, format llm.APIFormat) ([]string, error) {
+	switch format {
+	case llm.APIFormatOpenAIChatCompletion:
+		var closing []string
+		choices := gjson.GetBytes(data, "choices").Array()
+		for i, choice := range choices {
+			if choice.Get("finish_reason").String() != "" {
+				index, err := chatChoiceIndex(choice, i, len(choices))
+				if err != nil {
+					return nil, err
+				}
+				closing = append(closing, itoa(index)+":")
+			}
+		}
+		return closing, nil
+	case llm.APIFormatAnthropicMessage:
+		switch gjson.GetBytes(data, "type").String() {
+		case "content_block_stop":
+			index, err := streamEventIndex(gjson.GetBytes(data, "index"), "content_block_stop.index")
+			if err != nil {
+				return nil, err
+			}
+			return []string{itoa(index) + ":"}, nil
+		case "message_delta":
+			if gjson.GetBytes(data, "delta.stop_reason").String() != "" {
+				return []string{""}, nil
+			}
+		}
+	case llm.APIFormatOpenAIResponse:
+		event := gjson.GetBytes(data, "type").String()
+		kind := strings.TrimSuffix(event, ".done")
+		switch event {
+		case "response.output_item.done", "response.function_call_arguments.done", "response.custom_tool_call_input.done", "response.output_text.done",
+			"response.reasoning_text.done", "response.reasoning_summary_text.done", "response.refusal.done":
+		case "response.content_part.done", "response.reasoning_summary_part.done":
+			kind = "response." + gjson.GetBytes(data, "part.type").String()
+			if kind == "response.summary_text" {
+				kind = "response.reasoning_summary_text"
+			}
+		default:
+			return nil, nil
+		}
+		index, err := streamEventIndex(gjson.GetBytes(data, "output_index"), event+".output_index")
+		if err != nil {
+			return nil, err
+		}
+		if event == "response.output_item.done" {
+			return []string{itoa(index) + ":"}, nil
+		}
+		f := maskDelta{index: index, kind: kind + ".delta"}
+		if kind != "response.function_call_arguments" && kind != "response.custom_tool_call_input" {
+			partKey := "content_index"
+			if kind == "response.reasoning_summary_text" {
+				partKey = "summary_index"
+			}
+			f.part, err = streamEventIndex(gjson.GetBytes(data, partKey), event+"."+partKey)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return []string{f.key() + ":"}, nil
+	}
+	return nil, nil
+}
+
+func (s *maskStream) flush(prefixes []string) ([]*httpclient.StreamEvent, error) {
+	if len(prefixes) == 0 || len(s.tails) == 0 {
+		return nil, nil
+	}
+	var keys []string
+	for key := range s.tails {
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(key+":", prefix) {
+				keys = append(keys, key)
+				break
+			}
+		}
+	}
+	sort.Strings(keys)
+	var frames []*httpclient.StreamEvent
+	for _, key := range keys {
+		tail := s.tails[key]
+		data, err := sjson.SetBytes(tail.event.Data, tail.path, string(s.FlushChannel(key)))
+		if err != nil {
+			return nil, err
+		}
+		tail.event.Data = data
+		frames = append(frames, &tail.event)
+		delete(s.tails, key)
+	}
+	return frames, nil
+}
+
+func (s *maskStream) restore(event *httpclient.StreamEvent, format llm.APIFormat, terminal bool) ([]*httpclient.StreamEvent, error) {
+	data, err := restoreStreamEvent(event.Data, format, s)
+	if err != nil {
+		return nil, err
+	}
+	var prefixes []string
+	if terminal {
+		prefixes = []string{""}
+	} else if len(s.tails) > 0 {
+		prefixes, err = closingMaskChannels(data, format)
+		if err != nil {
+			return nil, err
+		}
+	}
+	frames, err := s.flush(prefixes)
+	if err != nil {
+		return nil, err
+	}
+	current := *event
+	current.Data = data
+	frames = append(frames, &current)
+	if format == llm.APIFormatOpenAIResponse && (len(frames) > 1 || s.sequenceOffset != 0) {
+		if seq := gjson.GetBytes(data, "sequence_number"); seq.Exists() {
+			var n int64
+			if seq.Type != gjson.Number || json.Unmarshal([]byte(seq.Raw), &n) != nil || n < 0 ||
+				n > math.MaxInt64-s.sequenceOffset-int64(len(frames)-1) {
+				return nil, fmt.Errorf("invalid response sequence_number")
+			}
+			for i, frame := range frames {
+				frame.Data, err = sjson.SetBytes(frame.Data, "sequence_number", n+s.sequenceOffset+int64(i))
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		s.sequenceOffset += int64(len(frames) - 1)
+	}
+	return frames, nil
 }
 
 // itoa 轻 int → string, 避免 fmt.Sprintf 开销。
@@ -227,102 +548,7 @@ func itoa(i int) string {
 	return string(buf[pos:])
 }
 
-// flushStreamRestorer 在流终止时调用, 返回各通道残留 pending 的 SSE 事件 data(已按协议包装)。
-// 无残留返回 nil, 调用方跳过。残留只含未闭合前缀(非占位符), 原样输出让客户端可见。
-// 默认通道残留写入正文 delta, reasoning/tool-N 通道分别写回对应字段, 绝不混写。
-func flushStreamRestorer(restorer *mask.StreamRestorer, format llm.APIFormat) [][]byte {
-	if restorer == nil {
-		return nil
-	}
-	pending := restorer.FlushChannels()
-	if len(pending) == 0 {
-		return nil
-	}
-	// 通道名排序，保持输出顺序稳定。
-	channels := make([]string, 0, len(pending))
-	for ch := range pending {
-		channels = append(channels, ch)
-	}
-	sort.Strings(channels)
-	out := make([][]byte, 0, len(channels))
-	for _, ch := range channels {
-		if ch == mask.DefaultChannel {
-			data := flushChannelData(format, ch, string(pending[ch]))
-			if data != nil {
-				out = append(out, data)
-			}
-			continue
-		}
-		// 非默认通道只有 OpenAI Chat 协议支持(reasoning_content / tool_calls)。
-		if format != llm.APIFormatOpenAIChatCompletion {
-			continue
-		}
-		switch {
-		case ch == mask.ReasoningChannel:
-			out = append(out, mustSetJSONBytes(nil, "choices.0.delta.reasoning_content", string(pending[ch])))
-		case strings.HasPrefix(ch, mask.ToolChannelPrefix):
-			idx := strings.TrimPrefix(ch, mask.ToolChannelPrefix)
-			data := []byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":` + idx + `}]}}]}`)
-			out = append(out, mustSetJSONBytes(data, "choices.0.delta.tool_calls.0.function.arguments", string(pending[ch])))
-		}
-	}
-	return out
-}
-
-// flushChannelData 把单通道残留包装为协议对应的内容 delta 事件。默认通道外的字段由
-// flushStreamRestorer 在 OpenAI Chat 分支单独构造。
-func flushChannelData(format llm.APIFormat, _ string, remain string) []byte {
-	switch format {
-	case llm.APIFormatOpenAIChatCompletion:
-		return mustSetJSONBytes(nil, "choices.0.delta.content", remain)
-	case llm.APIFormatAnthropicMessage:
-		return mustSetJSONBytes(nil, "delta.text", remain)
-	case llm.APIFormatOpenAIResponse:
-		return mustSetJSONBytes(nil, "delta", remain)
-	}
-	return nil
-}
-
-// mustSetJSONBytes 与 sjson.SetBytes 同义, 仅在纯内存构造的 nil root 上使用,
-// 错误永远不会发生; 返回 nil 仅防御未来意外。便于 flush 路径保持零日志开销。
-func mustSetJSONBytes(root []byte, path, value string) []byte {
-	out, _ := sjson.SetBytes(root, path, value)
-	return out
-}
-
 // pruneMaskSessions 回收超过 TTL 未访问的脱敏会话映射。
 func pruneMaskSessions() {
 	maskSessionStore.PruneExpired(time.Now())
-}
-
-// streamContentPath 按协议返回 SSE 事件中增量正文文本字段的 gjson 路径, 无匹配返回空。
-func streamContentPath(data []byte, format llm.APIFormat) string {
-	switch format {
-	case llm.APIFormatOpenAIChatCompletion:
-		if gjson.GetBytes(data, "choices.0.delta.content").Exists() {
-			return "choices.0.delta.content"
-		}
-	case llm.APIFormatAnthropicMessage:
-		if gjson.GetBytes(data, "delta.text").Exists() {
-			return "delta.text"
-		}
-	case llm.APIFormatOpenAIResponse:
-		// response.output_text.delta 事件的 delta 是字符串增量
-		if gjson.GetBytes(data, "delta").Type == gjson.String {
-			return "delta"
-		}
-	}
-	return ""
-}
-
-// streamReasoningPath 返回 SSE 事件中推理增量字段的 gjson 路径, 无匹配返回空。
-// DeepSeek/Qwen 等模型在 choices.0.delta.reasoning_content 中输出推理过程,
-// 脱敏占位符可能出现在该字段中, 须与 content 独立缓冲还原。
-func streamReasoningPath(data []byte, format llm.APIFormat) string {
-	if format == llm.APIFormatOpenAIChatCompletion {
-		if gjson.GetBytes(data, "choices.0.delta.reasoning_content").Exists() {
-			return "choices.0.delta.reasoning_content"
-		}
-	}
-	return ""
 }

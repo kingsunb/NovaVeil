@@ -2,8 +2,11 @@ package op
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,7 +36,7 @@ func DBExportAll(ctx context.Context) (*model.DBDump, error) {
 	}
 
 	conn := db.GetDB().WithContext(ctx)
-	err := conn.Transaction(func(tx *gorm.DB) error {
+	readSnapshot := func(tx *gorm.DB) error {
 		if err := tx.Find(&d.Channels).Error; err != nil {
 			return fmt.Errorf("导出渠道失败: %w", err)
 		}
@@ -59,7 +62,13 @@ func DBExportAll(ctx context.Context) (*model.DBDump, error) {
 			return fmt.Errorf("导出用量汇总失败: %w", err)
 		}
 		return nil
-	})
+	}
+	var err error
+	if conn.Dialector.Name() == "postgres" {
+		err = conn.Transaction(readSnapshot, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	} else {
+		err = conn.Transaction(readSnapshot)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -272,11 +281,11 @@ func DBImportPreview(ctx context.Context, dump *model.DBDump) (*model.DBImportPr
 
 	var preview *model.DBImportPreview
 	err := db.GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		p, err := analyzeImport(tx, dump)
+		plan, err := analyzeImport(tx, dump)
 		if err != nil {
 			return err
 		}
-		preview = p
+		preview = plan.preview
 		return nil // 无写入, 提交空事务
 	})
 	if err != nil {
@@ -286,8 +295,6 @@ func DBImportPreview(ctx context.Context, dump *model.DBDump) (*model.DBImportPr
 }
 
 // DBImportIncremental 校验并增量导入备份内容。
-// 所有表统一使用 DO NOTHING 冲突策略(主键/唯一键已存在则跳过), 仅 settings 按 key upsert。
-// 导入前在事务内执行与正常写接口相同的领域校验; 校验不通过时事务回滚, 返回 DBImportValidationError。
 func DBImportIncremental(ctx context.Context, dump *model.DBDump) (*model.DBImportResult, error) {
 	if dump == nil {
 		return nil, fmt.Errorf("备份内容为空")
@@ -295,77 +302,65 @@ func DBImportIncremental(ctx context.Context, dump *model.DBDump) (*model.DBImpo
 	if err := checkDumpVersion(dump.Version); err != nil {
 		return nil, err
 	}
+	channelCacheWriteMu.Lock()
+	defer channelCacheWriteMu.Unlock()
+	groupTopologyWriteMu.Lock()
+	defer groupTopologyWriteMu.Unlock()
+	publishChannels := len(dump.Channels) > 0 || len(dump.ChannelModels) > 0
+	if publishChannels {
+		tokenDensityMu.Lock()
+		defer tokenDensityMu.Unlock()
+	}
+	if len(dump.APIKeys) > 0 {
+		apiKeyCacheMu.Lock()
+		defer apiKeyCacheMu.Unlock()
+	}
+	if len(dump.Settings) > 0 {
+		settingWriteMu.Lock()
+		defer settingWriteMu.Unlock()
+	}
 
 	conn := db.GetDB().WithContext(ctx)
 	res := &model.DBImportResult{RowsAffected: map[string]int64{}}
+	var groups []model.Group
+	var channelMap map[int]model.Channel
+	var channelModelMap map[int]model.ChannelModel
+	var importedAPIKeySnap *apiKeySnapshot
+	var importedSettings []model.Setting
+	publishGroups := publishChannels || len(dump.Groups) > 0 || len(dump.GroupItems) > 0
 	err := conn.Transaction(func(tx *gorm.DB) error {
-		// 1. 预检/校验: 读取当前库状态, 验证设置值、引用关系、循环引用、Key 唯一性。
-		preview, err := analyzeImport(tx, dump)
+		var tables []string
+		if tx.Dialector.Name() == "postgres" {
+			tables = backupSequenceTables(dump)
+			if len(tables) > 0 {
+				sql := "LOCK TABLE " + strings.Join(tables, ", ") + " IN SHARE ROW EXCLUSIVE MODE"
+				if err := tx.Exec(sql).Error; err != nil {
+					return fmt.Errorf("锁定备份导入表失败: %w", err)
+				}
+			}
+		}
+		plan, err := analyzeImport(tx, dump)
 		if err != nil {
 			return err
 		}
-		if !preview.CanImport {
-			return &DBImportValidationError{Preview: preview}
+		if !plan.preview.CanImport {
+			return &DBImportValidationError{Preview: plan.preview}
 		}
 
-		// 2. 归一化: 渠道密钥、分组模式与 Relay 配置。
-		for i := range dump.Channels {
-			keys, err := normalizeChannelKeys(dump.Channels[i].Keys)
-			if err != nil {
-				return fmt.Errorf("导入渠道失败: 渠道 %d 的密钥归一化出错: %w", dump.Channels[i].ID, err)
+		if err := plan.explicit.insert(tx, res); err != nil {
+			return err
+		}
+		for _, table := range tables {
+			if err := advanceImportSequence(tx, table); err != nil {
+				return err
 			}
-			dump.Channels[i].Keys = keys
 		}
-		normalizeImportGroups(dump)
-
-		// 3. 写入: 所有基础表 DO NOTHING, settings 按 key upsert。
-		// 敏感字段在落库前统一加密; 旧版未加密 dump 与已含掩码的 dump 同样经过该路径。
-		sealedChannels := make([]model.Channel, len(dump.Channels))
-		for i, ch := range dump.Channels {
-			sealedChannels[i] = ch
-			sealedChannel, sErr := sealChannelForDB(ch)
-			if sErr != nil {
-				return fmt.Errorf("导入渠道失败, 渠道 %d: %w", ch.ID, sErr)
-			}
-			sealedChannels[i] = sealedChannel
+		// 显式编号和序列就绪后再取号。
+		if err := plan.automatic.insert(tx, res); err != nil {
+			return err
 		}
-		if n, err := createDoNothing(tx, sealedChannels); err != nil {
-			return fmt.Errorf("导入渠道失败: %w", err)
-		} else {
-			res.RowsAffected["channels"] = n
-		}
-		if n, err := createDoNothing(tx, dump.Groups); err != nil {
-			return fmt.Errorf("导入分组失败: %w", err)
-		} else {
-			res.RowsAffected["groups"] = n
-		}
-		// channel_models 与 channels 一致使用 DO NOTHING: 避免外库同 ID 的渠道模型
-		// 覆盖本地渠道的实际模型/路由(STA-06 核心修复)。
-		if n, err := createDoNothing(tx, dump.ChannelModels); err != nil {
-			return fmt.Errorf("导入渠道模型失败: %w", err)
-		} else {
-			res.RowsAffected["channel_models"] = n
-		}
-		if n, err := createDoNothing(tx, dump.GroupItems); err != nil {
-			return fmt.Errorf("导入分组成员失败: %w", err)
-		} else {
-			res.RowsAffected["group_items"] = n
-		}
-		sealedAPIKeys := make([]model.APIKey, len(dump.APIKeys))
-		for i, ak := range dump.APIKeys {
-			sealedAPIKeys[i] = ak
-			sealedValue, sErr := seal.Seal(ak.APIKey)
-			if sErr != nil {
-				return fmt.Errorf("导入 API key 失败, id=%d: %w", ak.ID, sErr)
-			}
-			sealedAPIKeys[i].APIKey = sealedValue
-		}
-		if n, err := createDoNothing(tx, sealedAPIKeys); err != nil {
-			return fmt.Errorf("导入 API key 失败: %w", err)
-		} else {
-			res.RowsAffected["api_keys"] = n
-		}
-		sealedSettings, sealErr := sealSettingsForDB(omitUnrestorableSettings(filterSecretSettings(dump.Settings)))
+		importedSettings = plan.settings
+		sealedSettings, sealErr := sealSettingsForDB(importedSettings)
 		if sealErr != nil {
 			return fmt.Errorf("导入设置失败: %w", sealErr)
 		}
@@ -374,23 +369,107 @@ func DBImportIncremental(ctx context.Context, dump *model.DBDump) (*model.DBImpo
 		} else {
 			res.RowsAffected["settings"] = n
 		}
-		if n, err := createDoNothing(tx, dump.ClientStats); err != nil {
+		if n, err := createDoNothing(tx, plan.clientStats); err != nil {
 			return fmt.Errorf("导入客户端统计失败: %w", err)
 		} else {
 			res.RowsAffected["client_stats"] = n
 		}
-		if n, err := createDoNothing(tx, dump.UsageBuckets); err != nil {
-			return fmt.Errorf("导入用量汇总失败: %w", err)
-		} else {
-			res.RowsAffected["usage_buckets"] = n
+		if publishChannels {
+			var channels []model.Channel
+			if err := tx.Find(&channels).Error; err != nil {
+				return fmt.Errorf("读取导入后的渠道失败: %w", err)
+			}
+			var channelModels []model.ChannelModel
+			if err := tx.Find(&channelModels).Error; err != nil {
+				return fmt.Errorf("读取导入后的渠道模型失败: %w", err)
+			}
+			channelMap, channelModelMap, err = prepareChannelCacheSnapshot(channels, channelModels)
+			if err != nil {
+				return fmt.Errorf("准备导入后的渠道缓存失败: %w", err)
+			}
 		}
-
+		if len(dump.APIKeys) > 0 {
+			importedAPIKeySnap, err = readAPIKeySnapshot(tx)
+			if err != nil {
+				return err
+			}
+		}
+		if publishGroups {
+			groups, err = readGroupSnapshot(tx)
+			if err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
+	for _, setting := range importedSettings {
+		publishSetting(setting.Key, setting.Value)
+	}
+	if publishChannels {
+		publishChannelCacheSnapshot(channelMap, channelModelMap)
+	}
+	if publishGroups {
+		publishGroupCache(groups)
+	}
+	if importedAPIKeySnap != nil {
+		apiKeySnap.Store(importedAPIKeySnap)
+	}
 	return res, nil
+}
+
+func backupSequenceTables(dump *model.DBDump) []string {
+	var tables []string
+	for _, t := range []struct {
+		name string
+		rows int
+	}{
+		{"channels", len(dump.Channels)},
+		{"channel_models", len(dump.ChannelModels)},
+		{"groups", len(dump.Groups)},
+		{"group_items", len(dump.GroupItems)},
+		{"api_keys", len(dump.APIKeys)},
+		{"usage_buckets", len(dump.UsageBuckets)},
+	} {
+		if t.rows > 0 {
+			tables = append(tables, t.name)
+		}
+	}
+	return tables
+}
+
+func advanceImportSequence(tx *gorm.DB, table string) error {
+	var sequence string
+	var maxID sql.NullInt64
+	query := "SELECT pg_get_serial_sequence(?, 'id'), MAX(id) FROM " + table
+	if err := tx.Raw(query, table).Row().Scan(&sequence, &maxID); err != nil {
+		return fmt.Errorf("读取 %s 自增序列失败: %w", table, err)
+	}
+	if !maxID.Valid {
+		return nil
+	}
+	if maxID.Int64 == math.MaxInt64 {
+		return fmt.Errorf("%s 主键已达上限，无法继续自动分配编号", table)
+	}
+	var last int64
+	var called bool
+	if err := tx.Raw("SELECT last_value, is_called FROM " + sequence).Row().Scan(&last, &called); err != nil {
+		return fmt.Errorf("读取 %s 序列位置失败: %w", table, err)
+	}
+	if last == math.MaxInt64 && called {
+		return fmt.Errorf("%s 自增序列已耗尽，无法继续自动分配编号", table)
+	}
+	if last > maxID.Int64 || (last == maxID.Int64 && called) {
+		return nil
+	}
+	// RESTART 随导入事务回滚。
+	restart := "ALTER SEQUENCE " + sequence + " RESTART WITH " + strconv.FormatInt(maxID.Int64+1, 10)
+	if err := tx.Exec(restart).Error; err != nil {
+		return fmt.Errorf("校准 %s 自增序列失败: %w", table, err)
+	}
+	return nil
 }
 
 func checkDumpVersion(version int) error {
@@ -404,15 +483,90 @@ func checkDumpVersion(version int) error {
 	return nil
 }
 
-// normalizeImportGroups 对 dump 中的分组执行与正常写接口相同的归一化:
-// 空模式默认 manual, RelayConfig 补齐空值。模式合法性已由 analyzeImport 校验。
-func normalizeImportGroups(dump *model.DBDump) {
-	for i := range dump.Groups {
-		if dump.Groups[i].Mode == "" {
-			dump.Groups[i].Mode = model.GroupModeManual
+func normalizeImportGroups(groups []model.Group) {
+	for i := range groups {
+		if groups[i].Mode == "" {
+			groups[i].Mode = model.GroupModeManual
 		}
-		model.NormalizeGroupRelayConfig(&dump.Groups[i].RelayConfig)
+		model.NormalizeGroupRelayConfig(&groups[i].RelayConfig)
 	}
+}
+
+type importPlan struct {
+	preview     *model.DBImportPreview
+	explicit    importRows
+	automatic   importRows
+	clientStats []model.ClientStat
+	settings    []model.Setting
+}
+
+type importRows struct {
+	channels      []model.Channel
+	channelModels []model.ChannelModel
+	groups        []model.Group
+	groupItems    []model.GroupItem
+	apiKeys       []model.APIKey
+	usageBuckets  []model.UsageBucket
+}
+
+func (p *importPlan) rows(autoID bool) *importRows {
+	if autoID {
+		return &p.automatic
+	}
+	return &p.explicit
+}
+
+func (rows *importRows) insert(tx *gorm.DB, res *model.DBImportResult) error {
+	for i, ch := range rows.channels {
+		sealed, err := sealChannelForDB(ch)
+		if err != nil {
+			return fmt.Errorf("导入渠道失败, 渠道 %d: %w", ch.ID, err)
+		}
+		rows.channels[i] = sealed
+	}
+	normalizeImportGroups(rows.groups)
+	for i, ak := range rows.apiKeys {
+		sealed, err := seal.Seal(ak.APIKey)
+		if err != nil {
+			return fmt.Errorf("导入 API key 失败, id=%d: %w", ak.ID, err)
+		}
+		rows.apiKeys[i].APIKey = sealed
+	}
+	// 父行意外冲突时一并回滚子行。
+	for _, table := range []struct {
+		name string
+		rows any
+		size int
+	}{
+		{"channels", &rows.channels, len(rows.channels)},
+		{"groups", &rows.groups, len(rows.groups)},
+		{"channel_models", &rows.channelModels, len(rows.channelModels)},
+		{"group_items", &rows.groupItems, len(rows.groupItems)},
+		{"api_keys", &rows.apiKeys, len(rows.apiKeys)},
+	} {
+		if table.size > 0 {
+			result := tx.CreateInBatches(table.rows, batchSize)
+			if result.Error != nil {
+				return fmt.Errorf("导入 %s 失败: %w", table.name, result.Error)
+			}
+			if result.RowsAffected != int64(table.size) {
+				return fmt.Errorf("导入 %s 预计写入 %d 行，实际写入 %d 行", table.name, table.size, result.RowsAffected)
+			}
+		}
+		res.RowsAffected[table.name] += int64(table.size)
+	}
+	for _, channel := range rows.channels {
+		if channel.ID <= 0 {
+			return fmt.Errorf("导入渠道未获得有效编号: %q", channel.Name)
+		}
+		res.ImportedChannelIDs = append(res.ImportedChannelIDs, channel.ID)
+	}
+	n, err := createDoNothing(tx, rows.usageBuckets)
+	if err != nil {
+		return fmt.Errorf("导入用量汇总失败: %w", err)
+	}
+	res.RowsAffected["usage_buckets"] += n
+	return nil
 }
 
 // analyzeImport 在事务内读取当前库状态, 对照 dump 执行全部领域校验并生成预检结果。
@@ -426,7 +580,66 @@ func normalizeImportGroups(dump *model.DBDump) {
 //     dump 内及与现存库无重复明文
 //   - 渠道 BaseURL 校验: 非 custom 渠道强制 http/https + host + 无 userinfo 格式
 //   - 分组模式: manual / failover / 空(默认)
-func analyzeImport(tx *gorm.DB, dump *model.DBDump) (*model.DBImportPreview, error) {
+func analyzeImport(tx *gorm.DB, dump *model.DBDump) (*importPlan, error) {
+	var existing model.DBDump
+	if err := tx.Find(&existing.Channels).Error; err != nil {
+		return nil, fmt.Errorf("读取现存渠道失败: %w", err)
+	}
+	if err := tx.Find(&existing.ChannelModels).Error; err != nil {
+		return nil, fmt.Errorf("读取现存渠道模型失败: %w", err)
+	}
+	groups, err := readGroupSnapshot(tx)
+	if err != nil {
+		return nil, err
+	}
+	existing.Groups = groups
+	keys, err := readAPIKeySnapshot(tx)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Find(&existing.Settings).Error; err != nil {
+		return nil, fmt.Errorf("读取现存设置失败: %w", err)
+	}
+	if err := tx.Select("ip").Find(&existing.ClientStats).Error; err != nil {
+		return nil, fmt.Errorf("读取现存客户端统计失败: %w", err)
+	}
+	if err := tx.Select("id", "bucket_at", "model_name").Find(&existing.UsageBuckets).Error; err != nil {
+		return nil, fmt.Errorf("读取现存用量汇总失败: %w", err)
+	}
+	for i := range existing.Channels {
+		if err := openChannelForCache(&existing.Channels[i]); err != nil {
+			return nil, err
+		}
+	}
+	return planImport(dump, &existing, keys)
+}
+
+// ValidateExportConfig 按空库预检配置。
+func ValidateExportConfig(dump *model.DBDump) error {
+	if err := checkDumpVersion(dump.Version); err != nil {
+		return err
+	}
+	config := *dump
+	// 历史行只参与冲突计数。
+	config.ClientStats, config.UsageBuckets = nil, nil
+	config.APIKeys = slices.Clone(dump.APIKeys)
+	config.Channels = slices.Clone(dump.Channels)
+	for i := range config.Channels {
+		ch := &config.Channels[i]
+		ch.Keys = slices.Clone(ch.Keys)
+		ch.CustomHeader = slices.Clone(ch.CustomHeader)
+	}
+	plan, err := planImport(&config, &model.DBDump{}, cloneAPIKeySnap(emptyAPIKeySnap))
+	if err != nil {
+		return err
+	}
+	if !plan.preview.CanImport {
+		return &DBImportValidationError{Preview: plan.preview}
+	}
+	return nil
+}
+
+func planImport(dump, existing *model.DBDump, existingAPIKeys *apiKeySnapshot) (*importPlan, error) {
 	preview := &model.DBImportPreview{
 		Summary: model.DBImportSummary{
 			New:     map[string]int64{},
@@ -434,89 +647,39 @@ func analyzeImport(tx *gorm.DB, dump *model.DBDump) (*model.DBImportPreview, err
 			Updated: map[string]int64{},
 		},
 	}
-
-	// --- 读取现存库状态(事务内一致性快照) ---
-	var existingChannels []model.Channel
-	if err := tx.Find(&existingChannels).Error; err != nil {
-		return nil, fmt.Errorf("读取现存渠道失败: %w", err)
-	}
-	var existingChannelModels []model.ChannelModel
-	if err := tx.Find(&existingChannelModels).Error; err != nil {
-		return nil, fmt.Errorf("读取现存渠道模型失败: %w", err)
-	}
-	var existingGroups []model.Group
-	if err := tx.Preload("Items").Find(&existingGroups).Error; err != nil {
-		return nil, fmt.Errorf("读取现存分组失败: %w", err)
-	}
-	var existingAPIKeys []model.APIKey
-	if err := tx.Find(&existingAPIKeys).Error; err != nil {
-		return nil, fmt.Errorf("读取现存 API key 失败: %w", err)
-	}
-	var existingSettings []model.Setting
-	if err := tx.Find(&existingSettings).Error; err != nil {
-		return nil, fmt.Errorf("读取现存设置失败: %w", err)
-	}
-	var existingClientStats []model.ClientStat
-	if err := tx.Find(&existingClientStats).Error; err != nil {
-		return nil, fmt.Errorf("读取现存客户端统计失败: %w", err)
-	}
-	var existingUsageBuckets []model.UsageBucket
-	if err := tx.Find(&existingUsageBuckets).Error; err != nil {
-		return nil, fmt.Errorf("读取现存用量汇总失败: %w", err)
-	}
-
-	// 现存库敏感字段以密文落库, 预检的命名/密钥唯一性比较基于明文;
-	// 游标读回全部渠道/API key 后统一解密到内存(审计 SEC-04 迁移兼容)。
-	for i := range existingChannels {
-		if err := openChannelForCache(&existingChannels[i]); err != nil {
-			return nil, err
-		}
-	}
-	for i := range existingAPIKeys {
-		plain, err := seal.Open(existingAPIKeys[i].APIKey)
-		if err != nil {
-			return nil, fmt.Errorf("读取现存 API key 失败: %w", err)
-		}
-		existingAPIKeys[i].APIKey = plain
-	}
+	existingChannels, existingChannelModels := existing.Channels, existing.ChannelModels
+	existingGroups, existingSettings := existing.Groups, existing.Settings
+	existingClientStats, existingUsageBuckets := existing.ClientStats, existing.UsageBuckets
 
 	// --- 构建现存库查找表 ---
-	existingChannelIDs := make(map[int]struct{}, len(existingChannels))
-	existingChannelNames := make(map[string]struct{}, len(existingChannels))
+	channelNames := make(map[string]struct{}, len(existingChannels)+len(dump.Channels))
+	channelIdentityUsable := make(map[int]bool, len(existingChannels)+len(dump.Channels))
 	existingChannelByID := make(map[int]model.Channel, len(existingChannels))
 	for _, ch := range existingChannels {
-		existingChannelIDs[ch.ID] = struct{}{}
-		existingChannelNames[ch.Name] = struct{}{}
+		channelIdentityUsable[ch.ID] = true
+		channelNames[ch.Name] = struct{}{}
 		existingChannelByID[ch.ID] = ch
 	}
 
-	existingChannelModelIDs := make(map[int]struct{}, len(existingChannelModels))
-	existingChannelModelNatural := make(map[string]int, len(existingChannelModels)) // "channel_id\x00name" → id
+	channelModelIdentityUsable := make(map[int]bool, len(existingChannelModels)+len(dump.ChannelModels))
+	channelModelNatural := make(map[string]int, len(existingChannelModels)+len(dump.ChannelModels))
 	existingChannelModelByID := make(map[int]model.ChannelModel, len(existingChannelModels))
 	for _, cm := range existingChannelModels {
-		existingChannelModelIDs[cm.ID] = struct{}{}
-		existingChannelModelNatural[channelModelNaturalKey(cm)] = cm.ID
+		_, parentExists := existingChannelByID[cm.ChannelID]
+		channelModelIdentityUsable[cm.ID] = parentExists
+		channelModelNatural[channelModelNaturalKey(cm)] = cm.ID
 		existingChannelModelByID[cm.ID] = cm
 	}
 
-	existingGroupIDs := make(map[int]struct{}, len(existingGroups))
-	existingGroupNames := make(map[string]int, len(existingGroups)) // name → id
+	groupNames := make(map[string]struct{}, len(existingGroups)+len(dump.Groups))
 	existingGroupItemIDs := make(map[int]struct{})
-	existingGroupByID := make(map[int]model.Group, len(existingGroups))
+	groupsByID := make(map[int]model.Group, len(existingGroups)+len(dump.Groups))
 	for _, g := range existingGroups {
-		existingGroupIDs[g.ID] = struct{}{}
-		existingGroupNames[g.Name] = g.ID
-		existingGroupByID[g.ID] = g
+		groupNames[g.Name] = struct{}{}
+		groupsByID[g.ID] = g
 		for _, item := range g.Items {
 			existingGroupItemIDs[item.ID] = struct{}{}
 		}
-	}
-
-	existingAPIKeyIDs := make(map[int]struct{}, len(existingAPIKeys))
-	existingAPIKeyValues := make(map[string]struct{}, len(existingAPIKeys))
-	for _, ak := range existingAPIKeys {
-		existingAPIKeyIDs[ak.ID] = struct{}{}
-		existingAPIKeyValues[ak.APIKey] = struct{}{}
 	}
 
 	existingSettingKeys := make(map[string]struct{}, len(existingSettings))
@@ -537,6 +700,15 @@ func analyzeImport(tx *gorm.DB, dump *model.DBDump) (*model.DBImportPreview, err
 	}
 
 	// --- 设置校验(与正常写接口同规则) ---
+	seenSettingKeys := make(map[model.SettingKey]int, len(dump.Settings))
+	for i, s := range dump.Settings {
+		if previous, exists := seenSettingKeys[s.Key]; exists {
+			preview.SettingsIssues = append(preview.SettingsIssues,
+				fmt.Sprintf("设置 %q 在备份中重复(第 %d 行与第 %d 行)", s.Key, previous+1, i+1))
+		} else {
+			seenSettingKeys[s.Key] = i
+		}
+	}
 	settingsFiltered := filterSecretSettings(dump.Settings)
 	for _, s := range settingsFiltered {
 		if err := s.Validate(); err != nil {
@@ -565,15 +737,22 @@ func analyzeImport(tx *gorm.DB, dump *model.DBDump) (*model.DBImportPreview, err
 		if err != nil {
 			return nil, fmt.Errorf("读取备份 API key 失败: %w", err)
 		}
-		dump.APIKeys[i].APIKey = plain
+		dump.APIKeys[i].APIKey = strings.TrimSpace(plain)
 	}
 
 	// --- 渠道密钥校验 ---
 	for i := range dump.Channels {
 		ch := &dump.Channels[i]
-		if _, err := normalizeChannelKeys(ch.Keys); err != nil {
+		if len(ch.Models) != 0 {
+			preview.SettingsIssues = append(preview.SettingsIssues,
+				fmt.Sprintf("渠道 %d 的模型必须放在备份的 channel_models 列表中", ch.ID))
+		}
+		keys, err := normalizeChannelKeys(ch.Keys)
+		if err != nil {
 			preview.SettingsIssues = append(preview.SettingsIssues,
 				fmt.Sprintf("渠道 %d 密钥校验失败: %v", ch.ID, err))
+		} else {
+			ch.Keys = keys
 		}
 		// 现行导出的渠道 Key 与 API Key 是明文, 可以还原调用。
 		// 精确 "****" 的 Key 只来自旧文件或手改, 不能密封成凭据。
@@ -616,6 +795,10 @@ func analyzeImport(tx *gorm.DB, dump *model.DBDump) (*model.DBImportPreview, err
 
 	// --- 分组模式校验 ---
 	for _, g := range dump.Groups {
+		if len(g.Items) != 0 {
+			preview.SettingsIssues = append(preview.SettingsIssues,
+				fmt.Sprintf("分组 %d 的成员必须放在备份的 group_items 列表中", g.ID))
+		}
 		mode := g.Mode
 		if mode == "" {
 			continue // 空模式将归一化为 manual, 合法
@@ -626,99 +809,147 @@ func analyzeImport(tx *gorm.DB, dump *model.DBDump) (*model.DBImportPreview, err
 		}
 	}
 
-	// --- 计算导入后的父行身份可用性(DO NOTHING 语义) ---
-	channelIdentityUsable := make(map[int]bool, len(existingChannels)+len(dump.Channels))
-	claimedChannelNames := make(map[string]struct{}, len(existingChannels)+len(dump.Channels))
-	for _, ch := range existingChannels {
-		channelIdentityUsable[ch.ID] = true
-		claimedChannelNames[ch.Name] = struct{}{}
-	}
-	for _, ch := range dump.Channels {
+	plan := &importPlan{preview: preview}
+	dumpChannelIDs := make(map[int]bool, len(dump.Channels))
+	analyzeTableConflict(preview, "channels", len(dump.Channels), func(i int) bool {
+		ch := dump.Channels[i]
+		if ch.ID != 0 && dumpChannelIDs[ch.ID] {
+			preview.InvalidRefs = append(preview.InvalidRefs, model.DBImportInvalidRef{
+				Table: "channels", ID: ch.ID, Desc: fmt.Sprintf("备份中渠道 id=%d 重复，无法确定模型归属", ch.ID),
+			})
+			return true
+		}
+		dumpChannelIDs[ch.ID] = true
 		if local, exists := existingChannelByID[ch.ID]; exists {
 			channelIdentityUsable[ch.ID] = local.Name == ch.Name
-			continue
+			return true
 		}
-		if _, used := claimedChannelNames[ch.Name]; used {
-			channelIdentityUsable[ch.ID] = false
-			continue
+		if _, used := channelNames[ch.Name]; used {
+			preview.Conflicts = append(preview.Conflicts, model.DBImportConflict{
+				Table: "channels", ID: ch.ID, Desc: fmt.Sprintf("渠道 id=%d 名称 %q 冲突，将跳过", ch.ID, ch.Name),
+			})
+			return true
 		}
-		claimedChannelNames[ch.Name] = struct{}{}
-		channelIdentityUsable[ch.ID] = true
-	}
+		channelNames[ch.Name] = struct{}{}
+		if ch.ID != 0 {
+			channelIdentityUsable[ch.ID] = true
+		}
+		rows := plan.rows(ch.ID == 0)
+		rows.channels = append(rows.channels, ch)
+		return false
+	})
 
-	groupIdentityUsable := make(map[int]bool, len(existingGroups)+len(dump.Groups))
-	groupNameUsable := make(map[string]struct{}, len(existingGroups)+len(dump.Groups))
-	for _, g := range existingGroups {
-		groupIdentityUsable[g.ID] = true
-		groupNameUsable[g.Name] = struct{}{}
-	}
-	for _, g := range dump.Groups {
-		if local, exists := existingGroupByID[g.ID]; exists {
-			groupIdentityUsable[g.ID] = local.Name == g.Name
-			continue
+	dumpGroupIDs := make(map[int]bool, len(dump.Groups))
+	mismatchedGroups := make(map[int]bool)
+	var selectedGroupRows []int
+	analyzeTableConflict(preview, "groups", len(dump.Groups), func(i int) bool {
+		g := dump.Groups[i]
+		if g.ID != 0 {
+			if dumpGroupIDs[g.ID] {
+				preview.InvalidRefs = append(preview.InvalidRefs, model.DBImportInvalidRef{
+					Table: "groups", ID: g.ID, Desc: fmt.Sprintf("备份中分组 id=%d 重复，无法确定成员归属", g.ID),
+				})
+				return true
+			}
+			dumpGroupIDs[g.ID] = true
 		}
-		if _, used := groupNameUsable[g.Name]; used {
-			groupIdentityUsable[g.ID] = false
-			continue
+		if local, exists := groupsByID[g.ID]; exists {
+			mismatchedGroups[g.ID] = local.Name != g.Name
+			return true
 		}
-		groupNameUsable[g.Name] = struct{}{}
-		groupIdentityUsable[g.ID] = true
-	}
+		if _, used := groupNames[g.Name]; used {
+			preview.Conflicts = append(preview.Conflicts, model.DBImportConflict{
+				Table: "groups", ID: g.ID, Desc: fmt.Sprintf("分组 id=%d 名称 %q 冲突，将跳过", g.ID, g.Name),
+			})
+			return true
+		}
+		if (g.Mode != model.GroupModeFailover && g.ActiveItemID != 0) || g.RelayConfig.EmergencyItemID != 0 {
+			selectedGroupRows = append(selectedGroupRows, i)
+		}
+		groupNames[g.Name] = struct{}{}
+		if g.ID != 0 {
+			groupsByID[g.ID] = g
+		}
+		rows := plan.rows(g.ID == 0)
+		rows.groups = append(rows.groups, g)
+		return false
+	})
 
-	channelModelIdentityUsable := make(map[int]bool, len(existingChannelModels)+len(dump.ChannelModels))
-	channelModelAttemptInsert := make(map[int]bool, len(dump.ChannelModels))
-	claimedChannelModelNatural := make(map[string]int, len(existingChannelModels)+len(dump.ChannelModels))
-	for _, cm := range existingChannelModels {
-		_, parentExists := existingChannelByID[cm.ChannelID]
-		channelModelIdentityUsable[cm.ID] = parentExists
-		claimedChannelModelNatural[channelModelNaturalKey(cm)] = cm.ID
-	}
-	for _, cm := range dump.ChannelModels {
+	dumpModelIDs := make(map[int]bool, len(dump.ChannelModels))
+	analyzeTableConflict(preview, "channel_models", len(dump.ChannelModels), func(i int) bool {
+		cm := dump.ChannelModels[i]
+		if cm.ID != 0 && dumpModelIDs[cm.ID] {
+			preview.InvalidRefs = append(preview.InvalidRefs, model.DBImportInvalidRef{
+				Table: "channel_models", ID: cm.ID, Desc: fmt.Sprintf("备份中渠道模型 id=%d 重复，无法确定成员引用", cm.ID),
+			})
+			return true
+		}
+		dumpModelIDs[cm.ID] = true
 		if local, exists := existingChannelModelByID[cm.ID]; exists {
-			sameIdentity := local.ChannelID == cm.ChannelID && local.Name == cm.Name
-			_, parentExists := existingChannelByID[cm.ChannelID]
-			channelModelIdentityUsable[cm.ID] = sameIdentity && parentExists
-			continue
+			channelModelIdentityUsable[cm.ID] = channelModelIdentityUsable[cm.ID] && local.ChannelID == cm.ChannelID && local.Name == cm.Name
+			return true
 		}
 		key := channelModelNaturalKey(cm)
-		if _, used := claimedChannelModelNatural[key]; used {
-			channelModelIdentityUsable[cm.ID] = false
-			continue
+		if conflictID, used := channelModelNatural[key]; used {
+			preview.Conflicts = append(preview.Conflicts, model.DBImportConflict{
+				Table: "channel_models", ID: cm.ID,
+				Desc: fmt.Sprintf("渠道模型 id=%d 与 id=%d 的渠道和模型名相同，将跳过", cm.ID, conflictID),
+			})
+			return true
 		}
-		channelModelAttemptInsert[cm.ID] = true
-		claimedChannelModelNatural[key] = cm.ID
-		channelModelIdentityUsable[cm.ID] = channelIdentityUsable[cm.ChannelID]
-	}
-
-	// --- 渠道模型引用校验 ---
-	for _, cm := range dump.ChannelModels {
-		if channelModelAttemptInsert[cm.ID] && !channelIdentityUsable[cm.ChannelID] {
+		channelModelNatural[key] = cm.ID
+		if !channelIdentityUsable[cm.ChannelID] {
 			preview.InvalidRefs = append(preview.InvalidRefs, model.DBImportInvalidRef{
 				Table: "channel_models",
 				ID:    cm.ID,
 				Desc:  fmt.Sprintf("渠道模型 id=%d 引用的渠道 id=%d 不存在或身份不一致", cm.ID, cm.ChannelID),
 			})
+		} else if cm.ID != 0 {
+			channelModelIdentityUsable[cm.ID] = true
 		}
-	}
+		rows := plan.rows(cm.ID == 0)
+		rows.channelModels = append(rows.channelModels, cm)
+		return false
+	})
 
 	// --- 分组成员引用校验 ---
+	changedGroups := make(map[int]bool)
+	dumpItemOwners := make(map[int]int, len(dump.GroupItems))
 	for _, gi := range dump.GroupItems {
-		// 已存在 ID 的成员会被 DO NOTHING 跳过，不应参与父引用校验。
-		if _, exists := existingGroupItemIDs[gi.ID]; exists {
-			continue
+		gi.RefGroupName = strings.TrimSpace(gi.RefGroupName)
+		if gi.ID != 0 {
+			if _, claimed := dumpItemOwners[gi.ID]; claimed {
+				preview.Summary.Skipped["group_items"]++
+				preview.InvalidRefs = append(preview.InvalidRefs, model.DBImportInvalidRef{
+					Table: "group_items",
+					ID:    gi.ID,
+					Desc:  fmt.Sprintf("备份中分组成员 id=%d 重复，无法确定有效成员", gi.ID),
+				})
+				continue
+			}
+			dumpItemOwners[gi.ID] = gi.GroupID
+			if _, exists := existingGroupItemIDs[gi.ID]; exists {
+				preview.Summary.Skipped["group_items"]++
+				continue
+			}
 		}
-		if !groupIdentityUsable[gi.GroupID] {
+		rows := plan.rows(gi.ID == 0)
+		rows.groupItems = append(rows.groupItems, gi)
+		preview.Summary.New["group_items"]++
+		group, exists := groupsByID[gi.GroupID]
+		if !exists || mismatchedGroups[gi.GroupID] {
 			preview.InvalidRefs = append(preview.InvalidRefs, model.DBImportInvalidRef{
 				Table: "group_items",
 				ID:    gi.ID,
 				Desc:  fmt.Sprintf("分组成员 id=%d 所属分组 id=%d 不存在或身份不一致", gi.ID, gi.GroupID),
 			})
+			continue
 		}
-		if gi.ChannelModelID == 0 && strings.TrimSpace(gi.RefGroupName) == "" {
+		if !gi.IsGroupRef() && (gi.ChannelModelID <= 0 || gi.RefGroupName != "") {
 			preview.InvalidRefs = append(preview.InvalidRefs, model.DBImportInvalidRef{
 				Table: "group_items",
 				ID:    gi.ID,
-				Desc:  fmt.Sprintf("分组成员 id=%d 既未引用渠道模型也未引用分组", gi.ID),
+				Desc:  fmt.Sprintf("分组成员 id=%d 必须且只能引用一个渠道模型或分组", gi.ID),
 			})
 			continue
 		}
@@ -729,8 +960,8 @@ func analyzeImport(tx *gorm.DB, dump *model.DBDump) (*model.DBImportPreview, err
 				Desc:  fmt.Sprintf("分组成员 id=%d 引用的渠道模型 id=%d 不存在或身份不一致", gi.ID, gi.ChannelModelID),
 			})
 		}
-		if refName := strings.TrimSpace(gi.RefGroupName); refName != "" {
-			if _, ok := groupNameUsable[refName]; !ok {
+		if refName := gi.RefGroupName; refName != "" {
+			if _, ok := groupNames[refName]; !ok {
 				preview.InvalidRefs = append(preview.InvalidRefs, model.DBImportInvalidRef{
 					Table: "group_items",
 					ID:    gi.ID,
@@ -738,11 +969,44 @@ func analyzeImport(tx *gorm.DB, dump *model.DBDump) (*model.DBImportPreview, err
 				})
 			}
 		}
+		group.Items = append(group.Items, gi)
+		groupsByID[gi.GroupID] = group
+		changedGroups[gi.GroupID] = true
+	}
+	for id := range changedGroups {
+		if err := validateGroupItemDuplicates(groupsByID[id].Items); err != nil {
+			preview.InvalidRefs = append(preview.InvalidRefs, model.DBImportInvalidRef{
+				Table: "groups", ID: id, Desc: fmt.Sprintf("分组 id=%d 存在重复成员: %v", id, err),
+			})
+		}
+	}
+	ownsImportedItem := func(groupID, itemID int) bool {
+		_, skipped := existingGroupItemIDs[itemID]
+		return !skipped && groupID > 0 && itemID > 0 && dumpItemOwners[itemID] == groupID
+	}
+	for _, row := range selectedGroupRows {
+		g := dump.Groups[row]
+		if g.Mode != model.GroupModeFailover && g.ActiveItemID != 0 && !ownsImportedItem(g.ID, g.ActiveItemID) {
+			preview.InvalidRefs = append(preview.InvalidRefs, model.DBImportInvalidRef{
+				Table: "groups",
+				ID:    g.ID,
+				Desc:  fmt.Sprintf("手动分组 id=%d 的生效成员 id=%d 不属于该分组或导入后不可用", g.ID, g.ActiveItemID),
+			})
+		}
+		if id := g.RelayConfig.EmergencyItemID; id != 0 && !ownsImportedItem(g.ID, id) {
+			preview.InvalidRefs = append(preview.InvalidRefs, model.DBImportInvalidRef{
+				Table: "groups",
+				ID:    g.ID,
+				Desc:  fmt.Sprintf("分组 id=%d 的紧急兜底成员 id=%d 不属于该分组或导入后不可用", g.ID, id),
+			})
+		}
 	}
 
-	// --- 分组引用循环检测 ---
-	cycles := detectGroupCycles(existingGroups, existingGroupIDs, existingGroupItemIDs, dump)
+	cycles, err := groupReferenceIssues(groupsByID)
 	preview.Cycles = cycles
+	if err != nil {
+		preview.InvalidRefs = append(preview.InvalidRefs, model.DBImportInvalidRef{Table: "groups", Desc: err.Error()})
+	}
 
 	// --- API Key 领域校验与唯一性 ---
 	// 现行导出的 API Key 是明文。精确 "****" 只来自旧文件或手改, 不能当可用密钥导入。
@@ -773,118 +1037,59 @@ func analyzeImport(tx *gorm.DB, dump *model.DBDump) (*model.DBImportPreview, err
 		}
 	}
 
-	// --- 新增/跳过/冲突统计 ---
-	analyzeTableConflict(preview, "channels", len(dump.Channels), func(i int) bool {
-		ch := dump.Channels[i]
-		if _, ok := existingChannelIDs[ch.ID]; ok {
-			return true
-		}
-		if _, nameClash := existingChannelNames[ch.Name]; nameClash {
-			preview.Conflicts = append(preview.Conflicts, model.DBImportConflict{
-				Table: "channels", ID: ch.ID,
-				Desc: fmt.Sprintf("渠道 id=%d 名称 %q 与现存渠道冲突, 将跳过", ch.ID, ch.Name),
-			})
-			return true
-		}
-		return false
-	})
-	dumpChannelModelNatural := make(map[string]int, len(dump.ChannelModels))
-	for _, cm := range dump.ChannelModels {
-		key := channelModelNaturalKey(cm)
-		if prevID, dup := dumpChannelModelNatural[key]; dup {
-			preview.Conflicts = append(preview.Conflicts, model.DBImportConflict{
-				Table: "channel_models", ID: cm.ID,
-				Desc: fmt.Sprintf("渠道模型 id=%d 与 dump 内 id=%d 的 (channel_id,name) 唯一键冲突, 将跳过", cm.ID, prevID),
-			})
-		} else {
-			dumpChannelModelNatural[key] = cm.ID
-		}
-	}
-	analyzeTableConflict(preview, "channel_models", len(dump.ChannelModels), func(i int) bool {
-		cm := dump.ChannelModels[i]
-		if _, exists := existingChannelModelIDs[cm.ID]; exists {
-			return true
-		}
-		if conflictID, naturalDup := existingChannelModelNatural[channelModelNaturalKey(cm)]; naturalDup {
-			preview.Conflicts = append(preview.Conflicts, model.DBImportConflict{
-				Table: "channel_models", ID: cm.ID,
-				Desc: fmt.Sprintf("渠道模型 id=%d 的 (channel_id=%d, name=%q) 与现存 id=%d 唯一键冲突, 将跳过", cm.ID, cm.ChannelID, cm.Name, conflictID),
-			})
-			return true
-		}
-		if prevID, dup := dumpChannelModelNatural[channelModelNaturalKey(cm)]; dup && prevID != cm.ID {
-			// dump 内重复项: 前面的行会被 INSERT(若与现存库不冲突), 后面的行 DO NOTHING 跳过。
-			_ = prevID
-			return true
-		}
-		return false
-	})
-	analyzeTableConflict(preview, "groups", len(dump.Groups), func(i int) bool {
-		g := dump.Groups[i]
-		if _, ok := existingGroupIDs[g.ID]; ok {
-			return true
-		}
-		if _, nameClash := existingGroupNames[g.Name]; nameClash {
-			preview.Conflicts = append(preview.Conflicts, model.DBImportConflict{
-				Table: "groups", ID: g.ID,
-				Desc: fmt.Sprintf("分组 id=%d 名称 %q 与现存分组冲突, 将跳过", g.ID, g.Name),
-			})
-			return true
-		}
-		return false
-	})
-	analyzeTableConflict(preview, "group_items", len(dump.GroupItems), func(i int) bool {
-		_, exists := existingGroupItemIDs[dump.GroupItems[i].ID]
-		return exists
-	})
 	analyzeTableConflict(preview, "api_keys", len(dump.APIKeys), func(i int) bool {
 		ak := dump.APIKeys[i]
-		if _, ok := existingAPIKeyIDs[ak.ID]; ok {
+		if _, ok := existingAPIKeys.byID[ak.ID]; ok && ak.ID != 0 {
 			return true
 		}
-		if _, valClash := existingAPIKeyValues[ak.APIKey]; valClash {
+		if _, valClash := existingAPIKeys.byKey[ak.APIKey]; valClash {
 			preview.Conflicts = append(preview.Conflicts, model.DBImportConflict{
 				Table: "api_keys", ID: ak.ID,
 				Desc: fmt.Sprintf("API key id=%d 明文与现存 key 冲突, 将跳过", ak.ID),
 			})
 			return true
 		}
+		existingAPIKeys.byID[ak.ID] = ak
+		rows := plan.rows(ak.ID == 0)
+		rows.apiKeys = append(rows.apiKeys, ak)
 		return false
 	})
 	// client_stats: 以 IP 为主键, DO NOTHING。
 	analyzeTableConflict(preview, "client_stats", len(dump.ClientStats), func(i int) bool {
-		_, exists := existingClientStatIPs[dump.ClientStats[i].IP]
-		return exists
+		stat := dump.ClientStats[i]
+		if _, exists := existingClientStatIPs[stat.IP]; exists {
+			return true
+		}
+		existingClientStatIPs[stat.IP] = struct{}{}
+		plan.clientStats = append(plan.clientStats, stat)
+		return false
 	})
 	// usage_buckets: 以 ID 为主键, 同时有 (bucket_at, model_name) 唯一键, DO NOTHING 均为冲突跳过。
-	dumpUsageBucketNatural := make(map[string]int64, len(dump.UsageBuckets))
-	for _, ub := range dump.UsageBuckets {
-		key := usageBucketNaturalKey(ub)
-		if prevID, dup := dumpUsageBucketNatural[key]; dup {
-			preview.Conflicts = append(preview.Conflicts, model.DBImportConflict{
-				Table: "usage_buckets", ID: int(ub.ID),
-				Desc: fmt.Sprintf("用量桶 id=%d 与 dump 内 id=%d 的 (bucket_at, model_name) 唯一键冲突, 将跳过", ub.ID, prevID),
-			})
-		} else {
-			dumpUsageBucketNatural[key] = ub.ID
-		}
-	}
 	analyzeTableConflict(preview, "usage_buckets", len(dump.UsageBuckets), func(i int) bool {
 		ub := dump.UsageBuckets[i]
-		if _, exists := existingUsageBucketIDs[ub.ID]; exists {
+		if _, exists := existingUsageBucketIDs[ub.ID]; ub.ID != 0 && exists {
 			return true
 		}
-		if conflictID, naturalDup := existingUsageBucketNatural[usageBucketNaturalKey(ub)]; naturalDup {
+		key := usageBucketNaturalKey(ub)
+		if conflictID, naturalDup := existingUsageBucketNatural[key]; naturalDup {
 			preview.Conflicts = append(preview.Conflicts, model.DBImportConflict{
 				Table: "usage_buckets", ID: int(ub.ID),
-				Desc: fmt.Sprintf("用量桶 id=%d 的 (bucket_at=%s, model_name=%q) 与现存 id=%d 唯一键冲突, 将跳过", ub.ID, ub.BucketAt.Format(time.RFC3339), ub.ModelName, conflictID),
+				Desc: fmt.Sprintf("用量桶 id=%d 的 (bucket_at=%s, model_name=%q) 与 id=%d 唯一键冲突，将跳过", ub.ID, ub.BucketAt.Format(time.RFC3339), ub.ModelName, conflictID),
 			})
 			return true
 		}
+		existingUsageBucketIDs[ub.ID] = struct{}{}
+		existingUsageBucketNatural[key] = ub.ID
+		rows := plan.rows(ub.ID == 0)
+		rows.usageBuckets = append(rows.usageBuckets, ub)
 		return false
 	})
 	// settings 按 key upsert: 已存在的 key 计为 Updated, 否则 New。
-	for _, s := range settingsFiltered {
+	settings := omitUnrestorableSettings(settingsFiltered)
+	if skipped := len(settingsFiltered) - len(settings); skipped > 0 {
+		preview.Summary.Skipped["settings"] = int64(skipped)
+	}
+	for _, s := range settings {
 		if _, exists := existingSettingKeys[string(s.Key)]; exists {
 			preview.Summary.Updated["settings"]++
 		} else {
@@ -909,7 +1114,8 @@ func analyzeImport(tx *gorm.DB, dump *model.DBDump) (*model.DBImportPreview, err
 	preview.CanImport = len(preview.SettingsIssues) == 0 &&
 		len(preview.InvalidRefs) == 0 &&
 		len(preview.Cycles) == 0
-	return preview, nil
+	plan.settings = settings
+	return plan, nil
 }
 
 // channelModelNaturalKey 组装 channel_models 表的 (channel_id, name) 唯一键。
@@ -934,112 +1140,8 @@ func analyzeTableConflict(preview *model.DBImportPreview, table string, count in
 	}
 }
 
-// detectGroupCycles 构建有效态分组引用图并检测循环。
-// 有效态 = 现存分组(含其成员) + dump 新增分组(含 dump 新增成员)。
-// 现存分组可被 dump 新增成员追加引用边(group_item 新 ID 指向现存 GroupID)。
-func detectGroupCycles(
-	existingGroups []model.Group,
-	existingGroupIDs map[int]struct{},
-	existingGroupItemIDs map[int]struct{},
-	dump *model.DBDump,
-) []string {
-	// 构建分组名 → 引用分组名集合的有效态邻接表。
-	refs := make(map[string]map[string]struct{})
-
-	// 现存分组的引用边。
-	for _, g := range existingGroups {
-		edges := make(map[string]struct{})
-		for _, item := range g.Items {
-			if item.IsGroupRef() {
-				edges[item.RefGroupName] = struct{}{}
-			}
-		}
-		refs[g.Name] = edges
-	}
-
-	// dump 分组成员按 GroupID 分组。
-	dumpItemsByGroupID := make(map[int][]model.GroupItem)
-	for _, gi := range dump.GroupItems {
-		dumpItemsByGroupID[gi.GroupID] = append(dumpItemsByGroupID[gi.GroupID], gi)
-	}
-
-	// dump 新增分组的引用边; 现存分组追加 dump 新成员的引用边。
-	for _, g := range dump.Groups {
-		edges, ok := refs[g.Name]
-		if !ok {
-			edges = make(map[string]struct{})
-		}
-		if _, exists := existingGroupIDs[g.ID]; !exists {
-			// 新分组: 全部 dump 成员生效。
-			for _, item := range dumpItemsByGroupID[g.ID] {
-				if item.IsGroupRef() {
-					edges[item.RefGroupName] = struct{}{}
-				}
-			}
-		} else {
-			// 现存分组: 仅 dump 新 ID 成员追加。
-			for _, item := range dumpItemsByGroupID[g.ID] {
-				if _, itemExists := existingGroupItemIDs[item.ID]; !itemExists && item.IsGroupRef() {
-					edges[item.RefGroupName] = struct{}{}
-				}
-			}
-		}
-		refs[g.Name] = edges
-	}
-
-	// DFS 三色标记法检测环。
-	var cycles []string
-	const (
-		white = 0 // 未访问
-		gray  = 1 // 访问中(在当前 DFS 栈上)
-		black = 2 // 已完成
-	)
-	color := make(map[string]int, len(refs))
-	var stack []string
-
-	var visit func(name string) bool
-	visit = func(name string) bool {
-		switch color[name] {
-		case gray:
-			// 找到环: 栈从该节点首次出现处到当前构成环。
-			idx := 0
-			for idx < len(stack) && stack[idx] != name {
-				idx++
-			}
-			cycle := append(append([]string{}, stack[idx:]...), name)
-			cycles = append(cycles, fmt.Sprintf("分组引用循环: %s", strings.Join(cycle, " → ")))
-			return true
-		case black:
-			return false
-		}
-		color[name] = gray
-		stack = append(stack, name)
-		for ref := range refs[name] {
-			if _, ok := refs[ref]; ok {
-				visit(ref)
-			}
-		}
-		stack = stack[:len(stack)-1]
-		color[name] = black
-		return false
-	}
-
-	// 按排序后的名称遍历, 保证输出稳定。
-	names := make([]string, 0, len(refs))
-	for name := range refs {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		if color[name] == white {
-			visit(name)
-		}
-	}
-	return cycles
-}
-
-// 窄表批量上限; 参数数按 行×列 计, SQLite 上限 32766。
-const batchSize = 2000
+// 渠道批量写入受参数上限约束。
+const batchSize = 1000
 
 func createDoNothing[T any](tx *gorm.DB, rows []T) (int64, error) {
 	if len(rows) == 0 {

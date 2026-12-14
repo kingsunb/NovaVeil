@@ -397,6 +397,7 @@ describe("api.exportChannels / exportSettings 文件名", () => {
 
     const r = await api.exportSettings();
     expect(r.data).toEqual({ version: 1 });
+    expect(r.text).toBe('{"version":1}');
     expect(r.filename).toBe("settings-20260102.json");
   });
 });

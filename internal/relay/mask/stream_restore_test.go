@@ -1,6 +1,7 @@
 package mask
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -180,6 +181,21 @@ func TestStream_AdjacentPlaceholders(t *testing.T) {
 	assert.Equal(t, "1380013800013900139000", string(out))
 }
 
+func TestStream_AllSplitsMatchNonStream(t *testing.T) {
+	m := newMapping()
+	first := m.Recall("有引号\"和换行\n", "TERM")
+	second := m.Recall("反斜杠\\控制符\x01", "TERM")
+	input := first + second + "{{PHONE_bcdfgh}}" + first + "{"
+	for i := 0; i <= len(input); i++ {
+		r := NewStreamRestorer(m)
+		text := cat(r.Push([]byte(input[:i])), r.Push([]byte(input[i:])), r.Flush())
+		require.Equal(t, RestoreString(input, m), string(text), "text split %d", i)
+		args := cat(r.PushChannelJSONString("args", []byte(input[:i])),
+			r.PushChannelJSONString("args", []byte(input[i:])), r.FlushChannel("args"))
+		require.Equal(t, RestoreJSONString(input, m), string(args), "argument split %d", i)
+	}
+}
+
 func TestStream_PushChannelIsolation(t *testing.T) {
 	// 各通道 pending 独立: reasoning/tool 通道的占位符前缀不能污染正文, 反之亦然(审计 REL-04)。
 	m := newMapping()
@@ -197,6 +213,23 @@ func TestStream_PushChannelIsolation(t *testing.T) {
 
 	assert.Equal(t, "call 13800138000", string(cat(outDefault, outDefault2, outDefault3)))
 	assert.Equal(t, "think 13900139000", string(cat(outReason, outReason2, outReason3)))
+}
+
+func TestStream_JSONStringChannelEscapesRestoredValue(t *testing.T) {
+	m := newMapping()
+	original := `text "quoted" and \\path`
+	ph := m.Recall(original, "TERM")
+	r := NewStreamRestorer(m)
+	channel := ToolChannelPrefix + "2"
+	first := r.PushChannelJSONString(channel, []byte(`{"value":"`+ph[:len(ph)/2]))
+	second := r.PushChannelJSONString(channel, []byte(ph[len(ph)/2:]+`"}`))
+	joined := string(cat(first, second))
+	require.True(t, json.Valid([]byte(joined)), "restored arguments must remain valid JSON: %s", joined)
+	var decoded struct {
+		Value string `json:"value"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(joined), &decoded))
+	assert.Equal(t, original, decoded.Value)
 }
 
 func TestStream_ToolChannelPrefixIndexing(t *testing.T) {

@@ -13,7 +13,7 @@ Status: implemented
 ## 决定
 
 - **RELI-01**：`Task` 增加 `runningWGMu sync.Mutex` 与 `runningStopped bool`。`goGuardedCall` 在锁内 `Add(1)` 并启动 goroutine；`StopAll` 在锁内置 `runningStopped = true` 后再 `Wait`；关闭后 `goGuardedCall` 拒绝新增。`resetLifecycle` 复位 `runningStopped = false`。
-- **RELI-02**：`runWorker` 的 defer 调整为 LIFO 顺序：外层 `workerWG.Done()` 先注册；内层 `running.Add(-1)` 与 `s.Notify()` 注册；最内层 recover 捕获 panic 并写 `ModelEvalQueueMarkDone` 后恢复状态。panic 恢复路径确保队列项回到可重试状态。
+- **RELI-02**：`runWorker` 的 defer 调整为 LIFO 顺序：外层 `workerWG.Done()` 先注册；内层 `running.Add(-1)` 与 `s.Notify()` 注册；最内层 recover 捕获 panic，并仅对仍持有本次租约的 running 行写失败。完成事务已经提交的任务不会被 panic 回调覆盖，保存失败则留给停机回收。
 - **RELI-03**：通知严格在 `running.Add(-1)` 之后执行，且 `Notify` 发送在持有 scheduler 的锁外，事件顺序固定为“减少计数 → 通知”，使容量偏移不再改变事件图。
 
 ## 备选方案
@@ -24,7 +24,7 @@ Status: implemented
 
 ## 后果
 
-- **收益**：关闭窗口消失，运行中任务不再逃逸；worker panic 会把队列项置回可重试而不是永久运行状态；事件顺序对容量不敏感。
+- **收益**：关闭窗口消失，运行中任务不再逃逸；worker panic 会把仍运行的队列项置为失败或交给停机重试，已完成结果不会被旧回调覆盖；事件顺序对容量不敏感。
 - **代价与已知上限**：`runningStopped` 位仅在 `StopAll` 到 `resetLifecycle` 间有效，复用同一 Task 的长生命周期需按现有生命周期 API 调用。重访信号：未来若引入用户态暂停/恢复，需要为 `runningStopped` 增加 SQLite 持久化。
 
 ## 验证

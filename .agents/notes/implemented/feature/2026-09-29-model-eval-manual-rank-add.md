@@ -13,7 +13,7 @@ Status: implemented
 - **新 outcome**：`internal/model/model_eval.go` 增加 `ModelEvalManual = "manual"`，语义是「手动加入排序、未运行实际评估、无回复内容」。它与 `ok` / `violation` 一样进入 `rankableOutcomes`（`internal/op/model_eval_rank.go`），因此出现在排序列表、可上移/下移、可应用于 `auto` 分组；`error` 依旧不入排序。`manual` 不写评估历史、不累计 `model_eval_stats`、没有 `content`，`source_eval_id` 恒为 0。
 - **接口**：`POST /api/v1/model-eval/rank/manual-add`，请求体 `{ "channel_model_ids": number[] }`，返回 `{ "items": ModelEvalRankSummary[] }`。`op.ModelEvalRankManualAdd` 逐个解析 channel_model_id 为渠道+模型快照（`ChannelModelGet` + `ChannelGetCore`），校验渠道启用且模型存在，失败返回 `ErrEvalRankModelUnavailable`（映射 400）。
 - **幂等与去重**：以 `(channel_id, model_name)` 为去重键。已存在排序条目时跳过、覆盖既有快照（不抹掉已评估的 `content`）；未存在的以 `outcome=manual`、空 `content` 追加到可入组区末尾。写入与 `nextRankablePosition` 分配都在 `modelEvalRankMu` 锁内完成，与 `ModelEvalRankUpsert` 共用同一把锁。
-- **可升级**：已存在的 `manual` 条目后续成功评估时，`ModelEvalRankUpsert` 因 `isRankableOutcome(manual) == true` 而保留原 `position`，仅把 `outcome` 升级为 `ok` / `violation` 并回填 `content`，不产生重复行。
+- **可升级**：已存在的 `manual` 条目后续成功评估时，`ModelEvalRankUpsert` 因 `isRankableOutcome(manual) == true` 而保留原 `position`，仅把 `outcome` 升级为 `ok` / `violation` 并回填 `content`，不产生重复行。评估写回时会在渠道写锁内确认来源模型仍存在且渠道、名称匹配，迟到的旧模型结果不会覆盖重建模型排名，详见 [评估排名忽略旧模型结果](../bug-fix/2026-12-13-model-eval-rank-stale-result-guard.md)。
 - **前端**：`EvalOutcome` 增加 `"manual"`，徽标「手动加入」（`info` 色）；排序列表用 `isRankableEvalOutcome` 统一过滤，`manual` 条目统计显示「未运行评估」而非 0 ms / 0 输出 tok。入口放在「当前评估」视图选择区：在原「开始评估」按钮下新增「直接加入排序（不评估）」次按钮，复用现有多选与筛选，点击后批量调用 `/rank/manual-add`、写入 `["model-eval","rank","list"]` 查询缓存并切到「评估排序」视图。
 
 ## 备选方案

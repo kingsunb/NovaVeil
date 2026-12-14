@@ -21,7 +21,17 @@ import (
 // 无超时的灾难性回溯会在 SyncModelsTask 持锁期间挂死全部后续同步。
 const regexp2MatchTimeout = 2 * time.Second
 
+// FetchModels 按当前全局过滤规则拉取模型。
 func FetchModels(ctx context.Context, request model.Channel) ([]string, error) {
+	globalFilter, err := op.ModelFilterGet()
+	if err != nil {
+		return nil, err
+	}
+	return FetchModelsWithGlobalFilter(ctx, request, globalFilter)
+}
+
+// FetchModelsWithGlobalFilter 按指定的全局过滤规则拉取模型。
+func FetchModelsWithGlobalFilter(ctx context.Context, request model.Channel, globalFilter string) ([]string, error) {
 	// 渠道代理模板中的 {account} 必须先解析: 含 { } 的原始模板过不了 url.Parse 的 userinfo
 	// 校验, 不解析会让模型列表获取在本地就失败(转发路径由 effectiveChannelForKey 先行解析)。
 	if err := ResolveChannelProxyTemplate(&request); err != nil {
@@ -64,7 +74,6 @@ func FetchModels(ctx context.Context, request model.Channel) ([]string, error) {
 	}
 	// 全局模型过滤: 由设置页维护, 与渠道级 MatchRegex 取 AND —— 模型须同时通过两枚正则才保留。
 	// 留空表示不过滤; 设置缺失按不过滤处理(旧库尚未刷新默认值的瞬间)。
-	globalFilter, _ := op.SettingGetString(model.SettingKeyModelFilter)
 	if globalFilter != "" {
 		reGlobal, err := regexp2.Compile(globalFilter, regexp2.ECMAScript)
 		if err != nil {
@@ -98,7 +107,7 @@ func fetchOpenAIModels(client *http.Client, ctx context.Context, request model.C
 	if err != nil {
 		return nil, fmt.Errorf("build fetch request (url=%q): %w", baseURL+"/models", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+request.Key)
+	req.Header.Set("Authorization", "Bearer "+request.PrimaryKey())
 	applyCustomHeaders(req, request)
 	applyOpencodeCompatHeaders(req, request)
 	applyOpencodeLaneUserAgent(req, request)
@@ -146,7 +155,7 @@ func fetchAnthropicModels(client *http.Client, ctx context.Context, request mode
 		if err != nil {
 			return nil, fmt.Errorf("build anthropic models request: %w", err)
 		}
-		req.Header.Set("X-Api-Key", request.Key)
+		req.Header.Set("X-Api-Key", request.PrimaryKey())
 		req.Header.Set("Anthropic-Version", "2023-06-01")
 		applyCustomHeaders(req, request)
 		// 设置多页参数

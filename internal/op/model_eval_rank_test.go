@@ -60,6 +60,132 @@ func TestModelEvalRankUpsertSamePartitionKeepsPosition(t *testing.T) {
 	assert.Equal(t, "v2", got.Content, "内容应被更新")
 }
 
+func TestModelEvalRankUpsertKeepsNewerResultUnlessChosenFromHistory(t *testing.T) {
+	ctx := context.Background()
+	ch, cmIDs := createChannelForEval(t, "rank-ordered", "rank-ordered-model")
+	t.Cleanup(func() {
+		cleanupRanksByChannel(t, ch.ID)
+		require.NoError(t, db.GetDB().Where("channel_id = ?", ch.ID).Delete(&model.ModelEval{}).Error)
+	})
+	makeRank := func(content string) *model.ModelEvalRank {
+		record := newEvalRecord(ch.ID, "rank-ordered-model", model.ModelEvalOK, content)
+		record.ChannelModelID = cmIDs[0]
+		require.NoError(t, db.GetDB().Create(record).Error)
+		return &model.ModelEvalRank{
+			ChannelID:      ch.ID,
+			ChannelModelID: cmIDs[0],
+			ModelName:      record.ModelName,
+			Outcome:        record.Outcome,
+			Content:        record.Content,
+			SourceEvalID:   record.ID,
+		}
+	}
+	older := makeRank("older")
+	newer := makeRank("newer")
+	require.NoError(t, ModelEvalRankUpsert(ctx, newer))
+	require.NoError(t, ModelEvalRankUpsert(ctx, older))
+	got, err := ModelEvalRankContent(ctx, newer.ID)
+	require.NoError(t, err)
+	assert.Equal(t, newer.SourceEvalID, got.SourceEvalID)
+	assert.Equal(t, newer.Content, got.Content)
+
+	_, err = ModelEvalRankFromHistory(ctx, older.SourceEvalID)
+	require.NoError(t, err)
+	got, err = ModelEvalRankContent(ctx, newer.ID)
+	require.NoError(t, err)
+	assert.Equal(t, older.SourceEvalID, got.SourceEvalID)
+	assert.Equal(t, older.Content, got.Content)
+}
+
+func TestModelEvalRankUpsertIgnoresDeletedModelEvaluation(t *testing.T) {
+	ctx := context.Background()
+	ch, cmIDs := createChannelForEval(t, "rank-recreated", "rank-recreated-model", "rank-sentinel")
+	evalIDs := make([]int64, 0, 2)
+	t.Cleanup(func() {
+		cleanupRanksByChannel(t, ch.ID)
+		if len(evalIDs) > 0 {
+			require.NoError(t, db.GetDB().Where("id IN ?", evalIDs).Delete(&model.ModelEval{}).Error)
+		}
+	})
+
+	createEval := func(channelModelID int, content string) *model.ModelEval {
+		record := &model.ModelEval{
+			ModelEvalSummary: model.ModelEvalSummary{
+				ChannelID:      ch.ID,
+				ChannelModelID: channelModelID,
+				ChannelName:    ch.Name,
+				ChannelType:    ch.Type,
+				ModelName:      "rank-recreated-model",
+				Outcome:        model.ModelEvalOK,
+			},
+			Content: content,
+		}
+		require.NoError(t, db.GetDB().Create(record).Error)
+		evalIDs = append(evalIDs, record.ID)
+		return record
+	}
+	rankFromEval := func(record *model.ModelEval) *model.ModelEvalRank {
+		return &model.ModelEvalRank{
+			ChannelID:      record.ChannelID,
+			ChannelModelID: record.ChannelModelID,
+			ChannelName:    record.ChannelName,
+			ChannelType:    record.ChannelType,
+			ModelName:      record.ModelName,
+			Outcome:        record.Outcome,
+			Content:        record.Content,
+			SourceEvalID:   record.ID,
+		}
+	}
+
+	oldModelID := cmIDs[0]
+	oldEval := createEval(oldModelID, "old model result")
+	require.NoError(t, ModelEvalRankUpsert(ctx, rankFromEval(oldEval)))
+
+	modelsWithoutTarget := []model.ChannelModel{{Name: "rank-sentinel"}}
+	_, err := ChannelUpdate(&model.ChannelUpdateRequest{ID: ch.ID, Models: &modelsWithoutTarget}, ctx)
+	require.NoError(t, err)
+	require.ErrorIs(t, ModelEvalRankUpsert(ctx, rankFromEval(oldEval)), ErrEvalRankModelUnavailable)
+	_, err = ModelEvalRankManualAdd(ctx, []int{oldModelID})
+	require.ErrorIs(t, err, ErrEvalRankModelUnavailable)
+	var rankCount int64
+	require.NoError(t, db.GetDB().Model(&model.ModelEvalRank{}).
+		Where("channel_id = ? AND model_name = ?", ch.ID, "rank-recreated-model").
+		Count(&rankCount).Error)
+	assert.Zero(t, rankCount, "deleted model evaluation must not recreate its rank")
+
+	modelsWithRecreatedTarget := []model.ChannelModel{
+		{Name: "rank-sentinel"},
+		{Name: "rank-recreated-model"},
+	}
+	updated, err := ChannelUpdate(&model.ChannelUpdateRequest{ID: ch.ID, Models: &modelsWithRecreatedTarget}, ctx)
+	require.NoError(t, err)
+	var recreatedModelID int
+	for _, channelModel := range updated.Models {
+		if channelModel.Name == "rank-recreated-model" {
+			recreatedModelID = channelModel.ID
+		}
+	}
+	require.NotZero(t, recreatedModelID)
+	require.NotEqual(t, oldModelID, recreatedModelID, "recreated model should have a new ID")
+	t.Cleanup(func() { channelModelCache.Del(recreatedModelID) })
+
+	newEval := createEval(recreatedModelID, "new model result")
+	newRank := rankFromEval(newEval)
+	require.NoError(t, ModelEvalRankUpsert(ctx, newRank))
+	require.NotZero(t, newRank.ID)
+
+	require.ErrorIs(t, ModelEvalRankUpsert(ctx, rankFromEval(oldEval)), ErrEvalRankModelUnavailable)
+	_, err = ModelEvalRankFromHistory(ctx, oldEval.ID)
+	require.ErrorIs(t, err, ErrEvalRankModelUnavailable)
+
+	var stored model.ModelEvalRank
+	require.NoError(t, db.GetDB().Where("channel_id = ? AND model_name = ?", ch.ID, "rank-recreated-model").First(&stored).Error)
+	assert.Equal(t, recreatedModelID, stored.ChannelModelID)
+	assert.Equal(t, newEval.ID, stored.SourceEvalID)
+	assert.Equal(t, "new model result", stored.Content)
+	assert.Equal(t, newRank.ID, stored.ID)
+}
+
 // TestModelEvalRankUpsertErrorDoesNotEvictOk 验证 error 评估不会驱逐已存在的成功条目。
 func TestModelEvalRankUpsertErrorDoesNotEvictOk(t *testing.T) {
 	ctx := context.Background()

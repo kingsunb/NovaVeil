@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -283,7 +285,7 @@ func TestSyncTruncatedModelListKeepsExistingModels(t *testing.T) {
 		{Name: "kept", Source: model.ChannelModelSourceAuto},
 	})
 	prevFetch := fetchChannelModels
-	fetchChannelModels = func(context.Context, model.Channel) ([]string, error) {
+	fetchChannelModels = func(context.Context, model.Channel, string) ([]string, error) {
 		return []string{"kept", "partial"}, helper.ErrModelListTruncated
 	}
 	defer func() { fetchChannelModels = prevFetch }()
@@ -300,6 +302,136 @@ func TestSyncTruncatedModelListKeepsExistingModels(t *testing.T) {
 	}
 }
 
+func TestSyncFilteredEmptyKeepsAutoModels(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		names  []string
+		isFree bool
+	}{
+		{"empty", nil, false},
+		{"blank", []string{" ", "\t"}, false},
+		{"manual-only", []string{" manual ", "manual"}, false},
+		{"paid-only", []string{"paid"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := insertSyncChannel(t, "https://opencode.ai/inference", []model.ChannelModel{
+				{Name: "kept-free", Source: model.ChannelModelSourceAuto},
+				{Name: "manual", Source: model.ChannelModelSourceManual},
+			})
+			if tc.isFree {
+				if err := db.GetDB().Model(&ch).Update("is_free", true).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := op.InitCache(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := loadChannelModels(t, ch.ID)
+			defer stubSyncFetch(tc.names, nil, nil)()
+			if err := SyncModelsTask(); err != nil {
+				t.Fatal(err)
+			}
+			if after := loadChannelModels(t, ch.ID); !maps.Equal(before, after) {
+				t.Fatalf("filtered model list replaced existing rows: %+v", after)
+			}
+		})
+	}
+}
+
+func TestSyncRejectsStaleFetch(t *testing.T) {
+	for _, change := range []string{"manual", "metadata", "disable", "auto-sync", "filter"} {
+		t.Run(change, func(t *testing.T) {
+			ch := insertSyncChannel(t, "https://opencode.ai/zen", []model.ChannelModel{
+				{Name: "kept", Source: model.ChannelModelSourceAuto},
+			})
+			defer stubSyncFetch(nil, nil, nil)()
+			var saved map[string]model.ChannelModel
+			fetchChannelModels = func(ctx context.Context, snapshot model.Channel, _ string) ([]string, error) {
+				if snapshot.ID != ch.ID {
+					t.Fatalf("unexpected channel %d", snapshot.ID)
+				}
+				req := model.ChannelUpdateRequest{ID: ch.ID}
+				disabled, filter := false, "^kept$"
+				switch change {
+				case "manual":
+					models := append(snapshot.Models, model.ChannelModel{Name: "manual", Source: model.ChannelModelSourceManual})
+					req.Models = &models
+				case "metadata":
+					models := slices.Clone(snapshot.Models)
+					models[0].ContextWindow = 4096
+					req.Models = &models
+				case "disable":
+					req.Enabled = &disabled
+				case "auto-sync":
+					req.AutoSync = &disabled
+				case "filter":
+					req.MatchRegex = &filter
+				}
+				if _, err := op.ChannelUpdate(&req, ctx); err != nil {
+					t.Fatal(err)
+				}
+				saved = loadChannelModels(t, ch.ID)
+				return []string{"replacement"}, nil
+			}
+			if err := SyncModelsTask(); err == nil || !strings.Contains(err.Error(), "拉取期间") {
+				t.Fatalf("stale fetch error = %v", err)
+			}
+			if got := loadChannelModels(t, ch.ID); !maps.Equal(got, saved) {
+				t.Fatalf("stale fetch overwrote saved models: %+v", got)
+			}
+			cached, err := op.ChannelGet(ch.ID)
+			if err != nil || len(cached.Models) != len(saved) {
+				t.Fatalf("cached model count = %d, err = %v", len(cached.Models), err)
+			}
+			for _, m := range cached.Models {
+				if m != saved[m.Name] {
+					t.Fatalf("cached model differs from saved row: %+v", m)
+				}
+			}
+		})
+	}
+}
+
+func TestSyncRejectsChangedGlobalFilter(t *testing.T) {
+	ch := insertSyncChannel(t, "https://opencode.ai/zen", []model.ChannelModel{
+		{Name: "kept", Source: model.ChannelModelSourceAuto},
+	})
+	before := loadChannelModels(t, ch.ID)
+	original, err := op.ModelFilterGet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := op.SettingSetString(model.SettingKeyModelFilter, original); err != nil {
+			t.Errorf("restore global filter: %v", err)
+		}
+	})
+	const initial = "^(kept|replacement)$"
+	if err := op.SettingSetString(model.SettingKeyModelFilter, initial); err != nil {
+		t.Fatal(err)
+	}
+	defer stubSyncFetch(nil, nil, nil)()
+	fetchChannelModels = func(_ context.Context, channel model.Channel, filter string) ([]string, error) {
+		if channel.ID != ch.ID || filter != initial {
+			t.Fatalf("fetch used channel %d filter %q", channel.ID, filter)
+		}
+		if err := op.SettingSetString(model.SettingKeyModelFilter, "^kept$"); err != nil {
+			t.Fatal(err)
+		}
+		return []string{"replacement"}, nil
+	}
+	if err := SyncModelsTask(); err == nil || !strings.Contains(err.Error(), "全局模型过滤规则已变更") {
+		t.Fatalf("changed filter error = %v", err)
+	}
+	if after := loadChannelModels(t, ch.ID); !maps.Equal(before, after) {
+		t.Fatalf("stale filter replaced existing rows: %+v", after)
+	}
+	cached, err := op.ChannelGet(ch.ID)
+	if err != nil || len(cached.Models) != 1 || cached.Models[0] != before["kept"] {
+		t.Fatalf("cached models = %+v, err = %v", cached.Models, err)
+	}
+}
+
 func TestSyncModelsTaskSkipsDisabledChannels(t *testing.T) {
 	channel := insertSyncChannel(t, "https://opencode.ai/zen", []model.ChannelModel{
 		{Name: "kept", Source: model.ChannelModelSourceAuto},
@@ -312,7 +444,7 @@ func TestSyncModelsTaskSkipsDisabledChannels(t *testing.T) {
 	}
 
 	prevModels := fetchChannelModels
-	fetchChannelModels = func(context.Context, model.Channel) ([]string, error) {
+	fetchChannelModels = func(context.Context, model.Channel, string) ([]string, error) {
 		t.Fatal("disabled channel must not be synced")
 		return nil, nil
 	}
@@ -336,7 +468,7 @@ func TestSyncModelsTaskConcurrentReturnsInProgress(t *testing.T) {
 func TestSyncFailureWarningIgnoresInProgressAndLogsRealError(t *testing.T) {
 	channel := insertSyncChannel(t, "https://opencode.ai/zen", nil)
 	prevFetch := fetchChannelModels
-	fetchChannelModels = func(context.Context, model.Channel) ([]string, error) {
+	fetchChannelModels = func(context.Context, model.Channel, string) ([]string, error) {
 		return nil, errors.New("upstream down")
 	}
 	defer func() { fetchChannelModels = prevFetch }()
@@ -401,7 +533,7 @@ func stubSyncFetch(models []string, protocols map[string]string, catalogErr erro
 func stubSyncFetchCatalog(models []string, catalog map[string]helper.OpencodeModelInfo, catalogErr error) func() {
 	prevModels := fetchChannelModels
 	prevCatalog := fetchOpencodeCatalog
-	fetchChannelModels = func(context.Context, model.Channel) ([]string, error) {
+	fetchChannelModels = func(context.Context, model.Channel, string) ([]string, error) {
 		out := append([]string(nil), models...)
 		return out, nil
 	}

@@ -5,11 +5,29 @@ export const zhCN = {
     keyFailed: "逐密钥测试失败",
   },
   channelEditor: {
+    unchanged: "渠道配置未修改",
+    noModels: "上游未返回任何模型",
+    fetchFailed: (mode: "manual" | "auto", reason: string) =>
+      `${mode === "auto" ? "自动" : ""}拉取模型失败，${reason}`,
+    draftChanged: (mode: "manual" | "auto") =>
+      mode === "auto"
+        ? "拉取模型期间草稿已修改，本次未保存。请核对后重新保存。"
+        : "拉取模型期间草稿已修改，请重新拉取。",
+    reorderHint: "仅可调整本次新增模型之间的顺序",
     manualContextWindowTitle: "手动上下文窗口：参与路由过滤",
     syncedContextWindow: (tokens: string) => `同步 ${tokens}（仅展示）`,
     syncedContextWindowTitle: "同步目录窗口：仅展示，不参与路由过滤",
     contextWindowHint: "留空表示不参与路由过滤；同步目录值仅展示",
     contextWindowPlaceholder: "未填",
+  },
+  chat: {
+    streamIncomplete: "响应流异常，当前回答可能不完整，请重试。",
+  },
+  settings: {
+    conversationLoadFailed: "部分留存设置未能读取，请刷新后再修改。",
+  },
+  mask: {
+    missingRevision: "缺少脱敏配置版本，已停止保存。请刷新页面后重试。",
   },
   proxyAccounts: {
     title: "OpenCode 账号体检",
@@ -103,5 +121,41 @@ export const zhCN = {
     definedWindowTitle: (exact: string) =>
       `手动上下文窗口：${exact}；请求估算超出即跳过该成员`,
     windowSuffix: "窗口",
+  },
+  backup: {
+    importDescription: "先预检新增、跳过和更新项，再确认增量导入（最大 128 MB）",
+    previewing: (file: string) => `正在预检 ${file}，不会写入数据…`,
+    previewFailed: "预检失败，文件尚未导入。",
+    missingFile: "未选择导入文件",
+    previewRequired: "备份未通过预检，不能导入",
+    previewRequestFailed: "备份预检失败",
+    retryPreview: "重新预检",
+    previewTitle: (file: string) => `导入预检：${file}`,
+    incrementalSemantics: "这是增量导入。现有数据保留，主键或唯一键冲突行跳过，设置按 key 更新。提交时后端会再次校验。",
+    columnData: "数据",
+    columnAdded: "新增",
+    columnSkipped: "跳过",
+    columnUpdated: "更新",
+    conflicts: (count: number) => `将跳过的冲突（${count}）`,
+    moreConflicts: (count: number) => `另有 ${count} 项冲突`,
+    invalidRefs: (count: number) => `无效引用（${count}）`,
+    settingsIssues: "设置或字段问题",
+    cycles: "分组循环引用",
+    blocked: "预检发现问题，不能提交导入。请修复备份文件后重新选择。",
+    cancel: "取消",
+    confirmImport: "确认增量导入",
+    importing: "导入中…",
+    imported: "增量导入完成",
+    importFailed: "导入失败",
+    tableLabels: {
+      channels: "渠道",
+      channel_models: "渠道模型",
+      groups: "分组",
+      group_items: "分组成员",
+      api_keys: "API 密钥",
+      settings: "设置",
+      client_stats: "客户端统计",
+      usage_buckets: "用量汇总",
+    } as Record<string, string>,
   },
 };

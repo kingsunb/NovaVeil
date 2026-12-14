@@ -138,6 +138,8 @@ export interface ChannelUpdateRequest {
   key?: string;
   keys?: ChannelKey[];
   models?: ChannelModel[];
+  /** 打开编辑器时的模型快照 */
+  models_baseline?: ChannelModel[];
   fixed_reply?: string;
   proxy?: boolean;
   auto_sync?: boolean;
@@ -236,6 +238,9 @@ export interface GroupRelayConfig {
   member_retry_interval_seconds: number;
   member_non_stream_response_timeout_seconds: number;
   member_stream_first_event_timeout_seconds: number;
+  member_stream_idle_timeout_seconds: number;
+  member_stream_max_bytes: number;
+  member_stream_max_events: number;
   member_cooldown_seconds: number;
   member_affinity_seconds: number;
   max_request_rounds: number;
@@ -276,6 +281,9 @@ export const DEFAULT_GROUP_RELAY_CONFIG: GroupRelayConfig = {
   member_retry_interval_seconds: 2,
   member_non_stream_response_timeout_seconds: 1200,
   member_stream_first_event_timeout_seconds: 60,
+  member_stream_idle_timeout_seconds: 120,
+  member_stream_max_bytes: 0,
+  member_stream_max_events: 0,
   member_cooldown_seconds: 60,
   member_affinity_seconds: 300,
   max_request_rounds: 600,
@@ -320,14 +328,19 @@ export interface Group {
   items?: GroupItem[];
 }
 
-export interface GroupItemAddRequest {
-  channel_model_id: number;
-  ref_group_name: string;
+export type GroupItemTarget = Pick<GroupItem, "channel_model_id" | "ref_group_name">;
+
+export interface GroupItemAddRequest extends GroupItemTarget {
   priority: number;
 }
 
+export type GroupCreateRequest = Omit<Group, "id"> & {
+  active_item?: GroupItemTarget;
+};
+
 export interface GroupUpdateRequest {
   id: number;
+  active_item?: GroupItemTarget;
   name?: string;
   mode?: GroupMode;
   /** 自定义展示顺序；仅顺序调整时发送。 */
@@ -721,10 +734,25 @@ export interface DBDump {
   group_items?: unknown[];
   api_keys?: unknown[];
   settings?: unknown[];
+  client_stats?: unknown[];
+  usage_buckets?: unknown[];
 }
 
 export interface DBImportResult {
   rows_affected: Record<string, number>;
+}
+
+export interface DBImportPreview {
+  summary: {
+    new: Record<string, number>;
+    skipped: Record<string, number>;
+    updated: Record<string, number>;
+  };
+  conflicts?: Array<{ table: string; id: number; desc: string }>;
+  invalid_refs?: Array<{ table: string; id: number; desc: string }>;
+  settings_issues?: string[];
+  cycles?: string[];
+  can_import: boolean;
 }
 
 /** 兼容旧设置导入的 KV 形状；完整备份使用 DBDump。 */
@@ -744,10 +772,12 @@ export interface MaskConfigTerm {
 }
 
 /**
- * 脱敏全局配置，与后端 model.MaskConfig 对齐。
+ * 脱敏配置接口的读写快照。
  * 出厂状态恒为全关（enabled=false、builtin_rule_switch 全 false、custom_terms 为空）。
  */
 export interface MaskConfig {
+  /** 写入时原样带回读取版本 */
+  revision: string;
   enabled: boolean;
   builtin_rule_switch: Record<string, boolean>;
   custom_terms: MaskConfigTerm[];

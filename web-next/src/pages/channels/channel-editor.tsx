@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
@@ -21,7 +21,7 @@ import {
   ClipboardPaste,
 } from "lucide-react";
 
-import { api, parseHeaderTemplates } from "@/lib/api";
+import { api, APIError, parseHeaderTemplates } from "@/lib/api";
 import type {
   Channel,
   ChannelKey,
@@ -87,15 +87,14 @@ function emptyDraft(): Draft {
   };
 }
 
-function toDraft(c: Channel | "new" | null): Draft {
-  if (!c || c === "new") return emptyDraft();
+function toDraft(c: Channel | "new"): Draft {
+  if (c === "new") return emptyDraft();
   // 后端 Channel 序列化时部分切片字段（tags/keys/models/custom_header）会因
   // omitempty 在空切片时被省略；前端编辑器要稳定迭代这些字段，统一兜底为 []
   // / {}，避免 undefined.map 崩溃。
   const raw = JSON.parse(JSON.stringify(c)) as Channel;
   // 旧式单 Key 渠道：明文在 Key 列、keys 切片为空。合成一行掩码行（original_id
   // 标记 "legacy"），让列表/明文查看/逐 Key 测试/testableKeyCount 都能感知它；
-  // channelKeysChanged 的对称基线保证未改动时不回写任何 keys payload。
   const synthesizedLegacyKey =
     (raw.keys ?? []).length === 0 && raw.key_masked
       ? [{ id: "", key: "", key_masked: raw.key_masked, original_id: "legacy" }]
@@ -120,105 +119,86 @@ function toDraft(c: Channel | "new" | null): Draft {
 /** legacy 合成行的标记；提交侧据此把改密路由到旧式 Key 字段而不是 keys 切片。 */
 const LEGACY_KEY_MARKER = "legacy";
 
-function channelKeysChanged(original: Channel, draft: Draft) {
-  // 基线与 toDraft 对称：旧式单 Key 渠道的原始 keys 为空但存在掩码，
-  // 视作一行未改动的 legacy 行，避免「合成行 vs 空列表」被误判为已变更。
-  const before =
-    (original.keys ?? []).length > 0
-      ? original.keys!
-      : original.key_masked
-        ? [
-            {
-              id: "",
-              key: "",
-              key_masked: original.key_masked,
-              original_id: LEGACY_KEY_MARKER,
-            },
-          ]
-        : [];
-  const after = draft.keys ?? [];
-  if (before.length !== after.length) return true;
-  return after.some((key, index) => {
-    const old = before[index];
-    return (
-      !old ||
-      key.id !== old.id ||
-      (key.key ?? "") !== "" ||
-      (key.remark ?? "") !== (old.remark ?? "")
-    );
-  });
-}
+const editableFields = [
+  "name", "type", "enabled", "base_url", "fixed_reply", "proxy", "auto_sync",
+  "custom_header", "channel_proxy", "param_override", "match_regex",
+  "model_limits", "tags", "sort", "rate_limit_rpm", "max_concurrent",
+  "pass_through_body_enabled",
+] as const satisfies readonly (keyof ChannelUpdateRequest)[];
 
 function buildChannelUpdateRequest(
-  original: Channel,
+  id: number,
+  baseline: Draft,
   draft: Draft,
 ): ChannelUpdateRequest {
-  const {
-    key: legacyKey,
-    keys: draftKeys,
-    is_free: _isFree,
-    builtin: _builtin,
-    opencode_compat: _opencodeCompat,
-    ...fields
-  } = draft;
-  const request = {
-    ...fields,
-    id: original.id,
-  } as ChannelUpdateRequest;
-
-  // 列表接口只返回掩码，空 legacyKey 表示「保留原值」，所以绝不把空字符串
-  // 写回后端。只有用户明确输入新旧式单 Key 时才发送该字段。
-  if (legacyKey.trim()) request.key = legacyKey.trim();
-
-  if (channelKeysChanged(original, draft)) {
-    const rows = draftKeys ?? [];
-    // legacy 合成行：用户输入了新明文 → 走旧式 Key 字段整体替换（后端 req.Key
-    // 路径），绝不进 keys 切片（req.Keys 是整体替换，空 key 行会被后端拒绝）。
-    const typedLegacyRow = rows.find(
-      (row) => row.original_id === LEGACY_KEY_MARKER && !!row.key?.trim(),
-    );
-    if (typedLegacyRow && rows.every((row) => row.original_id === LEGACY_KEY_MARKER)) {
-      request.key = typedLegacyRow.key!.trim();
-      return request;
+  const request: ChannelUpdateRequest = { id };
+  for (const field of editableFields) {
+    if (JSON.stringify(draft[field]) !== JSON.stringify(baseline[field])) {
+      Object.assign(request, { [field]: draft[field] });
     }
-    // 未改动的 legacy 行（key 仍为空）没有明文，不能进 keys payload
-    // （后端对 id+空 key 直接报错），剔除即可：req.Keys 只影响 keys 切片，
-    // 旧式 Key 列保持原值。
-    const payloadRows = rows.filter(
-      (row) => !(row.original_id === LEGACY_KEY_MARKER && !row.key?.trim()),
-    );
-    if (payloadRows.length > 0) {
-      // key_masked 是展示字段，不属于更新请求；id 为空交给后端按 secret 重新计算。
-      request.keys = payloadRows.map(
-        ({ key_masked: _masked, original_id: _originalId, ...key }) => ({
-          ...key,
-          key: key.key?.trim() ?? "",
-        }),
-      );
+  }
+  if (JSON.stringify(draft.models) !== JSON.stringify(baseline.models)) {
+    request.models = draft.models;
+    request.models_baseline = baseline.models;
+  }
+
+  if (JSON.stringify(draft.keys) !== JSON.stringify(baseline.keys)) {
+    const legacy = draft.keys.find((row) => row.original_id === LEGACY_KEY_MARKER);
+    const hadLegacy = baseline.keys.some((row) => row.original_id === LEGACY_KEY_MARKER);
+    if (hadLegacy && !legacy) request.key = "";
+    if (legacy?.key?.trim()) request.key = legacy.key.trim();
+
+    const rows = draft.keys.filter((row) => row.original_id !== LEGACY_KEY_MARKER);
+    if (rows.length > 0 || (!hadLegacy && baseline.keys.length > 0)) {
+      request.keys = rows.map(({ id, key, remark }) => ({
+        id,
+        key: key?.trim() ?? "",
+        remark,
+      }));
     }
+    // 删空后不能重新启用隐藏的旧密钥。
+    if (!draft.keys.length && baseline.key_masked) request.key = "";
   }
   return request;
 }
 
-export function ChannelEditor({
-  channel,
-  onClose,
-  onSaved,
-}: {
-  channel: Channel | "new" | null;
+interface ChannelEditorProps {
+  channel: Channel | "new";
   onClose: () => void;
   onSaved: () => void;
-}) {
+}
+
+export function ChannelEditor({
+  channel,
+  ...actions
+}: Omit<ChannelEditorProps, "channel"> & { channel: Channel | "new" | null }) {
+  if (!channel) return null;
+  return (
+    <OpenChannelEditor
+      key={channel === "new" ? "new" : channel.id}
+      channel={channel}
+      {...actions}
+    />
+  );
+}
+
+function OpenChannelEditor({ channel, onClose, onSaved }: ChannelEditorProps) {
   const [draft, setDraft] = useState<Draft>(() => toDraft(channel));
-  // Keep a ref to the latest draft so async handlers (e.g. handleSave's auto-fetch)
-  // can read the current value after an await, avoiding stale-closure data loss.
-  const draftRef = useRef(draft);
-  draftRef.current = draft;
+  const [baseline] = useState(draft);
+  const openRef = useRef(true);
+  const draftRevisionRef = useRef(0);
+  useLayoutEffect(() => {
+    openRef.current = true;
+    return () => { openRef.current = false; };
+  }, []);
   const [tab, setTab] = useState<"cred" | "models" | "limits" | "advanced">(
     "cred",
   );
   const [newModel, setNewModel] = useState("");
   const [newTag, setNewTag] = useState("");
+  useLayoutEffect(() => {
+    draftRevisionRef.current += 1;
+  }, [draft, newModel, newTag]);
   // 拉取上游模型后进入「选择模式」：fetchedForSelect 暂存上游返回的全部模型，
   // fetchChecked 是用户当前勾选要保留的子集；点「确认」才合并进 draft.models，
   // 避免以前「全 auto 一个不留」的体验。
@@ -230,8 +210,7 @@ export function ChannelEditor({
   );
 
   const qc = useQueryClient();
-  const isNew = !channel || channel === "new";
-  const open = !!channel;
+  const isNew = channel === "new";
 
   const testMessage = useChannelTestMessage();
 
@@ -240,43 +219,27 @@ export function ChannelEditor({
   // 的字符，导入接口本身不做该校验），后端对它们并无此限制；若按未变更值拦截，
   // 保存按钮会一直禁用且点击毫无反馈，表现为「点保存没反应、改动不生效」。
   // 新建（isNew）或修改后的值仍走完整校验。
-  const nameChanged = isNew || draft.name !== (channel as Channel).name;
-  const urlChanged = isNew || draft.base_url !== (channel as Channel).base_url;
+  const nameChanged = isNew || draft.name !== baseline.name;
+  const urlChanged = isNew || draft.base_url !== baseline.base_url;
   const nameError = nameChanged ? validateField(draft.name, NAME_RULE) : null;
   const urlError = urlChanged ? validateField(draft.base_url, URL_RULE) : null;
   const isValid = !nameError && !urlError;
 
-  // 切换 channel 重置 draft（避免上次草稿残留）。用稳定 key 判定是否真的换了
-  // 编辑目标：后台 invalidateQueries 会用同一渠道的新对象引用触发本 effect，
-  // 此时不能重置 —— 否则用户正在编辑、尚未保存的草稿会被静默清空（审计 §1.6）。
-  const channelKey = !channel
-    ? "closed"
-    : channel === "new"
-      ? "new"
-      : `c${channel.id}`;
-  const prevChannelKeyRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (prevChannelKeyRef.current === channelKey) return;
-    prevChannelKeyRef.current = channelKey;
-    setDraft(toDraft(channel));
-    setTab("cred");
-    setFetchedForSelect(null);
-    setFetchChecked(new Set());
-  }, [channel, channelKey]);
-
   // 保存载荷含 keys[].key 明文。不能作为 mutation variables 留下：
   // React Query 会把它放进 mutation cache，登出前仍可读回。
   // 每次提交用一次性 ticket 取回载荷，mutation state 里只留数字。
-  const savePayloadsRef = useRef(new Map<number, Draft>());
+  const savePayloadsRef = useRef(
+    new Map<number, { create: Draft } | { update: ChannelUpdateRequest }>(),
+  );
   const saveTicketRef = useRef(0);
   const saveMut = useMutation({
     mutationFn: (ticket: number) => {
-      const d = savePayloadsRef.current.get(ticket);
+      const payload = savePayloadsRef.current.get(ticket);
       savePayloadsRef.current.delete(ticket);
-      if (!d) return Promise.reject(new Error("缺少保存内容"));
-      return isNew
-        ? api.createChannel(d as Omit<Channel, "id">)
-        : api.updateChannel(buildChannelUpdateRequest(channel as Channel, d));
+      if (!payload) return Promise.reject(new Error("缺少保存内容"));
+      return "create" in payload
+        ? api.createChannel(payload.create)
+        : api.updateChannel(payload.update);
     },
     // 保存前取消可能在途的列表轮询 refetch：30s 兜底轮询若恰好在保存瞬间发出，
     // 其旧响应会在 optimistic update 之后返回并覆盖「已保存」的最新结果，导致
@@ -286,6 +249,21 @@ export function ChannelEditor({
       await qc.cancelQueries({ queryKey: ["channels"] });
     },
     onSuccess: (saved) => {
+      if (!isNew && saved) {
+        const remaining = new Set(saved.models.map((model) => model.name));
+        const removed = baseline.models.some((model) => !remaining.has(model.name));
+        if (removed) {
+          void qc.invalidateQueries({ queryKey: ["groups"] });
+          void qc.invalidateQueries({ queryKey: ["model-eval", "rank"] });
+        }
+        if (removed || saved.base_url !== baseline.base_url) {
+          void qc.invalidateQueries({ queryKey: ["token-densities"] });
+        }
+      }
+      if (!openRef.current) {
+        void qc.invalidateQueries({ queryKey: ["channels"] });
+        return;
+      }
       // 保存响应即后端刷新后的最新实体：直接替换/追加进列表缓存，
       // 界面立即反映改动，不必等 invalidate 触发的 refetch 二次往返
       // （移动端经代理/CDN/隧道访问时该往返可感知地慢）。refetch 仅兜底。
@@ -304,22 +282,48 @@ export function ChannelEditor({
       qc.invalidateQueries({ queryKey: ["channels"] });
       onSaved();
     },
-    onError: (e: Error) => toast.error(e.message || "保存失败"),
+    onError: (e: Error) => {
+      toast.error(e.message || "保存失败");
+      if (e instanceof APIError && e.status === 409) {
+        return qc.invalidateQueries({ queryKey: ["channels"] });
+      }
+    },
   });
 
   function submitSave(next: Draft) {
+    // 同名重加时保留草稿里的限制。
+    const retained = new Set(next.models.map((model) => model.name));
+    const limits = { ...next.model_limits };
+    for (const model of baseline.models) {
+      if (!retained.has(model.name)) delete limits[model.name];
+    }
+    for (const name of Object.keys(limits)) {
+      if (!retained.has(name) && !Object.hasOwn(baseline.model_limits, name)) delete limits[name];
+    }
+    const payload = { ...next, model_limits: limits };
     const ticket = ++saveTicketRef.current;
-    savePayloadsRef.current.set(ticket, next);
+    if (isNew) {
+      savePayloadsRef.current.set(ticket, { create: payload });
+    } else {
+      const update = buildChannelUpdateRequest(channel.id, baseline, payload);
+      if (Object.keys(update).length === 1) {
+        toast.info(zhCN.channelEditor.unchanged);
+        return;
+      }
+      savePayloadsRef.current.set(ticket, { update });
+    }
     saveMut.mutate(ticket);
   }
 
-  const fetchMut = useMutation({
-    mutationFn: () => {
-      // 编辑态带 id + 当前表单值：后端按表单地址请求，密钥留空回退已存凭据
-      // （避免「不改密钥就必须先点眼睛拿明文」的死锁）；新建渠道 id 缺省，
-      // 全部按表单值请求，支持保存前先探上游模型。
-      return api.fetchModels({
-        id: isNew ? undefined : channel!.id,
+  const [fetching, setFetching] = useState<"manual" | "auto" | null>(null);
+
+  async function fetchModels(mode: "manual" | "auto") {
+    const revision = draftRevisionRef.current;
+    setFetching(mode);
+    let names: string[] | undefined;
+    try {
+      const models = await api.fetchModels({
+        id: isNew ? undefined : channel.id,
         type: draft.type,
         base_url: draft.base_url.trim(),
         key: draft.key.trim(),
@@ -329,34 +333,55 @@ export function ChannelEditor({
         match_regex: draft.match_regex ?? "",
         custom_header: draft.custom_header,
       });
-    },
-    onSuccess: (models) => {
-      if (models.length === 0) {
-        toast.info("上游未返回任何模型");
+      names = Array.from(new Set(models.map((m) => m.name.trim())));
+    } catch (error) {
+      if (!openRef.current) return;
+      const reason = error instanceof Error ? error.message : String(error);
+      toast.error(zhCN.channelEditor.fetchFailed(mode, reason));
+    } finally {
+      if (openRef.current) setFetching(null);
+    }
+    if (!openRef.current) return;
+    if (revision !== draftRevisionRef.current) {
+      toast.warning(zhCN.channelEditor.draftChanged(mode));
+      return;
+    }
+    if (names?.length === 0) toast.info(zhCN.channelEditor.noModels);
+    if (mode === "auto") {
+      // 拉取失败仍允许创建空渠道。
+      if (!names?.length) {
+        submitSave(draft);
         return;
       }
-      // 进入「选择模式」：默认全选，让用户决定哪些保留；已存在的不会出现在
-      // 上游列表的过滤里，避免重复。实际可添加数 = 上游数 - 已存在数（按 name）。
-      // 去重：上游偶发返回重复模型名时，Set 保证唯一，避免重复行干扰勾选状态。
-      const names = Array.from(new Set(models.map((m) => m.name)));
+      submitSave({
+        ...draft,
+        models: names.map((name) => ({ id: 0, channel_id: 0, name, source: "auto" as const })),
+      });
+    } else if (names?.length) {
       setFetchedForSelect(names);
       setFetchChecked(new Set(names));
-    },
-    onError: (e: Error) => toast.error(e.message || "拉取失败"),
-  });
+    }
+  }
+
+  function addModels(names: string[], source: ChannelModel["source"]) {
+    // 同名重加沿用原编号和能力。
+    const selected = new Set([...draft.models.map((m) => m.name), ...names]);
+    const saved = baseline.models.filter((m) => selected.has(m.name));
+    const savedNames = new Set(saved.map((m) => m.name));
+    update("models", [
+      ...saved,
+      ...draft.models.filter((m) => m.id === 0),
+      ...names.filter((name) => !savedNames.has(name)).map((name) => ({
+        id: 0, channel_id: draft.id ?? 0, name, source,
+      })),
+    ]);
+  }
 
   function confirmFetchSelection() {
     if (!fetchedForSelect) return;
     const existing = new Set(draft.models.map((m) => m.name));
-    const additions = Array.from(fetchChecked)
-      .filter((n) => !existing.has(n))
-      .map((name) => ({
-        id: 0,
-        channel_id: isNew ? 0 : channel!.id,
-        name,
-        source: "auto" as const,
-      }));
-    update("models", [...draft.models, ...additions]);
+    const additions = Array.from(fetchChecked).filter((n) => !existing.has(n));
+    addModels(additions, "auto");
     toast.success(`已添加 ${additions.length} 个模型`);
     setFetchedForSelect(null);
     setFetchChecked(new Set());
@@ -393,48 +418,9 @@ export function ChannelEditor({
     });
   }
 
-  // 首次保存（新建渠道）且用户未手动拉取/添加任何模型时，后台自动拉取上游
-  // 全部模型一并入库；拉取失败或上游为空时不阻塞保存，仅提示，渠道照常创建。
-  const [autoFetching, setAutoFetching] = useState(false);
-  async function handleSave() {
+  function handleSave() {
     if (isNew && draft.models.length === 0 && draft.base_url.trim()) {
-      setAutoFetching(true);
-      let enriched = draft;
-      try {
-        const models = await api.fetchModels({
-          id: undefined,
-          type: draft.type,
-          base_url: draft.base_url.trim(),
-          key: draft.key.trim(),
-          keys: draft.keys,
-          proxy: draft.proxy,
-          channel_proxy: draft.channel_proxy ?? "",
-          match_regex: draft.match_regex ?? "",
-          custom_header: draft.custom_header,
-        });
-        if (models.length > 0) {
-          // 去重：上游偶发返回重复模型名时，Set 保证唯一。
-          const names = Array.from(new Set(models.map((m) => m.name)));
-          enriched = {
-            ...draftRef.current,
-            models: names.map((name) => ({
-              id: 0,
-              channel_id: 0,
-              name,
-              source: "auto" as const,
-            })),
-          };
-        } else {
-          toast.info("上游未返回任何模型");
-        }
-      } catch (e) {
-        toast.error(
-          `自动拉取模型失败：${e instanceof Error ? e.message : "未知错误"}`,
-        );
-      } finally {
-        setAutoFetching(false);
-      }
-      submitSave(enriched);
+      void fetchModels("auto");
       return;
     }
     submitSave(draft);
@@ -530,25 +516,6 @@ export function ChannelEditor({
       if (gen === keyTestsGenerationRef.current) setKeyTestRunning(false);
     }
   };
-
-  // 切换渠道时清空旧的测试结果（避免 model 名残留误显）。
-  // 与 draft 重置一样按 channelKey 判定，后台 refetch 不清空测试结果。
-  // 同时中止进行中的批量测试：本组件常驻挂载（关闭 Sheet 只是 open=false），
-  // 不中止会让旧渠道的计费请求继续发出、结果串写进新渠道的同名模型。
-  useEffect(() => {
-    modelTestsGenerationRef.current += 1;
-    modelTestTicketsRef.current.clear();
-    keyTestsGenerationRef.current += 1;
-    setModelTestResults({});
-    setTestingModels(new Set());
-    setTestingAll(false);
-    setCheckedTestModels(new Set());
-    setKeyTests(null);
-    setKeyTestRunning(false);
-    setKeyTestUsedModel("");
-    setKeyTestModel("");
-    setTestKeyID("");
-  }, [channelKey]);
 
   // 模型列表变化时清掉已不存在的勾选, 保证「测试所选 (n)」的计数真实。
   useEffect(() => {
@@ -695,22 +662,14 @@ export function ChannelEditor({
     );
   }
 
-  if (!open) return null;
-
   function update<K extends keyof Draft>(k: K, v: Draft[K]) {
     setDraft((d) => ({ ...d, [k]: v }));
   }
 
-  // 关闭编辑器时同步清理编辑态：明文 Key、眼睛状态、模型选择与批量测试都
-  // 不应跨编辑目标残留。父级 state 会在 onClose 后把 channel 置 null，但这里
-  // 主动清掉 draft，不依赖 effect 的滞后时序（审计 FE-02）。
   function closeEditor() {
+    openRef.current = false;
     modelTestsGenerationRef.current += 1;
     keyTestsGenerationRef.current += 1;
-    setFetchedForSelect(null);
-    setFetchChecked(new Set());
-    setDraft(toDraft(null));
-    setTab("cred");
     onClose();
   }
 
@@ -721,13 +680,9 @@ export function ChannelEditor({
 
   return (
     <Dialog
-      open={open}
+      open
       onOpenChange={(o) => {
-        if (o) return;
-        // 关闭时无论是否在模型拉取选择模式都重置临时状态, 避免下次打开
-        // 编辑器时残留 fetchedForSelect/fetchChecked/inFetchMode 或明文 Key。
-        // 批量测试一并中止：组件不卸载，cleanup 不会触发。
-        closeEditor();
+        if (!o) closeEditor();
       }}
     >
       <DialogContent variant="wide">
@@ -804,14 +759,15 @@ export function ChannelEditor({
                       update={update}
                       newModel={newModel}
                       setNewModel={setNewModel}
+                      onAddModel={(name) => addModels([name], "manual")}
                       onFetch={() => {
                         if (!draft.base_url.trim()) {
                           toast.warning("请先填写 Base URL 再拉取模型");
                           return;
                         }
-                        fetchMut.mutate();
+                        void fetchModels("manual");
                       }}
-                      fetching={fetchMut.isPending}
+                      fetching={fetching !== null || saveMut.isPending}
                       handleTestModel={handleTestModel}
                       testAllModels={testAllModels}
                       testCheckedModels={testCheckedModels}
@@ -868,9 +824,9 @@ export function ChannelEditor({
             <Button
               variant="primary"
               size="sm"
-              loading={autoFetching || saveMut.isPending}
+              loading={fetching === "auto" || saveMut.isPending}
               onClick={handleSave}
-              disabled={!isValid}
+              disabled={!isValid || fetching === "manual"}
             >
               保存
             </Button>
@@ -1359,6 +1315,7 @@ function ModelsTab({
   update,
   newModel,
   setNewModel,
+  onAddModel,
   onFetch,
   fetching,
   handleTestModel,
@@ -1385,6 +1342,7 @@ function ModelsTab({
   update: <K extends keyof Draft>(k: K, v: Draft[K]) => void;
   newModel: string;
   setNewModel: (v: string) => void;
+  onAddModel: (name: string) => void;
   onFetch: () => void;
   fetching: boolean;
   handleTestModel: (modelName: string) => void;
@@ -1425,16 +1383,15 @@ function ModelsTab({
       toast.warning("模型已存在");
       return;
     }
-    update("models", [
-      ...draft.models,
-      {
-        id: 0,
-        channel_id: draft.id ?? 0,
-        name: m,
-        source: "manual",
-      },
-    ]);
+    onAddModel(m);
     setNewModel("");
+  }
+
+  function moveNewModel(index: number, offset: -1 | 1) {
+    const next = draft.models.slice();
+    const target = index + offset;
+    [next[index], next[target]] = [next[target], next[index]];
+    update("models", next);
   }
 
   /** 更新单个模型的限制配置；全空时删除条目，避免给后端塞无意义的空对象。 */
@@ -1635,6 +1592,9 @@ function ModelsTab({
               <span className="text-xs text-ink-muted">
                 已选 {checkedTestModels.size} / {draft.models.length}
               </span>
+              {draft.models.some((m) => m.id > 0) && (
+                <span className="text-xs text-ink-muted">{zhCN.channelEditor.reorderHint}</span>
+              )}
               <Button
                 variant="ghost"
                 size="sm"
@@ -1655,16 +1615,6 @@ function ModelsTab({
                     "models",
                     draft.models.filter((m) => !toDelete.has(m.name)),
                   );
-                  // 清理已删模型的限额配置，避免孤儿条目残留
-                  const limits = { ...draft.model_limits };
-                  let limitsChanged = false;
-                  for (const name of toDelete) {
-                    if (name in limits) {
-                      delete limits[name];
-                      limitsChanged = true;
-                    }
-                  }
-                  if (limitsChanged) update("model_limits", limits);
                   if (expandedModel && toDelete.has(expandedModel))
                     setExpandedModel(null);
                   toggleAllTestModels(false);
@@ -1696,6 +1646,8 @@ function ModelsTab({
               const testing = testingModels.has(m.name);
               const expanded = expandedModel === m.name;
               const limit = draft.model_limits[m.name];
+              const canMoveUp = m.id === 0 && draft.models[i - 1]?.id === 0;
+              const canMoveDown = m.id === 0 && draft.models[i + 1]?.id === 0;
               return (
               <li key={m.id || `new-${i}`} className="px-3">
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2">
@@ -1828,13 +1780,8 @@ function ModelsTab({
                       variant="ghost"
                       size="icon"
                       className="h-7 w-7"
-                      onClick={() => {
-                        if (i === 0) return;
-                        const next = draft.models.slice();
-                        [next[i - 1], next[i]] = [next[i], next[i - 1]];
-                        update("models", next);
-                      }}
-                      disabled={i === 0}
+                      onClick={() => moveNewModel(i, -1)}
+                      disabled={!canMoveUp}
                       aria-label={`上移 ${m.name}`}
                     >
                       <ChevronUp className="h-3.5 w-3.5" aria-hidden />
@@ -1843,13 +1790,8 @@ function ModelsTab({
                       variant="ghost"
                       size="icon"
                       className="h-7 w-7"
-                      onClick={() => {
-                        if (i === draft.models.length - 1) return;
-                        const next = draft.models.slice();
-                        [next[i], next[i + 1]] = [next[i + 1], next[i]];
-                        update("models", next);
-                      }}
-                      disabled={i === draft.models.length - 1}
+                      onClick={() => moveNewModel(i, 1)}
+                      disabled={!canMoveDown}
                       aria-label={`下移 ${m.name}`}
                     >
                       <ChevronDown className="h-3.5 w-3.5" aria-hidden />
@@ -1863,12 +1805,6 @@ function ModelsTab({
                           "models",
                           draft.models.filter((_, idx) => idx !== i),
                         );
-                        // 清理已删模型的限额配置，避免孤儿条目残留
-                        if (m.name in draft.model_limits) {
-                          const limits = { ...draft.model_limits };
-                          delete limits[m.name];
-                          update("model_limits", limits);
-                        }
                         if (expandedModel === m.name) setExpandedModel(null);
                       }}
                       aria-label={`移除 ${m.name}`}

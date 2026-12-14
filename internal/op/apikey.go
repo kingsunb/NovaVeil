@@ -12,6 +12,7 @@ import (
 	"github.com/kingsunb/NovaVeil/internal/db"
 	"github.com/kingsunb/NovaVeil/internal/model"
 	"github.com/kingsunb/NovaVeil/internal/seal"
+	"gorm.io/gorm"
 )
 
 // apiKey 操作的 sentinel 错误: handler 用 errors.Is 区分 4xx/5xx 与 i18n 文案。
@@ -273,32 +274,38 @@ func apiKeyRefreshCache(ctx context.Context) error {
 	apiKeyCacheMu.Lock()
 	defer apiKeyCacheMu.Unlock()
 
-	apiKeys := []model.APIKey{}
-	if err := db.GetDB().WithContext(ctx).Find(&apiKeys).Error; err != nil {
+	snapshot, err := readAPIKeySnapshot(db.GetDB().WithContext(ctx))
+	if err != nil {
 		return err
-	}
-	for i := range apiKeys {
-		plain, decErr := seal.Open(apiKeys[i].APIKey)
-		if decErr != nil {
-			return decErr
-		}
-		apiKeys[i].APIKey = plain
 	}
 	if apiKeyRefreshTestHook != nil {
 		// 钩子在锁内、Find 与发布之间, 仅供 STA-05 测试注入 barrier 验证持锁不变量。
 		apiKeyRefreshTestHook("after-find")
 	}
-	byID := make(map[int]model.APIKey, len(apiKeys))
-	byKey := make(map[string]int, len(apiKeys))
-	for _, apiKey := range apiKeys {
-		byID[apiKey.ID] = apiKey
-		byKey[apiKey.APIKey] = apiKey.ID
-	}
-	apiKeySnap.Store(&apiKeySnapshot{byID: byID, byKey: byKey})
+	apiKeySnap.Store(snapshot)
 	if apiKeyRefreshTestHook != nil {
 		apiKeyRefreshTestHook("after-publish")
 	}
 	return nil
+}
+
+func readAPIKeySnapshot(tx *gorm.DB) (*apiKeySnapshot, error) {
+	var apiKeys []model.APIKey
+	if err := tx.Find(&apiKeys).Error; err != nil {
+		return nil, fmt.Errorf("读取 API key 失败: %w", err)
+	}
+	byID := make(map[int]model.APIKey, len(apiKeys))
+	byKey := make(map[string]int, len(apiKeys))
+	for _, key := range apiKeys {
+		plain, err := seal.Open(key.APIKey)
+		if err != nil {
+			return nil, fmt.Errorf("解密 API key %d 失败: %w", key.ID, err)
+		}
+		key.APIKey = plain
+		byID[key.ID] = key
+		byKey[plain] = key.ID
+	}
+	return &apiKeySnapshot{byID: byID, byKey: byKey}, nil
 }
 
 // isUniqueConstraintError 兼容三种数据库 driver 的「唯一约束冲突」错误信息,

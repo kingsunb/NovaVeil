@@ -5,10 +5,12 @@ package op
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/kingsunb/NovaVeil/internal/db"
 	"github.com/kingsunb/NovaVeil/internal/model"
 )
 
@@ -92,6 +94,18 @@ func TestGroupReferenceCreateValidation(t *testing.T) {
 		t.Fatalf("渠道成员校验应保持不变, 实际 %v", err)
 	}
 
+	ambiguous := refTestLeafItem(t, channel, "gref-model")
+	ambiguous.RefGroupName = target.Name
+	group = model.Group{Name: "gref-ambiguous", Items: []model.GroupItem{ambiguous}}
+	if err := GroupCreate(&group, context.Background()); !errors.Is(err, ErrGroupItemMissingTarget) {
+		t.Fatalf("应拒绝同时指向模型与分组的成员: %v", err)
+	}
+	ambiguous.GroupID = user.ID
+	preview, err := DBImportPreview(context.Background(), &model.DBDump{GroupItems: []model.GroupItem{ambiguous}})
+	if err != nil || preview.CanImport || len(preview.InvalidRefs) == 0 {
+		t.Fatalf("备份预检应拒绝双目标成员: %+v, %v", preview, err)
+	}
+
 	// 双态都不携带(既无渠道模型也无引用名)拒绝。
 	group = model.Group{Name: "gref-empty-item", Mode: model.GroupModeFailover, Items: []model.GroupItem{{}}}
 	if err := GroupCreate(&group, context.Background()); err == nil {
@@ -125,6 +139,91 @@ func TestGroupReferenceSelfAndCycleViaUpdate(t *testing.T) {
 	}
 }
 
+func TestGroupReferenceDiamondIsAllowed(t *testing.T) {
+	d := createRefTestGroup(t, "gdiamond-d", nil)
+	c := createRefTestGroup(t, "gdiamond-c", []model.GroupItem{refTestRefItem(d.Name)})
+	b := createRefTestGroup(t, "gdiamond-b", []model.GroupItem{
+		refTestRefItem(c.Name),
+		refTestRefItem(d.Name),
+	})
+
+	root := model.Group{
+		Name:  "gdiamond-root",
+		Mode:  model.GroupModeFailover,
+		Items: []model.GroupItem{refTestRefItem(b.Name)},
+	}
+	if err := GroupCreate(&root, context.Background()); err != nil {
+		t.Fatalf("合法菱形引用应允许创建: %v", err)
+	}
+}
+
+func TestGroupReferenceConcurrentOppositeUpdates(t *testing.T) {
+	ctx := context.Background()
+	a := createRefTestGroup(t, "concurrent-ref-a", nil)
+	b := createRefTestGroup(t, "concurrent-ref-b", nil)
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	link := func(id int, target string) {
+		<-start
+		_, err := GroupUpdate(&model.GroupUpdateRequest{
+			ID: id, ItemsToAdd: []model.GroupItemAddRequest{{RefGroupName: target}},
+		}, ctx)
+		results <- err
+	}
+	go link(a.ID, b.Name)
+	go link(b.ID, a.Name)
+	close(start)
+	first, second := <-results, <-results
+	if first != nil {
+		first, second = second, first
+	}
+	if first != nil || !errors.Is(second, ErrGroupSelfReference) {
+		t.Fatalf("expected one update and one cycle rejection: %v, %v", first, second)
+	}
+	var rows []model.GroupItem
+	if err := db.GetDB().Where("group_id IN ?", []int{a.ID, b.ID}).Find(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	left, right := mustGroupByName(t, a.Name), mustGroupByName(t, b.Name)
+	if len(rows) != 1 || len(left.Items)+len(right.Items) != 1 {
+		t.Fatalf("expected a single reference: db=%v a=%v b=%v", rows, left.Items, right.Items)
+	}
+	if len(left.Items) == 0 {
+		left, right = right, left
+	}
+	if rows[0].GroupID != left.ID || rows[0].RefGroupName != right.Name || rows[0].ID != left.Items[0].ID {
+		t.Fatalf("database and cache disagree: %+v, %+v", rows, left.Items)
+	}
+}
+
+func TestGroupReferenceImportAndUpdateShareGraph(t *testing.T) {
+	ctx := context.Background()
+	a := createRefTestGroup(t, "import-ref-a", nil)
+	b := createRefTestGroup(t, "import-ref-b", nil)
+	dump := &model.DBDump{GroupItems: []model.GroupItem{{GroupID: a.ID, RefGroupName: " " + b.Name + " "}}}
+	if _, err := DBImportIncremental(ctx, dump); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGroupByName(t, a.Name); len(got.Items) != 1 || got.Items[0].RefGroupName != b.Name {
+		t.Fatalf("import not visible to subsequent writers: %+v", got.Items)
+	}
+	_, err := GroupUpdate(&model.GroupUpdateRequest{
+		ID: b.ID, ItemsToAdd: []model.GroupItemAddRequest{{RefGroupName: a.Name}},
+	}, ctx)
+	if !errors.Is(err, ErrGroupSelfReference) {
+		t.Fatalf("reverse update error = %v", err)
+	}
+	reverse := &model.DBDump{GroupItems: []model.GroupItem{{GroupID: b.ID, RefGroupName: a.Name}}}
+	preview, err := DBImportPreview(ctx, reverse)
+	if err != nil || preview.CanImport || len(preview.Cycles) == 0 {
+		t.Fatalf("reverse preview = %+v, err = %v", preview, err)
+	}
+	var validation *DBImportValidationError
+	if _, err := DBImportIncremental(ctx, reverse); !errors.As(err, &validation) || len(validation.Preview.Cycles) == 0 {
+		t.Fatalf("reverse import error = %v", err)
+	}
+}
+
 // TestGroupReferenceDeepChainLimit 验证深度上限: 自身之下恰 MaxGroupRefDepth 层可建, 再深拒绝。
 func TestGroupReferenceDeepChainLimit(t *testing.T) {
 	channel := createRefTestChannel(t, "gdeep-ch", "gdeep-model")
@@ -137,6 +236,25 @@ func TestGroupReferenceDeepChainLimit(t *testing.T) {
 			continue
 		}
 		createRefTestGroup(t, name, []model.GroupItem{refTestRefItem(fmt.Sprintf("gchain-%d", i+1))})
+	}
+
+	ctx := context.Background()
+	tail := mustGroupByName(t, fmt.Sprintf("gchain-%d", chainLen))
+	extra := createRefTestGroup(t, "gchain-extra", nil)
+	_, err := GroupUpdate(&model.GroupUpdateRequest{
+		ID: tail.ID, ItemsToAdd: []model.GroupItemAddRequest{{RefGroupName: extra.Name}},
+	}, ctx)
+	if !errors.Is(err, ErrGroupRefDepthExceeded) {
+		t.Fatalf("链尾扩展必须检查祖先深度: %v", err)
+	}
+	dump := &model.DBDump{GroupItems: []model.GroupItem{{GroupID: tail.ID, RefGroupName: extra.Name}}}
+	preview, err := DBImportPreview(ctx, dump)
+	if err != nil || preview.CanImport || len(preview.InvalidRefs) == 0 {
+		t.Fatalf("预检应拒绝合并后超深的引用: %+v, %v", preview, err)
+	}
+	var invalid *DBImportValidationError
+	if _, err := DBImportIncremental(ctx, dump); !errors.As(err, &invalid) {
+		t.Fatalf("实际导入应拒绝超深的引用: %v", err)
 	}
 
 	// 恰好在限额内: 引用链头下一级, 自身之下共 MaxGroupRefDepth 层, 合法。

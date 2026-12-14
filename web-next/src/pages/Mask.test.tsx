@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
@@ -8,6 +8,7 @@ import { toast } from "sonner";
 import MaskPage from "./Mask";
 import { ThemeProvider } from "@/components/layout/ThemeProvider";
 import type { MaskConfig, MaskRuleMeta } from "@/lib/types";
+import { zhCN } from "@/locales/zh-CN";
 
 // mock 掉 toast，便于断言报错行为
 vi.mock("sonner", () => ({
@@ -41,6 +42,7 @@ const rules: MaskRuleMeta[] = [
 
 function maskConfig(over: Partial<MaskConfig> = {}): MaskConfig {
   return {
+    revision: "initial",
     enabled: false,
     builtin_rule_switch: {},
     custom_terms: [],
@@ -91,6 +93,7 @@ describe("<MaskPage /> 写前重取", () => {
 
     // 模拟别处（另一标签页/接口）更新了配置
     remote = maskConfig({
+      revision: "external-change",
       builtin_rule_switch: { phone: true },
       custom_terms: [{ value: "张三", category: "人名" }],
     });
@@ -109,11 +112,67 @@ describe("<MaskPage /> 写前重取", () => {
     // PUT 前必须是写前重取的 GET
     expect(maskCalls[putIdx - 1]?.method).toBe("GET");
     const putBody = maskCalls[putIdx].body as MaskConfig;
+    expect(putBody.revision).toBe("external-change");
     expect(putBody.enabled).toBe(true);
     expect(putBody.builtin_rule_switch).toEqual({ phone: true });
     expect(putBody.custom_terms).toEqual([
       { value: "张三", category: "人名" },
     ]);
+  });
+
+  it("最新配置缺少版本时提示并停止保存", async () => {
+    const user = userEvent.setup();
+    let remote = maskConfig();
+    const calls = setupMaskFetch(() => remote);
+    render(<MaskPage />, { wrapper: Wrapper });
+    const toggle = await screen.findByRole("switch", { name: "全局脱敏总开关" });
+    remote = maskConfig({ revision: "" });
+    await user.click(toggle);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(zhCN.mask.missingRevision));
+    expect(calls.some((call) => call.method === "PUT")).toBe(false);
+  });
+
+  it("版本冲突时只提示一次并刷新，后续操作只提交自己的改动", async () => {
+    const user = userEvent.setup();
+    const message = "脱敏配置已被其他页面修改，请重新操作";
+    let remote = maskConfig();
+    const writes: MaskConfig[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.includes("/mask/rules")) return jsonOk(rules);
+        if (!url.includes("/mask/config")) return jsonOk(null);
+        if (init?.method !== "PUT") return jsonOk(remote);
+        const config = JSON.parse(String(init.body)) as MaskConfig;
+        writes.push(config);
+        if (writes.length === 1) {
+          remote = maskConfig({
+            revision: "conflicting-change",
+            custom_terms: [{ value: "外部新增词", category: "" }],
+          });
+          return new Response(JSON.stringify({ code: 409, message }), {
+            status: 409,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        remote = { ...config, revision: "saved" };
+        return jsonOk(remote);
+      }),
+    );
+    render(<MaskPage />, { wrapper: Wrapper });
+    await user.click(await screen.findByRole("switch", { name: "全局脱敏总开关" }));
+    expect(await screen.findByText("外部新增词")).toBeInTheDocument();
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(toast.error).toHaveBeenCalledWith(message);
+    expect(writes).toEqual([maskConfig({ enabled: true })]);
+
+    await user.click(screen.getByRole("switch", { name: "启用内置规则 email" }));
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes[1]).toEqual(maskConfig({
+      revision: "conflicting-change",
+      builtin_rule_switch: { email: true },
+      custom_terms: [{ value: "外部新增词", category: "" }],
+    }));
   });
 
   it("写前重取失败：toast 报错且不发 PUT", async () => {
@@ -150,6 +209,60 @@ describe("<MaskPage /> 写前重取", () => {
       expect(toast.error).toHaveBeenCalledWith("db down");
     });
     expect(calls.some((c) => c.method === "PUT")).toBe(false);
+  });
+
+  it.each([false, true])("两个开关依次合并最新配置，首次写入失败=%s", async (failFirst) => {
+    const user = userEvent.setup();
+    let remote = maskConfig();
+    let configGets = 0;
+    let releaseFirstGet!: () => void;
+    const firstGet = new Promise<void>((resolve) => { releaseFirstGet = resolve; });
+    const writes: MaskConfig[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (url.includes("/mask/rules")) return jsonOk(rules);
+        if (!url.includes("/mask/config")) return jsonOk(null);
+        if (method === "PUT") {
+          const config = JSON.parse(String(init?.body)) as MaskConfig;
+          writes.push(config);
+          if (failFirst && writes.length === 1) {
+            return new Response(JSON.stringify({ code: 400, message: "写入失败" }), {
+              status: 400,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          remote = { ...config, revision: `saved-${writes.length}` };
+          return jsonOk(remote);
+        }
+        configGets += 1;
+        if (configGets === 2) await firstGet;
+        return jsonOk(remote);
+      }),
+    );
+
+    render(<MaskPage />, { wrapper: Wrapper });
+    await screen.findByRole("switch", { name: "启用内置规则 phone" });
+    await user.click(screen.getByRole("switch", { name: "启用内置规则 phone" }));
+    await user.click(screen.getByRole("switch", { name: "启用内置规则 email" }));
+
+    expect(configGets).toBe(2);
+    expect(writes).toHaveLength(0);
+    remote = maskConfig({ revision: "external", builtin_rule_switch: { address: true } });
+    await act(async () => { releaseFirstGet(); });
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes.map((write) => write.revision)).toEqual([
+      "external",
+      failFirst ? "external" : "saved-1",
+    ]);
+    expect(writes[0].builtin_rule_switch).toEqual({ address: true, phone: true });
+    if (failFirst) expect(toast.error).toHaveBeenCalledWith("写入失败");
+    expect(remote.builtin_rule_switch).toEqual(
+      failFirst
+        ? { address: true, email: true }
+        : { address: true, phone: true, email: true },
+    );
   });
 });
 

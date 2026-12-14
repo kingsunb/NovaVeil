@@ -1,12 +1,12 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 	"sort"
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/kingsunb/NovaVeil/internal/model"
 	"github.com/kingsunb/NovaVeil/internal/op"
 	mask "github.com/kingsunb/NovaVeil/internal/relay/mask"
 	"github.com/kingsunb/NovaVeil/internal/server/middleware"
@@ -41,7 +41,7 @@ func init() {
 
 // getMaskConfig 返回当前脱敏全局配置。设置项缺失时 op 层已收敛为全关默认, 此处直接透传。
 func getMaskConfig(c *gin.Context) {
-	cfg, err := op.MaskConfigGet()
+	cfg, err := op.MaskConfigRead(c.Request.Context())
 	if err != nil {
 		resp.Error(c, http.StatusInternalServerError, err.Error())
 		return
@@ -51,16 +51,24 @@ func getMaskConfig(c *gin.Context) {
 
 // putMaskConfig 更新脱敏全局配置: 绑定 JSON 后交 op 层校验写库, 热生效。
 func putMaskConfig(c *gin.Context) {
-	var cfg model.MaskConfig
+	var cfg op.MaskConfigSnapshot
 	if err := c.ShouldBindJSON(&cfg); err != nil {
 		resp.Error(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := op.MaskConfigSet(cfg); err != nil {
-		resp.Error(c, http.StatusBadRequest, err.Error())
+	saved, err := op.MaskConfigSet(c.Request.Context(), cfg)
+	if err != nil {
+		switch {
+		case errors.Is(err, op.ErrMaskConfigConflict):
+			resp.Error(c, http.StatusConflict, err.Error())
+		case errors.Is(err, op.ErrMaskConfigInvalid):
+			resp.Error(c, http.StatusBadRequest, err.Error())
+		default:
+			resp.Error(c, http.StatusInternalServerError, err.Error())
+		}
 		return
 	}
-	resp.Success(c, cfg)
+	resp.Success(c, saved)
 }
 
 // getMaskRules 返回内置规则元信息(标签/说明/默认开关), 供管理台渲染规则开关列表。

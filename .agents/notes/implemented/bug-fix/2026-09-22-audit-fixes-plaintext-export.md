@@ -11,7 +11,10 @@ Status: implemented
 ## 决定
 
 - 渠道 Key 与 API Key 的明文导出保持不变。列表接口继续只出掩码。文档、变更日志和设置页写明这是预期行为。
+- 管理台保留备份 JSON 原文，避免重新排版超过上传上限，或把大整数编号舍入。导出、预检和实际导入共用 128 MiB 文件上限。配置合计最多 10 万条，客户端统计和用量分桶另计 100 万条。12 个模型每小时写一个用量桶，一年已有 105120 条，合并计数会拒绝这份正常备份。
+- 导出前按空库检查配置，超限时提示使用数据库原生备份。实际导入还要检查目标库现状。设置名重复直接拒绝，避免 PostgreSQL 在批量更新同一行时回滚。运行状态只清理实际写入的渠道编号，跳过的渠道保留计数与冷却。
 - 导入遇到精确 `****` 的代理时清空该字段，丢掉打码的自定义头，并跳过整份都是打码头值的请求头模板。精确 `****` 的渠道 Key 与 API Key 仍然拒绝。
+- 同一 API Key 每次加密产生的密文不同，数据库的密文唯一索引无法判断明文重复。导入与普通密钥写入共用进程内写锁。在事务中按明文生成实际新增列表，已存在的明文即使 ID 不同也跳过，文件内部明文重复则拒绝。只对新增列表加密并插入，提交后再发布密钥缓存。
 - 流式路由成功改到整段转发结束且没有失败哨兵之后再记。提交后进入冷却时拆掉该成员的亲和。请求取消不再把半开探测升档。释放探测占用时同时归还紧急并发额度。
 - 从 custom 改成其他类型且请求没有新 BaseURL 时，复查库里的地址。模型同步在拉取前做同样的出口校验。6to4、NAT64、Teredo 内嵌的私网 IPv4 按内网拒绝。
 - 透传丢掉 `X-Accel-Redirect`、`X-Sendfile`、`X-Accel-Buffering`，以及 `Connection` 点名的头。非流式正文长度与 `Content-Length` 不一致时删掉该头。自定义头不能写 Host、Content-Length、Transfer-Encoding、Connection，也不能从出站头回读 Authorization。
@@ -33,4 +36,5 @@ Status: implemented
 
 - `internal/op/channel_url_test.go` 拒绝 6to4、NAT64、Teredo 内嵌私网地址。
 - `internal/op/backup_import_test.go` 拒绝打码 Key，并断言打码代理和自定义头被丢掉、明文 Key 仍导入。
+- `TestImportSkipsAPIKeyMatchingExistingPlaintext` 核对预检、落库和缓存。`TestImportSerializesAPIKeyCreateByPlaintext` 覆盖并发创建与导入同一明文的情况。
 - `internal/relay/header_copy_test.go` 断言 `X-Accel-Redirect` 与 `Connection` 点名的头被丢弃。

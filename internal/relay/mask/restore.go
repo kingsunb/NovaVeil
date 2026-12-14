@@ -2,7 +2,7 @@ package mask
 
 import (
 	"encoding/json"
-	"strconv"
+	"strings"
 )
 
 // RestoreString 把 body 中的占位符还原为原文(非流式, 一次性全量替换)。
@@ -36,7 +36,7 @@ func RestoreJSONBytes(body []byte, mapping *Mapping) []byte {
 		return RestoreBytes(body, mapping)
 	}
 	changed := false
-	restored := mapJSONStringValues(string(body), func(_, s string) string {
+	restored := mapMessageStrings(string(body), func(_, s string) string {
 		out := RestoreString(s, mapping)
 		if out != s {
 			changed = true
@@ -49,9 +49,7 @@ func RestoreJSONBytes(body []byte, mapping *Mapping) []byte {
 	return []byte(restored)
 }
 
-// RestoreJSONString 用于还原 JSON 字符串值内部的占位符(如工具调用 arguments 字段)。
-// 还原出的原文需做 JSON 字符串转义, 否则原文含引号/反斜杠会破坏客户端工具参数解析。
-// 用 strconv.Quote 转义后剥去首尾引号, 得到可嵌入 JSON 字符串的转义内容。
+// RestoreJSONString 按 JSON 规则转义原文。
 func RestoreJSONString(s string, mapping *Mapping) string {
 	if mapping == nil || s == "" {
 		return s
@@ -61,7 +59,9 @@ func RestoreJSONString(s string, mapping *Mapping) string {
 		if !ok {
 			return token
 		}
-		q := strconv.Quote(orig)
-		return q[1 : len(q)-1] // 剥首尾引号
+		var b strings.Builder
+		writeJSONString(&b, orig)
+		q := b.String()
+		return q[1 : len(q)-1]
 	})
 }

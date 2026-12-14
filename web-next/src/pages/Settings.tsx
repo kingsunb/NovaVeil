@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { Field } from "@/components/ui/field";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Plus, Trash2, X, ShieldAlert, ChevronDown } from "lucide-react";
 
@@ -8,7 +8,7 @@ import { api, APIError, parseHeaderTemplates } from "@/lib/api";
 import { useTheme } from "@/components/layout/ThemeProvider";
 import { ChangePasswordForm } from "@/components/auth/ChangePasswordForm";
 import { DEFAULT_TEST_MESSAGE } from "@/lib/constants";
-import { validateDBDumpImport } from "@/lib/utils";
+import { zhCN } from "@/locales/zh-CN";
 import {
   HEADER_TEMPLATES_SETTING_KEY,
   type HeaderTemplate,
@@ -32,7 +32,7 @@ import { Pill } from "@/components/ui/pill";
 import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { SegmentedControl } from "@/components/ui/segmented-control";
-import { cn, downloadJson } from "@/lib/utils";
+import { cn, downloadText, validateDBDumpImport } from "@/lib/utils";
 
 const DEFAULT_RETENTION_DAYS = 3;
 const DEFAULT_RETENTION_MAX_COUNT = 50;
@@ -898,6 +898,17 @@ function HeaderTemplatesSection() {
 
 // ---------------- 对话审计/训练留存 ----------------
 
+async function saveSettingField(
+  qc: QueryClient,
+  queryKey: ["setting" | "settings", string],
+  value: string,
+) {
+  const saved = await api.setSetting(queryKey[1], value);
+  await qc.cancelQueries({ queryKey });
+  qc.setQueryData(queryKey, saved);
+  void qc.invalidateQueries({ queryKey: ["settings", "list"] });
+}
+
 function ConversationSection() {
   const qc = useQueryClient();
   const queryKey = ["conversation", "stats"];
@@ -906,63 +917,63 @@ function ConversationSection() {
     queryFn: api.getConversationStats,
     refetchInterval: 30_000,
   });
-  const { data: enabledSetting } = useQuery({
+  const { data: enabledSetting, isError: enabledFailed } = useQuery({
     queryKey: ["settings", "conversation_log_enabled"],
     queryFn: () =>
       api.getSetting("conversation_log_enabled").catch(swallowMissingSetting),
   });
-  const { data: daysSetting } = useQuery({
+  const { data: daysSetting, isError: daysFailed } = useQuery({
     queryKey: ["settings", "conversation_retention_days"],
     queryFn: () =>
       api.getSetting("conversation_retention_days").catch(swallowMissingSetting),
   });
-  const { data: capSetting } = useQuery({
+  const { data: capSetting, isError: capFailed } = useQuery({
     queryKey: ["settings", "conversation_dir_max_gb"],
     queryFn: () =>
       api.getSetting("conversation_dir_max_gb").catch(swallowMissingSetting),
   });
 
-  const [enabled, setEnabled] = useState(false);
-  const [days, setDays] = useState("");
-  const [cap, setCap] = useState("");
-  const [hydrated, setHydrated] = useState(false);
-  useEffect(() => {
-    if (hydrated) return;
-    if (enabledSetting != null || daysSetting != null || capSetting != null) {
-      if (enabledSetting) setEnabled(enabledSetting.value === "1");
-      if (daysSetting) setDays(daysSetting.value || "3");
-      if (capSetting) setCap(capSetting.value || "5");
-      setHydrated(true);
-    }
-  }, [enabledSetting, daysSetting, capSetting, hydrated]);
+  const [enabledDraft, setEnabled] = useState<boolean>();
+  const [daysDraft, setDays] = useState<string>();
+  const [capDraft, setCap] = useState<string>();
+  const enabled = enabledDraft ?? (enabledSetting?.value === "1");
+  const days = daysDraft ?? daysSetting?.value ?? "";
+  const cap = capDraft ?? capSetting?.value ?? "";
+  const enabledReady = enabledSetting != null && !enabledFailed;
+  const daysReady = daysSetting != null && !daysFailed;
+  const capReady = capSetting != null && !capFailed;
 
   const saveEnabled = useMutation({
     mutationFn: () =>
-      api.setSetting("conversation_log_enabled", enabled ? "1" : "0"),
+      saveSettingField(qc, ["settings", "conversation_log_enabled"], enabled ? "1" : "0"),
     onSuccess: () => {
+      setEnabled(undefined);
       toast.success("已保存,运行时立即生效");
-      qc.invalidateQueries({ queryKey: ["settings", "list"] });
-      qc.invalidateQueries({ queryKey: queryKey });
+      qc.invalidateQueries({ queryKey });
     },
     onError: (e: Error) => toast.error(e.message || "保存失败"),
   });
 
   const validDays = /^\d+$/.test(days) && +days >= 1 && +days <= 365;
   const validCap = /^\d+$/.test(cap) && +cap >= 1 && +cap <= 100;
-  const daysDirty = hydrated && days !== (daysSetting?.value ?? "");
-  const capDirty = hydrated && cap !== (capSetting?.value ?? "");
+  const daysDirty = daysReady && days !== daysSetting.value;
+  const capDirty = capReady && cap !== capSetting.value;
 
   const saveRetention = useMutation({
-    mutationFn: () =>
-      Promise.all([
-        api.setSetting("conversation_retention_days", days),
-        api.setSetting("conversation_dir_max_gb", cap),
-      ]),
+    mutationFn: async () => {
+      if (daysDirty) {
+        await saveSettingField(qc, ["settings", "conversation_retention_days"], days);
+        setDays(undefined);
+      }
+      if (capDirty) {
+        await saveSettingField(qc, ["settings", "conversation_dir_max_gb"], cap);
+        setCap(undefined);
+      }
+    },
     onSuccess: () => {
       toast.success("已保存,新值会在下一次清理检查时生效");
-      qc.invalidateQueries({ queryKey: ["settings", "list"] });
-      qc.invalidateQueries({ queryKey: queryKey });
     },
+    onSettled: () => qc.invalidateQueries({ queryKey }),
     onError: (e: Error) => toast.error(e.message || "保存失败"),
   });
 
@@ -1030,6 +1041,11 @@ function ConversationSection() {
           )}
         </div>
 
+        {(enabledFailed || daysFailed || capFailed ||
+          enabledSetting === null || daysSetting === null || capSetting === null) && (
+          <p role="alert" className="text-sm text-destructive">{zhCN.settings.conversationLoadFailed}</p>
+        )}
+
         {/* 开关 */}
         <div className="flex items-center justify-between rounded-md border border-border bg-card/60 px-3 py-2">
           <div>
@@ -1043,14 +1059,14 @@ function ConversationSection() {
             <Switch
               checked={enabled}
               onCheckedChange={setEnabled}
-              disabled={saveEnabled.isPending}
+              disabled={!enabledReady || saveEnabled.isPending}
               aria-label="启用对话留存"
             />
             <Button
               variant="secondary"
               size="sm"
               loading={saveEnabled.isPending}
-              disabled={!hydrated}
+              disabled={!enabledReady}
               aria-label="保存 对话留存开关"
               onClick={() => saveEnabled.mutate()}
             >
@@ -1071,6 +1087,7 @@ function ConversationSection() {
                 min={1}
                 max={365}
                 value={days}
+                disabled={!daysReady || saveRetention.isPending}
                 onChange={(e) => setDays(e.target.value)}
                 className="mono"
               />
@@ -1086,6 +1103,7 @@ function ConversationSection() {
                 min={1}
                 max={100}
                 value={cap}
+                disabled={!capReady || saveRetention.isPending}
                 onChange={(e) => setCap(e.target.value)}
                 className="mono"
               />
@@ -1105,7 +1123,7 @@ function ConversationSection() {
             variant="primary"
             size="sm"
             loading={saveRetention.isPending}
-            disabled={!daysDirty && !capDirty}
+            disabled={!daysReady || !capReady || (!daysDirty && !capDirty)}
             aria-label="保存 对话留存策略"
             onClick={() => {
               if (!validDays) {
@@ -1356,12 +1374,14 @@ function RetentionSection() {
         <RetentionField
           settingKey="error_retention_days"
           label="错误保留天数"
+          ready={days !== undefined}
           value={days?.value}
           defaultValue={DEFAULT_RETENTION_DAYS}
         />
         <RetentionField
           settingKey="error_retention_max_count"
           label="错误最大条数"
+          ready={max !== undefined}
           value={max?.value}
           defaultValue={DEFAULT_RETENTION_MAX_COUNT}
           maxCountLimit={MAX_RETENTION_MAX_COUNT}
@@ -1374,29 +1394,29 @@ function RetentionSection() {
 function RetentionField({
   settingKey,
   label,
+  ready,
   value,
   defaultValue,
   maxCountLimit = 0, // 仅 error_retention_max_count 生效, 0 表示无上限
 }: {
   settingKey: string;
   label: string;
+  ready: boolean;
   value?: string;
   defaultValue: number;
   maxCountLimit?: number;
 }) {
-  // 受控：本地编辑态用 localDraft，query 变更时用 effect 同步；缺少设置行时
-  // 退回到 defaultValue，保证后端首次写入前也能保存。
-  const [localDraft, setLocalDraft] = useState(
-    value ?? String(defaultValue),
-  );
-  useEffect(() => {
-    if (value != null) setLocalDraft(value);
-  }, [value]);
+  const qc = useQueryClient();
+  const [draft, setLocalDraft] = useState<string>();
+  const localDraft = draft ?? value ?? (ready ? String(defaultValue) : "");
   const valid =
     /^\d+$/.test(localDraft) && Number(localDraft) >= 0 && (maxCountLimit === 0 || Number(localDraft) <= maxCountLimit);
   const mut = useMutation({
-    mutationFn: () => api.setSetting(settingKey, localDraft),
-    onSuccess: () => toast.success("已保存"),
+    mutationFn: () => saveSettingField(qc, ["setting", settingKey], localDraft),
+    onSuccess: () => {
+      setLocalDraft(undefined);
+      toast.success("已保存");
+    },
     onError: (e: Error) => toast.error(e.message),
   });
   return (
@@ -1407,6 +1427,7 @@ function RetentionField({
           min={0}
           max={maxCountLimit || undefined}
           value={localDraft}
+          disabled={!ready || mut.isPending}
           onChange={(e) => setLocalDraft(e.target.value)}
         />
         {maxCountLimit > 0 && (
@@ -1418,7 +1439,7 @@ function RetentionField({
           variant="primary"
           size="sm"
           loading={mut.isPending}
-          disabled={!valid}
+          disabled={!ready || !valid}
           aria-label="保存 日志保留天数"
           onClick={() => mut.mutate()}
         >
@@ -1951,17 +1972,18 @@ function SyncSection() {
     queryKey: ["setting", "sync_llm_interval"],
     queryFn: () => api.getSetting("sync_llm_interval").catch(swallowMissingSetting),
   });
-  const [intervalDraft, setIntervalDraft] = useState("24");
-  useEffect(() => {
-    if (intervalSetting?.value) setIntervalDraft(intervalSetting.value);
-  }, [intervalSetting]);
+  const [editedInterval, setIntervalDraft] = useState<string>();
+  const intervalDraft = editedInterval ?? intervalSetting?.value ?? "";
   const intervalValid =
     /^\d+$/.test(intervalDraft) &&
     Number(intervalDraft) >= 1 &&
     Number(intervalDraft) <= 8760;
   const saveIntervalMut = useMutation({
-    mutationFn: () => api.setSetting("sync_llm_interval", intervalDraft),
-    onSuccess: () => toast.success("已保存"),
+    mutationFn: () => saveSettingField(qc, ["setting", "sync_llm_interval"], intervalDraft),
+    onSuccess: () => {
+      setIntervalDraft(undefined);
+      toast.success("已保存");
+    },
     onError: (e: Error) => toast.error(e.message),
   });
 
@@ -1990,6 +2012,7 @@ function SyncSection() {
               min={1}
               max={8760}
               value={intervalDraft}
+              disabled={!intervalSetting || saveIntervalMut.isPending}
               onChange={(event) => setIntervalDraft(event.target.value)}
               className="w-28"
             />
@@ -1998,7 +2021,7 @@ function SyncSection() {
               variant="primary"
               size="sm"
               loading={saveIntervalMut.isPending}
-              disabled={!intervalValid}
+              disabled={!intervalSetting || !intervalValid}
               aria-label="保存 自动同步间隔"
               onClick={() => saveIntervalMut.mutate()}
             >
@@ -2043,31 +2066,44 @@ function BackupSection() {
   const importFileRef = useRef<File | null>(null);
 
   const mut = useMutation({
-    mutationFn: () => api.exportSettings(),
-    onSuccess: ({ data, filename }) => {
-      // 优先用服务端 Content-Disposition 建议的文件名，失败回退本地命名。
-      downloadJson(filename ?? `novaveil-backup-${Date.now()}.json`, data);
+    mutationFn: async () => {
+      const { text, filename } = await api.exportSettings();
+      downloadText(filename ?? `novaveil-backup-${Date.now()}.json`, text, "application/json");
+    },
+    onSuccess: () => {
       toast.success("已导出");
     },
     onError: (e: Error) => toast.error(e.message),
   });
 
+  const previewMut = useMutation({
+    mutationFn: async () => {
+      const file = importFileRef.current;
+      if (!file) throw new Error(zhCN.backup.missingFile);
+      const text = await file.text();
+      validateDBDumpImport(text, file.size);
+      return api.previewImportSettings(text);
+    },
+    onError: (e: Error) => toast.error(e.message || zhCN.backup.previewRequestFailed),
+  });
+  const importPreview = previewMut.data;
+
   const importMut = useMutation({
     mutationFn: async () => {
       const file = importFileRef.current;
-      importFileRef.current = null;
-      if (!file) throw new Error("未选择导入文件");
+      if (!file) throw new Error(zhCN.backup.missingFile);
+      if (!importPreview?.can_import) throw new Error(zhCN.backup.previewRequired);
       const text = await file.text();
-      const data = validateDBDumpImport(text, file.size);
-      return api.importSettings(data);
+      validateDBDumpImport(text, file.size);
+      return api.importSettings(text);
     },
     onSuccess: (result: DBImportResult | undefined) => {
-      toast.success("已导入");
+      toast.success(zhCN.backup.imported);
+      importFileRef.current = null;
       setPendingImport(null);
+      previewMut.reset();
       setImportSummary(result?.rows_affected ?? null);
-      // 导入会整体覆盖渠道 / 分组 / 密钥 / 设置等全部业务数据，
-      // 必须失效所有受影响的查询缓存，否则各分区继续显示导入前旧值，
-      // 用户基于旧值编辑会把导入覆盖回去。
+      // 新增、跳过或更新的行都可能影响对应查询结果。
       qc.invalidateQueries({ queryKey: ["channels"] });
       qc.invalidateQueries({ queryKey: ["groups"] });
       qc.invalidateQueries({ queryKey: ["keys"] });
@@ -2088,26 +2124,39 @@ function BackupSection() {
       qc.invalidateQueries({ queryKey: ["model-eval"] });
       qc.invalidateQueries({ queryKey: ["token-densities"] });
     },
-    onError: (e: Error) => toast.error(e.message || "导入失败"),
+    onError: (e: Error) => toast.error(e.message || zhCN.backup.importFailed),
   });
 
   // 把 rows_affected 渲染成可读摘要（仅展示非零项，避免一长串 0）。
-  const tableLabels: Record<string, string> = {
-    channels: "渠道",
-    channel_models: "渠道模型",
-    groups: "分组",
-    group_items: "分组成员",
-    api_keys: "API 密钥",
-    settings: "设置",
-    client_stats: "客户端统计",
-    usage_buckets: "用量汇总",
-  };
+  const tableLabels = zhCN.backup.tableLabels;
   const summaryEntries = useMemo(() => {
     if (!importSummary) return [];
     return Object.entries(importSummary)
       .filter(([, count]) => count > 0)
       .sort((a, b) => b[1] - a[1]);
   }, [importSummary]);
+  const previewEntries = useMemo(() => {
+    if (!importPreview) return [];
+    const tables = new Set([
+      ...Object.keys(importPreview.summary.new),
+      ...Object.keys(importPreview.summary.skipped),
+      ...Object.keys(importPreview.summary.updated),
+    ]);
+    return [...tables].sort().map((table) => ({
+      table,
+      added: importPreview.summary.new[table] ?? 0,
+      skipped: importPreview.summary.skipped[table] ?? 0,
+      updated: importPreview.summary.updated[table] ?? 0,
+    }));
+  }, [importPreview]);
+
+  function selectImportFile(file: File | null) {
+    importFileRef.current = file;
+    setImportSummary(null);
+    setPendingImport(file);
+    if (file) previewMut.mutate();
+    else previewMut.reset();
+  }
 
   return (
     <Card>
@@ -2149,47 +2198,146 @@ function BackupSection() {
           <div>
             <p className="text-sm font-medium text-ink">导入 JSON</p>
             <p className="text-xs text-ink-muted">
-              选择文件后需再次确认。导入会覆盖渠道、分组、密钥和设置（最大 128 MB）
+              {zhCN.backup.importDescription}
             </p>
           </div>
           <input
             type="file"
             accept="application/json,.json"
             aria-label="选择要导入的 JSON 文件"
+            disabled={previewMut.isPending || importMut.isPending}
             onChange={(e) => {
               const f = e.target.files?.[0] ?? null;
-              setImportSummary(null);
-              setPendingImport(f);
+              selectImportFile(f);
               // 清空 input value，允许用户重复选同一文件。
               e.target.value = "";
             }}
             className="text-xs"
           />
         </div>
-        {pendingImport && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning">
-            <span>
-              即将导入 {pendingImport.name}，会覆盖现有渠道、分组、密钥和设置。此操作不可撤销。
-            </span>
-            <div className="flex items-center gap-2">
+        {pendingImport && previewMut.isPending && (
+          <p className="rounded-md border border-border bg-surface-subtle/40 px-3 py-2 text-xs text-ink-muted">
+            {zhCN.backup.previewing(pendingImport.name)}
+          </p>
+        )}
+        {pendingImport && previewMut.isError && (
+          <div className="flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+            <span>{zhCN.backup.previewFailed}</span>
+            <Button variant="ghost" size="sm" onClick={() => previewMut.mutate()}>
+              {zhCN.backup.retryPreview}
+            </Button>
+          </div>
+        )}
+
+        {pendingImport && importPreview && (
+          <div
+            data-testid="import-preview"
+            className="space-y-2 rounded-md border border-border bg-surface-subtle/40 p-3 text-xs"
+          >
+            <div>
+              <p className="font-medium text-ink">{zhCN.backup.previewTitle(pendingImport.name)}</p>
+              <p className="mt-1 text-ink-muted">
+                {zhCN.backup.incrementalSemantics}
+              </p>
+            </div>
+            <div className="overflow-x-auto rounded border border-border">
+              <table className="w-full text-left">
+                <thead>
+                  <tr className="border-b border-border text-ink-muted">
+                    <th scope="col" className="px-2 py-1 font-medium">{zhCN.backup.columnData}</th>
+                    <th scope="col" className="px-2 py-1 text-right font-medium">{zhCN.backup.columnAdded}</th>
+                    <th scope="col" className="px-2 py-1 text-right font-medium">{zhCN.backup.columnSkipped}</th>
+                    <th scope="col" className="px-2 py-1 text-right font-medium">{zhCN.backup.columnUpdated}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {previewEntries.map((entry) => (
+                    <tr key={entry.table} className="border-b border-border/40 last:border-b-0">
+                      <td className="px-2 py-1 text-ink">{tableLabels[entry.table] ?? entry.table}</td>
+                      <td className="num px-2 py-1 text-right text-ink-muted">{entry.added}</td>
+                      <td className="num px-2 py-1 text-right text-ink-muted">{entry.skipped}</td>
+                      <td className="num px-2 py-1 text-right text-ink-muted">{entry.updated}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {(importPreview.conflicts?.length ?? 0) > 0 && (
+              <div>
+                <p className="font-medium text-ink">{zhCN.backup.conflicts(importPreview.conflicts?.length ?? 0)}</p>
+                <ul className="mt-1 list-inside list-disc space-y-0.5 text-ink-muted">
+                  {importPreview.conflicts?.slice(0, 10).map((item, index) => (
+                    <li key={`${item.table}-${item.id}-${index}`}>{item.desc}</li>
+                  ))}
+                </ul>
+                {(importPreview.conflicts?.length ?? 0) > 10 && (
+                  <p className="mt-1 text-ink-muted">{zhCN.backup.moreConflicts((importPreview.conflicts?.length ?? 0) - 10)}</p>
+                )}
+              </div>
+            )}
+            {(importPreview.invalid_refs?.length ?? 0) > 0 && (
+              <div role="alert" className="text-destructive">
+                <p className="font-medium">{zhCN.backup.invalidRefs(importPreview.invalid_refs?.length ?? 0)}</p>
+                <ul className="mt-1 list-inside list-disc space-y-0.5">
+                  {importPreview.invalid_refs?.slice(0, 10).map((item, index) => (
+                    <li key={`${item.table}-${item.id}-${index}`}>{item.desc}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {(importPreview.settings_issues?.length ?? 0) > 0 && (
+              <div role="alert" className="text-destructive">
+                <p className="font-medium">{zhCN.backup.settingsIssues}</p>
+                <ul className="mt-1 list-inside list-disc space-y-0.5">
+                  {importPreview.settings_issues?.slice(0, 10).map((issue, index) => (
+                    <li key={index}>{issue}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {(importPreview.cycles?.length ?? 0) > 0 && (
+              <div role="alert" className="text-destructive">
+                <p className="font-medium">{zhCN.backup.cycles}</p>
+                <ul className="mt-1 list-inside list-disc space-y-0.5">
+                  {importPreview.cycles?.slice(0, 10).map((cycle, index) => (
+                    <li key={index}>{cycle}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {!importPreview.can_import && (
+              <p role="alert" className="font-medium text-destructive">
+                {zhCN.backup.blocked}
+              </p>
+            )}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2">
               <Button
                 variant="ghost"
                 size="sm"
                 disabled={importMut.isPending}
-                onClick={() => setPendingImport(null)}
+                onClick={() => selectImportFile(null)}
               >
-                取消
+                {zhCN.backup.cancel}
               </Button>
-              <ConfirmButton
-                tone="destructive"
-                label="确认导入"
-                loadingLabel="导入中…"
-                loading={importMut.isPending}
-                onConfirm={() => {
-                  importFileRef.current = pendingImport;
-                  importMut.mutate();
-                }}
-              />
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={importMut.isPending}
+                  onClick={() => previewMut.mutate()}
+                >
+                  {zhCN.backup.retryPreview}
+                </Button>
+                {importPreview.can_import && (
+                  <ConfirmButton
+                    tone="destructive"
+                    label={zhCN.backup.confirmImport}
+                    loadingLabel={zhCN.backup.importing}
+                    loading={importMut.isPending}
+                    onConfirm={() => importMut.mutate()}
+                  />
+                )}
+              </div>
             </div>
           </div>
         )}
@@ -2245,18 +2393,16 @@ function AboutSection() {
     queryKey: ["setting", "client_stat_max_count"],
     queryFn: () => api.getSetting("client_stat_max_count").catch(swallowMissingSetting),
   });
-  const [maxCountDraft, setMaxCountDraft] = useState(
-    maxCountSetting?.value ?? "10000",
-  );
-  useEffect(() => {
-    if (maxCountSetting?.value != null) setMaxCountDraft(maxCountSetting.value);
-  }, [maxCountSetting?.value]);
+  const [editedMaxCount, setMaxCountDraft] = useState<string>();
+  const maxCountDraft = editedMaxCount ?? maxCountSetting?.value ?? "";
   const maxCountValid = /^\d+$/.test(maxCountDraft) && Number(maxCountDraft) >= 0 && Number(maxCountDraft) <= 100000;
   const saveMaxCount = useMutation({
-    mutationFn: () => api.setSetting("client_stat_max_count", maxCountDraft),
+    mutationFn: () => saveSettingField(qc, ["setting", "client_stat_max_count"], maxCountDraft),
     onSuccess: () => {
+      setMaxCountDraft(undefined);
       toast.success("已保存");
-      qc.invalidateQueries({ queryKey: ["setting", "client_stat_max_count"] });
+      qc.invalidateQueries({ queryKey: ["client-stats"] });
+      qc.invalidateQueries({ queryKey: ["now-version"] });
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -2296,6 +2442,7 @@ function AboutSection() {
                 min={0}
                 max={100000}
                 value={maxCountDraft}
+                disabled={!maxCountSetting || saveMaxCount.isPending}
                 onChange={(e) => setMaxCountDraft(e.target.value)}
                 className="w-32"
                 aria-label="客户端统计最大保留条数"
@@ -2305,7 +2452,7 @@ function AboutSection() {
                 variant="primary"
                 size="sm"
                 loading={saveMaxCount.isPending}
-                disabled={!maxCountValid || maxCountDraft === (maxCountSetting?.value ?? "10000")}
+                disabled={!maxCountSetting || !maxCountValid || maxCountDraft === maxCountSetting.value}
                 aria-label="保存 客户端统计保留条数"
                 onClick={() => saveMaxCount.mutate()}
               >

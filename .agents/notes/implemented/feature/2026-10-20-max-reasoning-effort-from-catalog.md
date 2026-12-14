@@ -22,9 +22,10 @@ OpenCode 公开目录其实声明了这些信息，只是此前没有解析：�
 
 ### 注入语义（`thinking_level = auto`）
 
-`applyChannelModelLimits` 在解析等级前先展开 `auto`：用该模型名在 `channel.Models` 里找到 `MaxReasoningEffort`，展开后走原有分支。因此：
+转发读取的渠道缓存不含模型列表。选中配置为 `auto` 的模型后，转发流程将该模型放入本次请求使用的渠道副本，供 `applyChannelModelLimits` 按名称读取 `MaxReasoningEffort`。模型可指定与渠道默认值不同的上游协议，思考等级和最大输出字段因此按转换后的出站请求 `APIFormat` 选择。
 
-- `auto` + 目录有数据 → 按最大等级注入（OpenAI 写 `reasoning_effort`、Responses 写 `reasoning.effort`、Anthropic/Gemini 走 `thinkingBudgets` 的等级到预算映射）
+- 渠道未配置最大输出时，Anthropic 的客户端 `max_tokens` 是总上限。目录预算达到或超过上限时，尽量给可见输出预留 1024 个 Token，思考预算最低为 1024。总上限不超过 1024 时跳过思考注入，避免预算达到总上限。显式渠道输出限制沿用原有调整规则。
+- 选择 `auto` 且目录声明了等级时，Chat Completions 写 `reasoning_effort`，Responses 写 `reasoning.effort`，Anthropic Messages 通过 `thinkingBudgets` 将等级换算为 `thinking.budget_tokens`。
 - `auto` + 目录无数据（toggle/budget/空）→ 展开为空串，等同于不注入，保持上游默认
 - 选具体等级 → 维持原有无条件覆盖语义
 
@@ -49,6 +50,7 @@ OpenCode 公开目录其实声明了这些信息，只是此前没有解析：�
 
 ## 验证
 
+- `TestThinkingLevelAutoUsesSelectedChannelModelEffort` 覆盖实际路由选择。`TestApplyChannelModelLimitsReasoningEffort` 检查缺少目录数据时保留请求原值。`TestAutoThinkingUsesOutboundFormat` 核对三种出站协议的思考与输出字段。
 - `curl -sL https://models.opencode.ai/api.json | grep -o '"reasoning_options":\[[^]]*\]' | head` 应能看到 `effort` 与 `values` 组合。
 - `grep -n "MaxReasoningEffort" internal/` 应覆盖 helper / model / op / task / relay 五处。
 - 选 `auto` 且模型目录有 `values: ["low","medium","high"]` 时，出站请求体带 `reasoning_effort: "high"`；目录为空时请求体不带该字段。

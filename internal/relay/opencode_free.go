@@ -983,7 +983,7 @@ func collapseOpencodeFreeStream(ctx context.Context, format llm.APIFormat, resp 
 			return nil, nil, fmt.Errorf("collapse free stream: %w", err)
 		}
 	}
-	body, meta, err := inboundForFormat(format).AggregateStreamChunks(ctx, chunks)
+	body, meta, err := aggregateRelayStream(ctx, format, inboundForFormat(format), chunks)
 	if err != nil {
 		return nil, nil, fmt.Errorf("collapse free stream aggregate: %w", err)
 	}

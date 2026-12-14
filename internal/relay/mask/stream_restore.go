@@ -29,8 +29,13 @@ func NewStreamRestorer(mapping *Mapping) *StreamRestorer {
 	return &StreamRestorer{mapping: mapping, pending: make(map[string][]byte)}
 }
 
-// Mapping 返回底层映射表, 供 tool-call arguments 等按事件整词还原复用。
+// Mapping 返回请求使用的映射。
 func (r *StreamRestorer) Mapping() *Mapping { return r.mapping }
+
+// HasPending 判断通道是否待拼接。
+func (r *StreamRestorer) HasPending(channel string) bool {
+	return len(r.pending[channel]) != 0
+}
 
 // Push 喂入一个增量 chunk 到默认通道, 返回可立即写给客户端的已还原字节。
 //
@@ -49,21 +54,32 @@ func (r *StreamRestorer) Push(chunk []byte) []byte {
 // 不同字段(content/reasoning_content/tool-call arguments)使用独立通道,
 // 避免不同字段的占位符前缀在 pending 中互相干扰。
 func (r *StreamRestorer) PushChannel(channel string, chunk []byte) []byte {
-	buf := append([]byte(nil), r.pending[channel]...)
-	buf = append(buf, chunk...)
+	return r.pushChannel(channel, chunk, false)
+}
 
-	out, remain := r.scanAndRestore(buf)
-	if len(remain) > pendingMax {
-		// 超过上限仍未闭合, 不是占位符, 刷出。
-		out = append(out, remain...)
-		remain = nil
+// PushChannelJSONString 还原工具参数片段。
+func (r *StreamRestorer) PushChannelJSONString(channel string, chunk []byte) []byte {
+	return r.pushChannel(channel, chunk, true)
+}
+
+func (r *StreamRestorer) pushChannel(channel string, chunk []byte, escapeJSON bool) []byte {
+	buf := chunk
+	if prev := r.pending[channel]; len(prev) > 0 {
+		buf = append(prev, chunk...)
 	}
-	if remain == nil {
+	out, tail := splitMaskTail(buf)
+	if len(tail) == 0 {
 		delete(r.pending, channel)
 	} else {
-		r.pending[channel] = remain
+		r.pending[channel] = bytes.Clone(tail)
 	}
-	return out
+	if r.mapping == nil || !bytes.Contains(out, []byte("{{")) {
+		return out
+	}
+	if escapeJSON {
+		return []byte(RestoreJSONString(string(out), r.mapping))
+	}
+	return RestoreBytes(out, r.mapping)
 }
 
 // Flush 在流终止时调用, 把默认通道滞留的 pending 原样吐出。
@@ -100,41 +116,14 @@ func (r *StreamRestorer) FlushChannels() map[string][]byte {
 	return out
 }
 
-// scanAndRestore 扫描 buf: 还原其中完整占位符, 并把尾部可能不完整的占位符前缀分离到 pending。
-func (r *StreamRestorer) scanAndRestore(buf []byte) (output, pending []byte) {
-	// 从末尾找最后一个 "{{"。
+func splitMaskTail(buf []byte) ([]byte, []byte) {
 	idx := bytes.LastIndex(buf, []byte("{{"))
-	if idx < 0 {
-		// 无完整 "{{" 开头。但末尾可能有一个单独的 "{" ({{ 的前半字节),
-		// 需暂存等待下一 chunk 拼接, 否则 "{{" 被拆分时占位符永远无法闭合。
-		if len(buf) > 0 && buf[len(buf)-1] == '{' {
-			return r.restoreComplete(buf[:len(buf)-1]), buf[len(buf)-1:]
-		}
-		// 无占位符开头, 全部为确认内容。
-		return r.restoreComplete(buf), nil
+	if idx >= 0 && len(buf)-idx <= pendingMax && !bytes.Contains(buf[idx:], []byte("}}")) {
+		return buf[:idx], buf[idx:]
 	}
-	// 该 "{{" 之后若有 "}}" 闭合, 则无未闭合前缀, 全部为确认内容。
-	if bytes.Contains(buf[idx:], []byte("}}")) {
-		// 但 "{{" 之前可能仍有未闭合内容——不会, 因 LastIndex 取最后一个 "{{",
-		// 它之前的 "{{" 要么已闭合(被 Contains 覆盖), 要么不存在。全量还原安全。
-		return r.restoreComplete(buf), nil
+	// 闭合后仍可能紧跟半个起始符。
+	if len(buf) > 0 && buf[len(buf)-1] == '{' {
+		return buf[:len(buf)-1], buf[len(buf)-1:]
 	}
-	// 未闭合: 之前为确认内容, 从 idx 起暂存。
-	return r.restoreComplete(buf[:idx]), buf[idx:]
-}
-
-// restoreComplete 还原 buf 中所有完整占位符。不完整或未登记的占位符原样保留。
-func (r *StreamRestorer) restoreComplete(buf []byte) []byte {
-	if r.mapping == nil || len(buf) == 0 {
-		return buf
-	}
-	s := string(buf)
-	out := PlaceholderRe.ReplaceAllStringFunc(s, func(token string) string {
-		orig, ok := r.mapping.Lookup(token)
-		if !ok {
-			return token
-		}
-		return orig
-	})
-	return []byte(out)
+	return buf, nil
 }

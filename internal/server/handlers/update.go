@@ -74,43 +74,33 @@ func getNowVersion(c *gin.Context) {
 		kpiInput, kpiOutput, reqCnt, kpiErr = op.UsageKPIsByRange(ctx, rangeKey)
 		totalRequests = uint64(reqCnt)
 	}
-	if kpiErr != nil {
-		log.Warnf("usage KPI stats unavailable: %v", kpiErr)
-	}
 
 	// client_ip_count: forever 用内存缓存去重数(含本进程未刷增量, 与历史行为一致);
 	// 非 forever 按 last_seen >= since 查 client_stats 表(跨重启的权威来源)。
 	var clientIPCount int64
+	var clientIPErr error
 	if forever {
 		clientIPCount = int64(op.ClientStatCount())
 	} else {
-		cnt, err := op.ClientStatCountSince(ctx, since)
-		if err != nil {
-			log.Warnf("failed to count client ips by range: %v", err)
-		}
-		clientIPCount = cnt
+		clientIPCount, clientIPErr = op.ClientStatCountSince(ctx, since)
 	}
 
 	// error_count: forever 用进程级业务错误计数; 非 forever 用 usage_buckets.error_count
 	// (与错误日志保留条数解耦, 按小时分桶, 随档位联动)。
 	var errorCount int64
+	var errorCountErr error
 	if forever {
 		errorCount = int64(relay.TotalErrorCount())
 	} else {
-		cnt, err := op.UsageErrorCountByRange(ctx, rangeKey)
-		if err != nil {
-			log.Warnf("failed to count errors by range: %v", err)
-		}
-		errorCount = cnt
+		errorCount, errorCountErr = op.UsageErrorCountByRange(ctx, rangeKey)
 	}
 
 	tokensByModel, byModelErr := op.UsageTotalsByModelRange(ctx, rangeKey)
 	detail, detailErr := op.UsageDetailByRange(ctx, rangeKey)
-	// stats_available 标识用量统计是否可读: KPI 聚合与按模型聚合任一失败即置 false,
-	// 让前端区分"无流量"(true 且全零)与"统计暂时不可用"(false)。
-	statsAvailable := kpiErr == nil && byModelErr == nil && detailErr == nil
+	// 任一指标失败都不能展示为零。
+	statsAvailable := kpiErr == nil && clientIPErr == nil && errorCountErr == nil && byModelErr == nil && detailErr == nil
 	if !statsAvailable {
-		log.Warnf("usage stats unavailable: kpi=%v byModel=%v detail=%v", kpiErr, byModelErr, detailErr)
+		log.Warnf("usage stats unavailable: kpi=%v client_ips=%v errors=%v byModel=%v detail=%v", kpiErr, clientIPErr, errorCountErr, byModelErr, detailErr)
 	}
 	resp.Success(c, gin.H{
 		"version":             conf.Version,

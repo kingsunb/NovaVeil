@@ -47,6 +47,18 @@ func TestApplyChannelModelLimitsReasoningEffort(t *testing.T) {
 			wantEffort: "high",
 		},
 		{
+			name:       "自动等级缺少目录数据时保留请求的思考等级",
+			limits:     map[string]model.ChannelModelLimit{"test-model": {ThinkingLevel: "auto"}},
+			body:       `{"model":"test-model","reasoning_effort":"low","messages":[]}`,
+			wantEffort: "low",
+		},
+		{
+			name:       "自动等级缺少目录数据时不注入思考参数",
+			limits:     map[string]model.ChannelModelLimit{"test-model": {ThinkingLevel: "auto"}},
+			body:       `{"model":"test-model","messages":[]}`,
+			wantEffort: "",
+		},
+		{
 			name:       "未配置等级时不动 reasoning_effort",
 			limits:     map[string]model.ChannelModelLimit{"other-model": {ThinkingLevel: "max"}},
 			body:       `{"model":"test-model","reasoning_effort":"xhigh","messages":[]}`,
@@ -57,7 +69,7 @@ func TestApplyChannelModelLimitsReasoningEffort(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			channel := model.Channel{Type: model.ChannelProviderOpenAI, ModelLimits: tc.limits}
-			request := &httpclient.Request{Body: []byte(tc.body)}
+			request := &httpclient.Request{Body: []byte(tc.body), APIFormat: llm.APIFormatOpenAIChatCompletion.String()}
 			require.NoError(t, applyChannelModelLimits(channel, request))
 
 			got := gjson.GetBytes(request.Body, "reasoning_effort")
@@ -72,6 +84,63 @@ func TestApplyChannelModelLimitsReasoningEffort(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAutoThinkingUsesOutboundFormat(t *testing.T) {
+	maxOutput := 4096
+	channel := model.Channel{
+		Type:   model.ChannelProviderOpenAI,
+		Models: []model.ChannelModel{{Name: "selected", MaxReasoningEffort: "low"}},
+		ModelLimits: map[string]model.ChannelModelLimit{
+			"selected": {ThinkingLevel: "auto", MaxOutput: &maxOutput},
+		},
+	}
+	for _, tc := range []struct {
+		format llm.APIFormat
+		want   string
+	}{
+		{llm.APIFormatOpenAIChatCompletion, `{"model":"selected","reasoning_effort":"low","max_tokens":4096}`},
+		{llm.APIFormatOpenAIResponse, `{"model":"selected","reasoning":{"effort":"low"},"max_output_tokens":4096}`},
+		{llm.APIFormatAnthropicMessage, `{"model":"selected","thinking":{"type":"enabled","budget_tokens":2048},"max_tokens":4096}`},
+	} {
+		t.Run(tc.format.String(), func(t *testing.T) {
+			request := &httpclient.Request{
+				APIFormat: tc.format.String(),
+				Headers:   make(http.Header),
+				Body:      []byte(`{"model":"selected"}`),
+			}
+			require.NoError(t, applyChannelConfig(channel, request, ""))
+			require.JSONEq(t, tc.want, string(request.Body))
+		})
+	}
+}
+
+func TestAnthropicAutoThinkingRespectsClientMaxTokens(t *testing.T) {
+	channel := model.Channel{
+		Type:   model.ChannelProviderAnthropic,
+		Models: []model.ChannelModel{{Name: "selected", MaxReasoningEffort: "high"}},
+		ModelLimits: map[string]model.ChannelModelLimit{
+			"selected": {ThinkingLevel: "auto"},
+		},
+	}
+	request := &httpclient.Request{
+		APIFormat: llm.APIFormatAnthropicMessage.String(),
+		Body:      []byte(`{"model":"selected","max_tokens":4096}`),
+	}
+	require.NoError(t, applyChannelModelLimits(channel, request))
+	assert.Equal(t, float64(3072), gjson.GetBytes(request.Body, "thinking.budget_tokens").Float())
+	assert.Equal(t, float64(4096), gjson.GetBytes(request.Body, "max_tokens").Float())
+	request.Body = []byte(`{"model":"selected","max_tokens":1024}`)
+	require.NoError(t, applyChannelModelLimits(channel, request))
+	assert.False(t, gjson.GetBytes(request.Body, "thinking").Exists())
+	request.Body = []byte(`{"model":"selected","max_tokens":1025}`)
+	require.NoError(t, applyChannelModelLimits(channel, request))
+	assert.Equal(t, int64(1024), gjson.GetBytes(request.Body, "thinking.budget_tokens").Int())
+	request.Body = []byte(`{"model":"selected","max_tokens":32768}`)
+	require.NoError(t, applyChannelModelLimits(channel, request))
+	assert.Equal(t, int64(16384), gjson.GetBytes(request.Body, "thinking.budget_tokens").Int())
+	request.Body = []byte(`{"model":"selected","max_tokens":1.5}`)
+	require.Error(t, applyChannelModelLimits(channel, request))
 }
 
 func TestUpstreamProtocolSelection(t *testing.T) {

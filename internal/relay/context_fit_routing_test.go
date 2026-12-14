@@ -91,6 +91,8 @@ func TestContextFitDoesNotPublishSkippedMemberAsCurrent(t *testing.T) {
 	large1ID := itemIDByModelName(t, group, "ctx-large-1-model")
 	session := "ctx-four-members-session"
 	bindSessionSticky(group, sessionScopeKey(0, session), small1ID)
+	otherSession := "ctx-four-members-other-session"
+	bindSessionSticky(group, sessionScopeKey(0, otherSession), small1ID)
 
 	_, stream := OpenRouteStream()
 	defer CloseRouteStream(stream)
@@ -108,6 +110,9 @@ func TestContextFitDoesNotPublishSkippedMemberAsCurrent(t *testing.T) {
 	}
 	if target, ok := stickyTargetOf(t, group.ID, session); !ok || target != large1ID {
 		t.Fatalf("粘合应迁移到首个 1M 成员 %d, 实际 %d/%v", large1ID, target, ok)
+	}
+	if target, ok := stickyTargetOf(t, group.ID, otherSession); !ok || target != small1ID {
+		t.Fatalf("其他会话的窗口粘合不应被清除, 期望 %d, 实际 %d/%v", small1ID, target, ok)
 	}
 	snapshots := drainRouteSnapshots(stream)
 	assertNoPublishedCurrent(t, snapshots, group.ID, small1ID, small2ID)
@@ -249,7 +254,7 @@ func TestContextFitIgnoresSyncedWindowForFiltering(t *testing.T) {
 		integrationLeafItem(t, manualChannel, "ctx-manual-large-model"))
 	if snapshot, err := op.GroupGetByName(group.Name); err != nil {
 		t.Fatalf("读取分组失败: %v", err)
-	} else if got := routableCandidateCount(snapshot); got != 2 {
+	} else if got := len(routableLeaves(snapshot)); got != 2 {
 		t.Fatalf("候选数 = %d, 期望 2", got)
 	}
 

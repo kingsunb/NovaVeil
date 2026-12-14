@@ -14,11 +14,14 @@ Status: implemented
 
 - `GroupRelayConfig` 删 `reasoning_fallback_to_text` 字段、兼容键 `reasoning_only_as_tool_calls` 的反序列化分支与默认值；前端分组编辑器的开关与类型定义同步删除。
 - 删 `applyReasoningOnlyAsToolCalls`、窗口预读的改写分支、`rewriteWindowStopFinish`；零输出校验恢复「先按原终态校验、再交付」的原顺序。
-- 删 `resolveTerminalReason`、`rewriteStreamFinishReason`、`streamEventVerdict` 的 `toolCall` 与 `finishReason` 信号；`terminalStreamFrames` 恢复单参数签名，合成收尾帧回到协议默认终态。
+- 删 `resolveTerminalReason`、`rewriteStreamFinishReason`、`streamEventVerdict` 的 `toolCall` 与 `finishReason` 信号。保留上游实际终止原因，正常读完且终止原因合法时只补缺失的 `[DONE]` 或 `message_stop`。
 - 删 `isStreamTruncation` 豁免；终止原因之后被截断的流重新按「提交后失败」静默截断。
 - 完全渠道透传的非流式路径恢复「不解析、不校验」原口径，不再补 `validateRoundAnswer`。
 
 思考-only 空回答回到默认口径：非流式整轮判 `errNoAnswerStop` 并换目标重试，已提交的流抑制终止帧后静默截断，不把空回答伪装成成功。
+
+Chat 的 `content` 也可以是文本块数组。`chatPartsHaveText` 在流式与非流式路径共用，避免把推理之后的非空文本块误判为空回答。
+依赖中的聚合器只读取字符串正文。`decodeChatForAggregation` 在聚合解码时拼接文本块，流式日志和非流式折叠共用，客户端收到的流式事件保持原格式。
 
 保留两项与本功能无关的改动：bun sidecar 的 `idleTimeout: 0` 根因修复，以及 agent-notes 归档封印的换行归一。
 
@@ -48,6 +51,8 @@ Status: implemented
 - **重新引入条件**：先在身份干净的下游形态下单发确认坏轮次确实来自上游，再单独评估；不得复用已删的开关名，也不得把传输层 EOF 当作生成完成的证据。
 
 ## 验证
+
+`TestForwardStreamingReasoningWithAnswerDelivered` 覆盖推理后输出字符串或文本块时的完整交付。
 
 ```sh
 go build ./... && go vet ./...

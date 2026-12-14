@@ -21,11 +21,45 @@ exactly `****` is omitted and does not overwrite a live secret.
 
 Channel-page text export is a separate file. `POST /api/v1/channel/export` writes every channel in the cache, including builtin channels and channels with no key. Each block is `# name`, the plaintext base URL, then one plaintext key per line. A channel with no key is still present, with only the name and URL. Models, type, group, and enabled state are not in that file. Importing it creates regular `openai`-type channels (not `custom` fixed-reply channels); builtin identity is not preserved. See [REQ-003](FEATURES.md).
 
-Use the authenticated Web UI export/import controls when available. The equivalent
-HTTP endpoints are:
+Export, preview, and import share a 128 MiB limit per JSON file. The six
+configuration lists can contain up to 100,000 rows combined. Usage buckets
+and client statistics share a separate limit of 1,000,000 rows. Before sending
+the attachment, the server checks the encoded size and validates the configuration
+against an empty database. For larger snapshots, use a database-native backup.
+The web console saves and submits the original JSON text to preserve large
+integer IDs and the exact file size.
+
+Use the authenticated Web UI export/import controls when available. The UI first
+submits a dry-run request and displays rows to add, skip, or update, plus validation
+issues. Starting another preview clears the previous result. Confirmation is
+available only when the current preview allows import. The server validates
+again on submission, so concurrent changes can affect the final counts.
+
+Application import is incremental. It preserves local rows missing from the file,
+skips primary-key or unique-key conflicts, and updates settings by key. An API key
+that matches an existing plaintext key is skipped even when the IDs differ.
+The preview checks both local rows and earlier accepted rows in the same file.
+Duplicate setting names and duplicate plaintext API keys fail validation.
+Only newly inserted channels have their runtime state cleared. Nonzero IDs must be unique within
+each of `channels`, `channel_models`, `groups`, and `group_items`. Models and
+members must appear in their top-level lists. After merging members, a group
+cannot contain the same model or group reference twice, and references cannot
+form a cycle or exceed eight hops. Each member targets exactly one channel
+model or one named group. A new manual group can only select a member
+imported into that group.
+
+Rows with explicit IDs are inserted before rows with missing or zero IDs.
+References by ID require a known nonzero ID. Group references by name may
+target a new group with an automatically assigned ID. An unexpected conflict
+while inserting a planned channel, model, group, or member rolls back the import.
+PostgreSQL exports read a single repeatable-read snapshot. PostgreSQL imports
+lock the affected auto-increment tables and advance their sequences as needed
+before assigning new IDs. The database role needs permission to read and alter
+those sequences.
 
 ```text
 POST /api/v1/setting/export
+POST /api/v1/setting/import?dry_run=true
 POST /api/v1/setting/import
 ```
 

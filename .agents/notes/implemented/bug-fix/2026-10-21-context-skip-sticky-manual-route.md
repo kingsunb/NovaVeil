@@ -11,10 +11,9 @@ Status: implemented
 ## 决定
 
 - 上下文跳过改为 `releaseRefChainHops(hops)` 整链无结论释放，直连叶子与引用链祖先一起归还探测候选和紧急额度。
-- 新增 `pickSessionStickyExcluding`。粘合指向 `exclude` 时按失效处理：删除该条粘合并返回零值，调用方回退常规选路；顶层转发与 `pickRefChainHop` 共用这一入口。
-- 手动模式选路尊重 `exclude`，当前成员被排除时本轮返回空目标。
-- 新增 `routableCandidateCount`：故障转移沿用 `routableLeafCount`；手动模式从当前激活成员出发，直连叶子计为 1，引用成员按目标分组实际可达叶子展开（沿链处理手动分组）。`contextSkipped`、`busyRejected`、`nonRetryable` 三类终止判定统一使用该分母。
-- `routableLeafCount` 沿引用链展开时同样识别手动分组: 目标分组为手动模式时只计其 `ActiveItemID` 成员, 故障转移分组引用手动分组时不再把未激活成员计入分母。
+- 顶层转发与引用链共用 `pickSessionStickySkipping`。粘合指向 `exclude` 时删除该条记录。若有效粘合只命中本轮跳过集合，则保留记录并回退常规选路，避免临时满载影响后续请求。
+- 手动模式同时检查 `exclude` 和本轮跳过集合，当前成员被排除时返回空目标。
+- `routableLeaves` 从顶层沿引用收集非禁用叶子的编号。每遇到手动分组只展开 `ActiveItemID`，避免未激活成员让请求空转。`exhaustedRequestError` 逐个核对这些编号在 `rejections` 中的排除原因。
 
 相关既有边界见 [上下文窗口过滤](../feature/2026-10-20-context-fit-routing.md)、[满载终止分母](2026-09-26-channel-busy-terminal-denominator.md) 与 [提交后失败归还探测占用](2026-09-25-post-commit-failure-releases-probe-hold.md)。
 
@@ -26,8 +25,8 @@ Status: implemented
 
 ## 后果
 
-- **收益**：上下文跳过不再泄漏探测候选或紧急额度；故障转移的粘合成员被排除后立即失效并回退健康成员；手动模式在唯一当前成员不适配时按真实候选数终止。
-- **代价与已知上限**：粘合被排除后会清除，当前请求成功时再按成功成员重建；没有新增配置或跨进程状态。手动模式的候选数现在会解析引用链，因此统计成本与故障转移的叶子统计同阶。
+- **收益**：上下文跳过不再泄漏探测候选或紧急额度；当前请求的粘合成员被排除后立即回退健康成员；手动模式在唯一当前成员不适配时按真实候选数终止。
+- **代价与已知上限**：窗口过滤只影响当前请求，其他会话的粘合仍可使用该成员。没有新增配置或跨进程状态。手动模式的候选数现在会解析引用链，因此统计成本与故障转移的叶子统计同阶。
 
 ## 验证
 

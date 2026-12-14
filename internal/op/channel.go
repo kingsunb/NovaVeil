@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"maps"
 	"net/url"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -19,7 +21,10 @@ import (
 	"github.com/kingsunb/NovaVeil/internal/seal"
 	"github.com/kingsunb/NovaVeil/internal/utils/cache"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
+
+var ErrChannelModelsConflict = errors.New("编辑期间模型列表已变更，请重新打开渠道核对后再保存")
 
 var (
 	channelCache        = cache.New[int, model.Channel](16)      // 渠道配置的进程内副本。
@@ -175,11 +180,38 @@ func ChannelImportFromText(ctx context.Context, text string) (success, failed in
 
 // ChannelUpdate 更新渠道配置和模型行，并删除不再提供的模型。
 func ChannelUpdate(req *model.ChannelUpdateRequest, ctx context.Context) (*model.Channel, error) {
+	return channelUpdate(req, nil, "", ctx)
+}
+
+// ModelFilterGet 兼容缺少过滤设置的旧库。
+func ModelFilterGet() (string, error) {
+	filter, err := SettingGetString(model.SettingKeyModelFilter)
+	if errors.Is(err, errSettingNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("读取全局模型过滤规则失败: %w", err)
+	}
+	return filter, nil
+}
+
+// ChannelSyncModels 仅在拉取基线未变时写入。
+func ChannelSyncModels(ctx context.Context, before model.Channel, models []model.ChannelModel, globalFilter string) error {
+	req := &model.ChannelUpdateRequest{ID: before.ID, Models: &models}
+	_, err := channelUpdate(req, &before, globalFilter, ctx)
+	return err
+}
+
+func channelUpdate(req *model.ChannelUpdateRequest, before *model.Channel, globalFilter string, ctx context.Context) (*model.Channel, error) {
 	channelCacheWriteMu.Lock()
 	defer channelCacheWriteMu.Unlock()
 	existingChannel, ok := channelCache.Get(req.ID)
 	if !ok {
 		return nil, fmt.Errorf("渠道不存在，请刷新页面后重试")
+	}
+	if before != nil && (!existingChannel.Enabled || !existingChannel.AutoSync ||
+		!reflect.DeepEqual(existingChannel, cacheableChannel(*before))) {
+		return nil, fmt.Errorf("拉取期间渠道配置已变更，已放弃本次模型同步")
 	}
 
 	// 内置渠道由 internal/builtin 的固定清单维护，身份字段（名称/上游类型/Base URL）
@@ -381,14 +413,30 @@ func ChannelUpdate(req *model.ChannelUpdateRequest, ctx context.Context) (*model
 		return nil, fmt.Errorf("请求未包含任何需要更新的字段")
 	}
 
+	if req.Models != nil {
+		groupTopologyWriteMu.Lock()
+		defer groupTopologyWriteMu.Unlock()
+	}
 	if baseURLChanged || req.Models != nil {
 		tokenDensityMu.Lock()
 		defer tokenDensityMu.Unlock()
 	}
 
 	var currentModels []model.ChannelModel
+	var groups []model.Group
 	var channel model.Channel
 	err := db.GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if before != nil {
+			var setting model.Setting
+			err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where(&model.Setting{Key: model.SettingKeyModelFilter}).First(&setting).Error
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("读取全局模型过滤规则失败: %w", err)
+			}
+			if setting.Value != globalFilter {
+				return fmt.Errorf("拉取期间全局模型过滤规则已变更，已放弃本次模型同步")
+			}
+		}
 		if len(selectFields) > 0 {
 			if err := tx.Model(&model.Channel{}).Where("id = ?", req.ID).Select(selectFields).Updates(&updates).Error; err != nil {
 				return fmt.Errorf("更新渠道失败: %w", err)
@@ -413,19 +461,22 @@ func ChannelUpdate(req *model.ChannelUpdateRequest, ctx context.Context) (*model
 			}
 		}
 		if req.Models != nil {
-			if err := syncChannelModels(tx, req.ID, *req.Models); err != nil {
+			if err := syncChannelModels(tx, req.ID, *req.Models, before, req.ModelsBaseline); err != nil {
 				return err
 			}
-		}
-		if req.Models != nil {
 			if err := tx.Where("channel_id = ?", req.ID).Find(&currentModels).Error; err != nil {
 				return fmt.Errorf("加载渠道模型失败: %w", err)
+			}
+			var err error
+			groups, err = readGroupSnapshot(tx)
+			if err != nil {
+				return err
 			}
 		}
 		if err := tx.First(&channel, req.ID).Error; err != nil {
 			return fmt.Errorf("加载更新后的渠道失败: %w", err)
 		}
-		return nil
+		return openChannelForCache(&channel)
 	})
 	if err != nil {
 		return nil, err
@@ -435,11 +486,6 @@ func ChannelUpdate(req *model.ChannelUpdateRequest, ctx context.Context) (*model
 	} else if req.Models != nil {
 		invalidateMissingModelTokenDensity(req.ID, currentModels)
 	}
-	// DB 读回为密文; 解密后再进缓存, 确保转发/列表/导出路径拿到明文。
-	if err := openChannelForCache(&channel); err != nil {
-		return nil, err
-	}
-
 	channelCache.Set(channel.ID, cacheableChannel(channel))
 	if req.Models != nil {
 		currentModelsByID := make(map[int]model.ChannelModel, len(currentModels))
@@ -464,9 +510,7 @@ func ChannelUpdate(req *model.ChannelUpdateRequest, ctx context.Context) (*model
 			channelModelCache.Set(addedModel.ID, addedModel)
 		}
 
-		if err := groupRefreshCache(ctx); err != nil {
-			log.Warnf("channel update succeeded but group cache refresh failed: %v", err)
-		}
+		publishGroupCache(groups)
 	}
 	snapshot := channelSnapshot(channel)
 	return &snapshot, nil
@@ -587,17 +631,17 @@ func ChannelDel(id int, ctx context.Context) error {
 	if channel.Builtin {
 		return fmt.Errorf("内置渠道不允许删除；如不需要可先停用")
 	}
+	groupTopologyWriteMu.Lock()
+	defer groupTopologyWriteMu.Unlock()
 	tokenDensityMu.Lock()
 	defer tokenDensityMu.Unlock()
 	var modelIDs []int
+	var groups []model.Group
 	if err := db.GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&model.ChannelModel{}).Where("channel_id = ?", id).Pluck("id", &modelIDs).Error; err != nil {
 			return fmt.Errorf("查找渠道模型失败: %w", err)
 		}
 		if len(modelIDs) > 0 {
-			if err := clearActiveItemsByChannelModels(tx, modelIDs); err != nil {
-				return err
-			}
 			if err := deleteItemsByChannelModels(tx, modelIDs); err != nil {
 				return err
 			}
@@ -616,16 +660,16 @@ func ChannelDel(id int, ctx context.Context) error {
 		if err := tx.Delete(&model.Channel{}, id).Error; err != nil {
 			return fmt.Errorf("删除渠道失败: %w", err)
 		}
-		return nil
+		var err error
+		groups, err = readGroupSnapshot(tx)
+		return err
 	}); err != nil {
 		return err
 	}
 	invalidateChannelTokenDensity(id)
 	channelCache.Del(id)
 	channelModelCache.Del(modelIDs...)
-	if err := groupRefreshCache(ctx); err != nil {
-		log.Warnf("channel delete succeeded but group cache refresh failed: %v", err)
-	}
+	publishGroupCache(groups)
 	return nil
 }
 
@@ -675,10 +719,18 @@ func channelRefreshCache(ctx context.Context) error {
 	if err := db.GetDB().WithContext(ctx).Find(&channelModels).Error; err != nil {
 		return err
 	}
-	// 以 RefreshAll 原子替换两个缓存，消除先 Clear 再 Set 的空窗口。
+	channelMap, channelModelMap, err := prepareChannelCacheSnapshot(channels, channelModels)
+	if err != nil {
+		return err
+	}
+	publishChannelCacheSnapshot(channelMap, channelModelMap)
+	return nil
+}
+
+func prepareChannelCacheSnapshot(channels []model.Channel, channelModels []model.ChannelModel) (map[int]model.Channel, map[int]model.ChannelModel, error) {
 	for i := range channels {
 		if err := openChannelForCache(&channels[i]); err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
 	channelMap := make(map[int]model.Channel, len(channels))
@@ -690,10 +742,13 @@ func channelRefreshCache(ctx context.Context) error {
 	for _, channelModel := range channelModels {
 		channelModelMap[channelModel.ID] = channelModel
 	}
+	return channelMap, channelModelMap, nil
+}
+
+func publishChannelCacheSnapshot(channelMap map[int]model.Channel, channelModelMap map[int]model.ChannelModel) {
 	clear(tokenDensityCache)
 	channelCache.RefreshAll(channelMap)
 	channelModelCache.RefreshAll(channelModelMap)
-	return nil
 }
 
 // channelSnapshot 将渠道缓存与当前渠道模型合并为读取副本。
@@ -879,10 +934,16 @@ func cloneChannelKeys(keys []model.ChannelKey) []model.ChannelKey {
 }
 
 // syncChannelModels 按提交的模型集合新增、删除渠道模型，并更新变化的来源。
-func syncChannelModels(tx *gorm.DB, channelID int, requested []model.ChannelModel) error {
+func syncChannelModels(tx *gorm.DB, channelID int, requested []model.ChannelModel, before *model.Channel, baseline *[]model.ChannelModel) error {
 	var existing []model.ChannelModel
-	if err := tx.Where("channel_id = ?", channelID).Find(&existing).Error; err != nil {
+	if err := tx.Where("channel_id = ?", channelID).Order("id").Find(&existing).Error; err != nil {
 		return fmt.Errorf("加载渠道模型失败: %w", err)
+	}
+	if before != nil && !slices.Equal(existing, before.Models) {
+		return fmt.Errorf("拉取期间模型列表已变更，已放弃本次模型同步")
+	}
+	if baseline != nil && !slices.Equal(existing, *baseline) {
+		return ErrChannelModelsConflict
 	}
 	existingByName := make(map[string]model.ChannelModel, len(existing))
 	for _, channelModel := range existing {
@@ -959,9 +1020,6 @@ func syncChannelModels(tx *gorm.DB, channelID int, requested []model.ChannelMode
 	if len(deletedModelIDs) == 0 {
 		return nil
 	}
-	if err := clearActiveItemsByChannelModels(tx, deletedModelIDs); err != nil {
-		return err
-	}
 	if err := deleteItemsByChannelModels(tx, deletedModelIDs); err != nil {
 		return err
 	}
@@ -977,27 +1035,45 @@ func syncChannelModels(tx *gorm.DB, channelID int, requested []model.ChannelMode
 	return nil
 }
 
-// clearActiveItemsByChannelModels 清理引用待删除渠道模型的分组当前项。
-func clearActiveItemsByChannelModels(tx *gorm.DB, channelModelIDs []int) error {
-	if len(channelModelIDs) == 0 {
-		return nil
-	}
-	itemIDs := tx.Model(&model.GroupItem{}).
-		Select("id").Where("channel_model_id IN ?", channelModelIDs)
-	if err := tx.Model(&model.Group{}).
-		Where("active_item_id IN (?)", itemIDs).
-		Update("active_item_id", 0).Error; err != nil {
-		return fmt.Errorf("清除生效成员失败: %w", err)
-	}
-	return nil
-}
-
 // deleteItemsByChannelModels 删除指向待删除渠道模型的分组成员行。
 // 引用成员的渠道模型 ID 为 0, group_items 上不能建指向 channel_models 的外键,
 // 上游依赖的外键级联删除改由本函数在应用层完成。
 func deleteItemsByChannelModels(tx *gorm.DB, channelModelIDs []int) error {
 	if len(channelModelIDs) == 0 {
 		return nil
+	}
+	var itemIDs []int
+	if err := tx.Model(&model.GroupItem{}).Where("channel_model_id IN ?", channelModelIDs).
+		Pluck("id", &itemIDs).Error; err != nil {
+		return fmt.Errorf("查询待删除分组成员失败: %w", err)
+	}
+	if len(itemIDs) == 0 {
+		return nil
+	}
+	removed := make(map[int]bool, len(itemIDs))
+	for _, id := range itemIDs {
+		removed[id] = true
+	}
+	groupIDs := tx.Model(&model.GroupItem{}).Select("group_id").Where("channel_model_id IN ?", channelModelIDs)
+	var groups []model.Group
+	if err := tx.Select("id", "active_item_id", "relay_config").Where("id IN (?)", groupIDs).Find(&groups).Error; err != nil {
+		return fmt.Errorf("查询受影响的分组失败: %w", err)
+	}
+	for i := range groups {
+		group := &groups[i]
+		active, emergency := group.ActiveItemID, group.RelayConfig.EmergencyItemID
+		// 后台清理不自动改派。
+		if removed[active] {
+			active = 0
+		}
+		if removed[emergency] {
+			emergency = 0
+		}
+		if active != group.ActiveItemID || emergency != group.RelayConfig.EmergencyItemID {
+			if err := updateGroupSelection(tx, group, active, emergency); err != nil {
+				return fmt.Errorf("清除分组 %d 的失效成员失败: %w", group.ID, err)
+			}
+		}
 	}
 	if err := tx.Where("channel_model_id IN ?", channelModelIDs).Delete(&model.GroupItem{}).Error; err != nil {
 		return fmt.Errorf("按渠道模型删除分组成员失败: %w", err)

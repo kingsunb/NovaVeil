@@ -14,7 +14,7 @@ Status: implemented
 
 把 manual 模式的「当前」选中态从数字 `activeItemId` 改为按 `client_uid`（字符串）跟踪。`client_uid` 对已保存成员（`saved:<id>`）与新增成员（`new:<n>` / `auto:<n>`）都稳定，由 `normalizeGroupOne` / `nextDraftItemUid` 保证唯一，因此新增成员一经添加即可被选中。
 
-落点全在 `GroupEditor` 内：
+以下草稿行为由 `GroupEditor` 维护。保存步骤由[手动分组的成员与生效目标一起提交](../bug-fix/2026-12-14-group-selection-transaction.md)取代，原先两次请求的约定保留在下文，供追溯。
 
 - 状态 `activeItemId: number` → `activeUid: string | null`。加载已有分组时，把后端 `active_item_id` 映射到对应成员的 `client_uid`；找不到（被删/数据不一致）为 `null`。
 - 「当前」单选：`checked={activeUid === it.client_uid}`，移除 `disabled={it.id === 0}`，`onChange` 直接 `setActiveUid(it.client_uid)`。选中项是未保存成员（`id === 0`）时，标签后追加「·保存后生效」提示。
@@ -36,8 +36,8 @@ Status: implemented
 ## 后果
 
 - **收益**：manual 分组里新增成员后立即可指定为「当前」，配置与落库解耦，符合「添加即可配、保存才生效」的直觉；选中态单一维度（`client_uid`）覆盖草稿与已保存成员，删掉了 `id === 0` 的禁用分支。
-- **代价与已知上限**：未保存成员被选为「当前」时，其 `setActive` 依赖 `create`/`update` 响应里能按 `priority` 反查到新 id；这依赖后端在响应中回传全部成员且 `priority` 与提交一致（现状如此，`normalizeGroupOne` 不改 priority）。重访信号：若后端某天对 `items_to_add` 重排 priority 或响应不回传新成员，未保存选中项会落空回退到第一条——此时需改用更稳的反查键（如后端回传临时 client_uid）。emergency 兜底成员（`relay_config.emergency_item_id`）仍要求已保存成员，因其 id 随 `relay_config` 在同一次 `update` 里提交，无法延后解析，不在本次改动范围。
+- 草稿仍需稳定标识。原先依赖优先级反查和二次请求的限制见[新的保存契约](../bug-fix/2026-12-14-group-selection-transaction.md)。紧急兜底仍按已保存成员编号指定。
 
 ## 验证
 
-`web-next/src/pages/Groups.test.tsx` 新增「手动模式当前成员：新增成员即可指定，保存才生效」用例组：断言新成员单选未禁用、选中后保存前无 `active` 请求、保存后 `setActive` 用解析出的新 id（既有分组用 update 后的 id=2；新建分组用 create 后的第二个成员 id=12 而非默认第一个 id=11）。`pnpm typecheck`、`pnpm vitest run`（502 项全绿）通过。
+`web-next/src/pages/Groups.test.tsx` 检查草稿单选、删除全部旧成员后的默认选择，以及创建和编辑时随保存一次提交目标。

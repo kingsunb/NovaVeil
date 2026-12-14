@@ -9,6 +9,7 @@ import (
 	"github.com/kingsunb/NovaVeil/internal/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // createChannelForEval 创建一个启用渠道并挂载指定模型，供队列/分组测试使用。
@@ -127,6 +128,7 @@ func TestModelEvalQueuePopNextOrdersByPosition(t *testing.T) {
 		var got model.ModelEvalQueueTask
 		require.NoError(t, db.GetDB().First(&got, tk.ID).Error)
 		assert.Equal(t, model.QueueTaskRunning, got.Status)
+		assert.True(t, got.StartedAt.Equal(tk.StartedAt))
 	}
 }
 
@@ -274,20 +276,110 @@ func TestModelEvalQueueClearRemovesOnlyQueued(t *testing.T) {
 	assert.Equal(t, int64(1), runningExists, "running 不应被删除")
 }
 
-// TestModelEvalQueueMarkDone 验证标记完成写入状态、eval_id 并脱敏错误。
-func TestModelEvalQueueMarkDone(t *testing.T) {
-	ctx := context.Background()
-	tk := insertQueuedTask(t, 980060, 1, 100, "qdone")
-	t.Cleanup(func() { cleanupQueueTasks(t, tk.ID) })
+func startEvalQueueTask(t *testing.T, channelID int, name string) model.ModelEvalQueueTask {
+	t.Helper()
+	tk := insertQueuedTask(t, channelID, 1, 100, name)
+	t.Cleanup(func() {
+		cleanupQueueTasks(t, tk.ID)
+		require.NoError(t, db.GetDB().Where("channel_id = ?", channelID).Delete(&model.ModelEval{}).Error)
+		require.NoError(t, db.GetDB().Where("channel_id = ?", channelID).Delete(&model.ModelEvalStats{}).Error)
+	})
+	tasks, err := ModelEvalQueuePopNext(context.Background(), 1)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	require.Equal(t, tk.ID, tasks[0].ID)
+	return tasks[0]
+}
 
-	require.NoError(t, ModelEvalQueueMarkDone(ctx, tk.ID, 12345, "Bearer sk-leak done"))
+func TestModelEvalQueueFail(t *testing.T) {
+	ctx := context.Background()
+	tk := startEvalQueueTask(t, 980060, "qdone")
+
+	require.NoError(t, ModelEvalQueueFail(ctx, tk, "Bearer sk-leak done"))
+	require.ErrorIs(t, ModelEvalQueueFail(ctx, tk, "late panic"), ErrEvalQueueLeaseLost)
 
 	var got model.ModelEvalQueueTask
 	require.NoError(t, db.GetDB().First(&got, tk.ID).Error)
 	assert.Equal(t, model.QueueTaskDone, got.Status)
-	assert.Equal(t, int64(12345), got.EvalID)
+	assert.Zero(t, got.EvalID)
 	assert.Contains(t, got.Error, "[REDACTED]")
 	assert.NotContains(t, got.Error, "sk-leak")
+}
+
+func TestModelEvalQueueCompleteRollsBackAndRetries(t *testing.T) {
+	task := startEvalQueueTask(t, 980061, "qrollback")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	updates := db.GetDB().Callback().Update()
+	const callback = "test_fail_eval_queue_completion"
+	require.NoError(t, updates.Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Context == ctx && tx.Statement.Schema != nil && tx.Statement.Schema.Table == "model_eval_queue_tasks" {
+			tx.Error = errInjectedDBFailure
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, updates.Remove(callback)) })
+
+	record := newEvalRecord(task.ChannelID, task.ModelName, model.ModelEvalOK, "saved")
+	require.ErrorIs(t, ModelEvalQueueComplete(ctx, task, record), errInjectedDBFailure)
+	require.Zero(t, record.ID)
+	var got model.ModelEvalQueueTask
+	require.NoError(t, db.GetDB().First(&got, task.ID).Error)
+	require.Equal(t, model.QueueTaskRunning, got.Status)
+	require.Zero(t, got.EvalID)
+	var count int64
+	for _, table := range []any{&model.ModelEval{}, &model.ModelEvalStats{}} {
+		require.NoError(t, db.GetDB().Model(table).Where("channel_id = ?", task.ChannelID).Count(&count).Error)
+		require.Zero(t, count)
+	}
+
+	retryCtx := context.Background()
+	require.NoError(t, ModelEvalQueueComplete(retryCtx, task, record))
+	require.NotZero(t, record.ID)
+	duplicate := newEvalRecord(task.ChannelID, task.ModelName, model.ModelEvalOK, "duplicate")
+	require.ErrorIs(t, ModelEvalQueueComplete(retryCtx, task, duplicate), ErrEvalQueueLeaseLost)
+	require.ErrorIs(t, ModelEvalQueueFail(retryCtx, task, "late panic"), ErrEvalQueueLeaseLost)
+	require.NoError(t, db.GetDB().First(&got, task.ID).Error)
+	assert.Equal(t, model.QueueTaskDone, got.Status)
+	assert.Equal(t, record.ID, got.EvalID)
+	assert.Empty(t, got.Error)
+	assert.False(t, got.CompletedAt.IsZero())
+	require.NoError(t, db.GetDB().Model(&model.ModelEval{}).Where("channel_id = ?", task.ChannelID).Count(&count).Error)
+	assert.Equal(t, int64(1), count)
+	var stats model.ModelEvalStats
+	require.NoError(t, db.GetDB().Where("channel_id = ?", task.ChannelID).First(&stats).Error)
+	assert.Equal(t, int64(1), stats.TotalCount)
+	assert.Equal(t, int64(1), stats.SuccessCount)
+}
+
+func TestModelEvalQueueCompleteRequiresCurrentLease(t *testing.T) {
+	ctx := context.Background()
+	old := startEvalQueueTask(t, 980062, "qlease")
+	old.StartedAt = old.StartedAt.Add(-2 * evalQueueRunningLease)
+	require.NoError(t, db.GetDB().Model(&old).Update("started_at", old.StartedAt).Error)
+	require.NoError(t, ModelEvalQueueResetRunning(ctx))
+	tasks, err := ModelEvalQueuePopNext(ctx, 1)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	require.Equal(t, old.ID, tasks[0].ID)
+
+	record := newEvalRecord(old.ChannelID, old.ModelName, model.ModelEvalError, "")
+	record.Error = "Bearer sk-leak"
+	require.ErrorIs(t, ModelEvalQueueComplete(ctx, old, record), ErrEvalQueueLeaseLost)
+	require.ErrorIs(t, ModelEvalQueueFail(ctx, old, "late panic"), ErrEvalQueueLeaseLost)
+	require.NoError(t, ModelEvalQueueRequeueRunning(ctx, map[int64]time.Time{old.ID: old.StartedAt}))
+	require.NoError(t, ModelEvalQueueComplete(ctx, tasks[0], record))
+	var got model.ModelEvalQueueTask
+	require.NoError(t, db.GetDB().First(&got, old.ID).Error)
+	require.Equal(t, model.QueueTaskDone, got.Status)
+	require.Equal(t, record.ID, got.EvalID)
+	assert.Contains(t, got.Error, "[REDACTED]")
+	history, err := ModelEvalGet(ctx, got.EvalID)
+	require.NoError(t, err)
+	assert.Equal(t, history.Error, got.Error)
+	var stats model.ModelEvalStats
+	require.NoError(t, db.GetDB().Where("channel_id = ?", old.ChannelID).First(&stats).Error)
+	assert.Equal(t, int64(1), stats.TotalCount)
+	assert.Zero(t, stats.SuccessCount)
 }
 
 // TestModelEvalQueueResetRunning 验证启动恢复把遗留 running 重置回 queued。
@@ -314,7 +406,7 @@ func TestModelEvalQueueRestartResetRecyclesUnexpiredLease(t *testing.T) {
 	done := insertQueuedTask(t, 980091, 2, 200, "qrestart-done")
 	t.Cleanup(func() { cleanupQueueTasks(t, running.ID, done.ID) })
 
-	started := time.Now().Add(-time.Minute)
+	started := time.Now().UTC().Add(-time.Minute).Truncate(time.Millisecond)
 	require.NoError(t, db.GetDB().Model(&model.ModelEvalQueueTask{}).Where("id = ?", running.ID).Updates(map[string]interface{}{
 		"status":     model.QueueTaskRunning,
 		"started_at": started,
@@ -357,7 +449,7 @@ func TestModelEvalQueueRequeueRunningSkipsCompleted(t *testing.T) {
 	other := insertQueuedTask(t, 980094, 3, 300, "qrequeue-other")
 	t.Cleanup(func() { cleanupQueueTasks(t, running.ID, done.ID, other.ID) })
 
-	started := time.Now().Add(-time.Minute)
+	started := time.Now().UTC().Add(-time.Minute).Truncate(time.Millisecond)
 	require.NoError(t, db.GetDB().Model(&model.ModelEvalQueueTask{}).Where("id = ?", running.ID).Updates(map[string]interface{}{
 		"status":     model.QueueTaskRunning,
 		"started_at": started,
@@ -371,9 +463,12 @@ func TestModelEvalQueueRequeueRunningSkipsCompleted(t *testing.T) {
 		"status":     model.QueueTaskRunning,
 		"started_at": started,
 	}).Error)
+	var storedRunning model.ModelEvalQueueTask
+	require.NoError(t, db.GetDB().First(&storedRunning, running.ID).Error)
+	started = storedRunning.StartedAt
 
 	require.NoError(t, ModelEvalQueueRequeueRunning(ctx, nil))
-	require.NoError(t, ModelEvalQueueRequeueRunning(ctx, []int64{running.ID, done.ID}))
+	require.NoError(t, ModelEvalQueueRequeueRunning(ctx, map[int64]time.Time{running.ID: started, done.ID: started}))
 
 	var gotRun, gotDone, gotOther model.ModelEvalQueueTask
 	require.NoError(t, db.GetDB().First(&gotRun, running.ID).Error)

@@ -2,6 +2,7 @@ package op
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/kingsunb/NovaVeil/internal/db"
@@ -45,6 +46,151 @@ func TestGroupReplaceItemsByNameCreatesGroup(t *testing.T) {
 	}
 	assert.Equal(t, 1, prios[cmA[0]], "position=0 应得最小 priority（路由优先选）")
 	assert.Equal(t, 2, prios[cmB[0]], "position=1 应得次小 priority")
+}
+
+func TestGroupManualSelectionIsAtomic(t *testing.T) {
+	ctx := context.Background()
+	target := createRefTestGroup(t, "manual-target", nil)
+	t.Cleanup(func() { cleanupGroup(t, target.ID) })
+	_, ids := createChannelForEval(t, "manual-choice", "model-a", "model-b")
+	group := model.Group{Name: "manual-choice", Mode: model.GroupModeManual, Items: []model.GroupItem{
+		{ChannelModelID: ids[0], Priority: 1}, {RefGroupName: target.Name, Priority: 2},
+	}}
+	require.NoError(t, GroupCreateWithActiveItem(&group, &model.GroupItemTarget{RefGroupName: target.Name}, ctx))
+	t.Cleanup(func() { cleanupGroup(t, group.ID) })
+	require.Positive(t, group.ActiveItemID)
+	require.Equal(t, group.Items[1].ID, group.ActiveItemID)
+
+	req := &model.GroupUpdateRequest{
+		ID:            group.ID,
+		ItemsToDelete: []int{group.Items[0].ID, group.Items[1].ID},
+		ItemsToAdd:    []model.GroupItemAddRequest{{ChannelModelID: ids[1]}},
+		ActiveItem:    &model.GroupItemTarget{ChannelModelID: ids[0]},
+	}
+	_, err := GroupUpdate(req, ctx)
+	require.ErrorIs(t, err, ErrGroupActiveItemInvalid)
+	var stored model.Group
+	require.NoError(t, db.GetDB().Preload("Items").First(&stored, group.ID).Error)
+	require.Len(t, stored.Items, 2)
+	require.Equal(t, group.ActiveItemID, stored.ActiveItemID)
+	require.Len(t, mustGroupByName(t, group.Name).Items, 2)
+	req.ActiveItem = nil
+	saved, err := GroupUpdate(req, ctx)
+	require.NoError(t, err)
+	require.Len(t, saved.Items, 1)
+	require.Positive(t, saved.ActiveItemID)
+	require.Equal(t, saved.Items[0].ID, saved.ActiveItemID)
+	require.Equal(t, ids[1], saved.Items[0].ChannelModelID)
+}
+
+func TestEmptyManualGroupSelectsFirstRankedModel(t *testing.T) {
+	ctx := t.Context()
+	ch, ids := createChannelForEval(t, "manual-empty", "a", "b")
+	g := model.Group{Name: "manual-empty", Mode: model.GroupModeManual}
+	require.NoError(t, GroupCreate(&g, ctx))
+	t.Cleanup(func() { cleanupGroup(t, g.ID) })
+	require.Zero(t, g.ActiveItemID)
+
+	saved, _, created, err := GroupReplaceItemsByName(ctx, g.Name, []model.ModelEvalRankSummary{
+		{ChannelModelID: ids[0], ChannelID: ch.ID, ModelName: "a", Outcome: model.ModelEvalOK, Position: 2},
+		{ChannelModelID: ids[1], ChannelID: ch.ID, ModelName: "b", Outcome: model.ModelEvalOK, Position: 1},
+	})
+	require.NoError(t, err)
+	require.False(t, created)
+	require.Len(t, saved.Items, 2)
+	require.Equal(t, ids[1], saved.Items[0].ChannelModelID)
+	require.Positive(t, saved.ActiveItemID)
+	require.Equal(t, saved.Items[0].ID, saved.ActiveItemID)
+	require.Equal(t, saved.ActiveItemID, mustGroupByName(t, g.Name).ActiveItemID)
+	var stored model.Group
+	require.NoError(t, db.GetDB().First(&stored, g.ID).Error)
+	require.Equal(t, saved.ActiveItemID, stored.ActiveItemID)
+}
+
+func TestManualGroupWaitsForExplicitSelection(t *testing.T) {
+	ctx := context.Background()
+	ch, ids := createChannelForEval(t, "manual-no-selection", "a", "b")
+	g := model.Group{Name: "manual-no-selection", Mode: model.GroupModeManual, Items: []model.GroupItem{
+		{ChannelModelID: ids[0]}, {ChannelModelID: ids[1]},
+	}}
+	require.NoError(t, GroupCreate(&g, ctx))
+	t.Cleanup(func() { cleanupGroup(t, g.ID) })
+	_, err := GroupActiveItemUpdate(g.ID, &model.GroupActiveItemUpdateRequest{}, ctx)
+	require.NoError(t, err)
+	req := &model.GroupUpdateRequest{ID: g.ID, Mode: &g.Mode, RelayConfig: &g.RelayConfig}
+	saved, err := GroupUpdate(req, ctx)
+	require.NoError(t, err)
+	require.Zero(t, saved.ActiveItemID)
+	replaced, _, _, err := GroupReplaceItemsByName(ctx, g.Name, []model.ModelEvalRankSummary{
+		{ChannelModelID: ids[1], ChannelID: ch.ID, ModelName: "b", Outcome: model.ModelEvalOK},
+	})
+	require.NoError(t, err)
+	require.Zero(t, replaced.ActiveItemID)
+	req.ActiveItem = &model.GroupItemTarget{ChannelModelID: ids[1]}
+	saved, err = GroupUpdate(req, ctx)
+	require.NoError(t, err)
+	require.Positive(t, saved.ActiveItemID)
+	require.Equal(t, saved.Items[0].ID, saved.ActiveItemID)
+}
+
+func TestGroupSnapshotBeyondSQLiteParameterLimit(t *testing.T) {
+	if db.GetDB().Dialector.Name() != "sqlite" {
+		t.Skip("仅覆盖 SQLite 单条语句参数上限")
+	}
+	tx := db.GetDB().Begin()
+	require.NoError(t, tx.Error)
+	t.Cleanup(func() { require.NoError(t, tx.Rollback().Error) })
+	const sqliteParameterLimit = 32766
+	groups := make([]model.Group, sqliteParameterLimit+1)
+	for i := range groups {
+		groups[i].Name = fmt.Sprintf("snapshot-many-%d", i)
+	}
+	require.NoError(t, tx.Select("Name").CreateInBatches(&groups, batchSize).Error)
+	last := groups[len(groups)-1]
+	item := model.GroupItem{GroupID: last.ID, RefGroupName: groups[0].Name}
+	require.NoError(t, tx.Create(&item).Error)
+	snapshot, err := readGroupSnapshot(tx)
+	require.NoError(t, err)
+	for _, group := range snapshot {
+		if group.ID == last.ID {
+			require.Equal(t, []model.GroupItem{item}, group.Items)
+			return
+		}
+	}
+	t.Fatal("快照缺少最后一个分组")
+}
+
+func TestGroupRankRebuildRemapsSelection(t *testing.T) {
+	ctx := context.Background()
+	ch, ids := createChannelForEval(t, "rank-remap", "a", "b")
+	group := model.Group{Name: "rank-remap", Mode: model.GroupModeManual, Items: []model.GroupItem{
+		{ChannelModelID: ids[0], Priority: 1}, {ChannelModelID: ids[1], Priority: 2},
+	}}
+	require.NoError(t, GroupCreate(&group, ctx))
+	t.Cleanup(func() { cleanupGroup(t, group.ID) })
+	config := group.RelayConfig
+	config.EmergencyItemID = group.Items[1].ID
+	_, err := GroupUpdate(&model.GroupUpdateRequest{ID: group.ID, RelayConfig: &config}, ctx)
+	require.NoError(t, err)
+	ranks := []model.ModelEvalRankSummary{
+		{ChannelModelID: ids[1], ChannelID: ch.ID, ModelName: "b", Outcome: model.ModelEvalOK, Position: 1},
+		{ChannelModelID: ids[0], ChannelID: ch.ID, ModelName: "a", Outcome: model.ModelEvalOK, Position: 2},
+	}
+	saved, _, _, err := GroupReplaceItemsByName(ctx, group.Name, ranks)
+	require.NoError(t, err)
+	require.Equal(t, saved.Items[1].ID, saved.ActiveItemID)
+	require.Equal(t, saved.Items[0].ID, saved.RelayConfig.EmergencyItemID)
+	saved, _, _, err = GroupReplaceItemsByName(ctx, group.Name, ranks[1:])
+	require.NoError(t, err)
+	require.Zero(t, saved.RelayConfig.EmergencyItemID)
+	saved, _, _, err = GroupReplaceItemsByName(ctx, group.Name, ranks[:1])
+	require.NoError(t, err)
+	require.Equal(t, saved.Items[0].ID, saved.ActiveItemID)
+	require.Equal(t, model.GroupModeManual, saved.Mode)
+	var stored model.Group
+	require.NoError(t, db.GetDB().First(&stored, group.ID).Error)
+	require.Equal(t, saved.ActiveItemID, stored.ActiveItemID)
+	require.Zero(t, stored.RelayConfig.EmergencyItemID)
 }
 
 // TestGroupReplaceItemsByNameReplacesExisting 验证已存在分组被整体替换成员。

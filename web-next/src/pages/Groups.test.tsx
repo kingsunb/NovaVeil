@@ -85,6 +85,53 @@ describe("GroupEditor relay_config 默认值契约", () => {
     );
   }
 
+  it("取消后旧保存完成会刷新列表并保留新草稿", async () => {
+    const user = userEvent.setup();
+    let finishSave!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { finishSave = resolve; });
+    const fetchGroups = vi.fn(() => Promise.resolve(jsonOk([sampleGroup])));
+    const save = vi.fn(() => pending);
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.includes("/group/list")) return fetchGroups();
+      if (url.includes("/channel/list")) return Promise.resolve(jsonOk([sampleChannel]));
+      if (url.includes("/group/update")) return save();
+      return Promise.resolve(jsonOk(null));
+    }));
+    render(<GroupsPage />, { wrapper: Wrapper });
+    await user.click(await screen.findByRole("button", { name: "编辑" }));
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(save).toHaveBeenCalledOnce());
+    await user.click(screen.getByRole("button", { name: "取消" }));
+    await user.click(screen.getByRole("button", { name: "新建分组" }));
+    await user.type(screen.getByLabelText(/^名称/), "new-draft");
+    const previousReads = fetchGroups.mock.calls.length;
+    await act(async () => { finishSave(jsonOk(sampleGroup)); });
+    await waitFor(() => expect(fetchGroups.mock.calls.length).toBeGreaterThan(previousReads));
+    expect(screen.getByLabelText(/^名称/)).toHaveValue("new-draft");
+    expect(screen.getByRole("button", { name: "保存" })).toBeEnabled();
+  });
+
+  it("编辑未选中成员的手动分组时等待管理员指定", async () => {
+    const user = userEvent.setup();
+    setupGroupFetch([{ ...sampleGroup, mode: "manual", active_item_id: 0 }]);
+    render(<GroupsPage />, { wrapper: Wrapper });
+    await screen.findByText(sampleGroup.name);
+    await user.click(screen.getByRole("button", { name: /编辑/ }));
+    const radios = await screen.findAllByLabelText(/设为当前成员/);
+    expect(radios).toHaveLength(2);
+    for (const radio of radios) expect(radio).not.toBeChecked();
+    await user.click(radios[1]);
+    await user.click(screen.getByRole("button", { name: /^保存$/ }));
+    await waitFor(() => {
+      const call = vi.mocked(fetch).mock.calls.find(([url]) => String(url).includes("/group/update"));
+      expect(call).toBeDefined();
+      expect(JSON.parse(String(call?.[1]?.body)).active_item).toEqual({
+        channel_model_id: 101,
+        ref_group_name: "",
+      });
+    });
+  });
+
   it("新建分组：表单默认值取 DEFAULT_GROUP_RELAY_CONFIG（粘合开、轮次 600），不是 false/60", async () => {
     const user = userEvent.setup();
     setupGroupFetch([]);
@@ -176,6 +223,7 @@ describe.each(["新建", "编辑"])("%s分组的重试间隔", (action) => {
     await waitFor(() => {
       expect(savedConfigs).toHaveLength(1);
       expect(savedConfigs[0].member_retry_interval_seconds).toBe(seconds);
+      expect(savedConfigs[0].member_stream_idle_timeout_seconds).toBe(action === "新建" ? 120 : 0);
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     });
     await user.click(screen.getByRole("button", { name: /编辑/ }));
@@ -292,14 +340,15 @@ describe("手动模式当前成员：新增成员即可指定，保存才生效"
     ],
   };
 
-  it("选中未保存的新成员为「当前」→ 单选可用且选中；保存后才调 setActive，用解析出的新 id", async () => {
+  it.each([false, true])("新成员与手动选择一起保存，移除全部旧成员 %s", async (replaceAll) => {
     const user = userEvent.setup();
     const calls: Array<{ url: string; body?: any }> = [];
     // update 响应：新成员获得 id=2（priority 与提交一致）
     const updatedGroup = {
       ...manualGroup,
+      active_item_id: 2,
       items: [
-        { id: 1, group_id: 10, channel_model_id: 100, ref_group_name: "", priority: 1 },
+        ...(replaceAll ? [] : manualGroup.items),
         { id: 2, group_id: 10, channel_model_id: 101, ref_group_name: "", priority: 2 },
       ],
     };
@@ -325,6 +374,9 @@ describe("手动模式当前成员：新增成员即可指定，保存才生效"
     await user.click(screen.getByRole("button", { name: /编辑/ }));
     await waitFor(() => screen.getByRole("dialog"));
 
+    if (replaceAll) {
+      await user.click(screen.getByRole("button", { name: "移除" }));
+    }
     // 展开渠道并添加 gpt-4o-mini（cm 101）作为新成员
     await user.click(screen.getByRole("button", { name: "渠道 openai-prod" }));
     await user.click(screen.getByRole("button", { name: "添加 openai-prod gpt-4o-mini" }));
@@ -334,7 +386,7 @@ describe("手动模式当前成员：新增成员即可指定，保存才生效"
     expect(radioNew).not.toBeDisabled();
 
     // 选中新成员为当前，并出现「保存后生效」提示
-    await user.click(radioNew);
+    if (!replaceAll) await user.click(radioNew);
     expect(radioNew).toBeChecked();
     expect(screen.getByText(/保存后生效/)).toBeInTheDocument();
 
@@ -343,15 +395,15 @@ describe("手动模式当前成员：新增成员即可指定，保存才生效"
 
     await user.click(screen.getByRole("button", { name: /^保存$/ }));
 
-    // 核心断言③：保存后 setActive 用新成员解析出的 id=2（既不是 0，也不是旧的 1）
     await waitFor(() => {
-      const activeCall = calls.find((c) => c.url.includes("/group/active/"));
-      expect(activeCall).toBeTruthy();
-      expect((activeCall!.body as any).item_id).toBe(2);
+      const update = calls.find((c) => c.url.includes("/group/update"));
+      expect(update?.body.active_item).toEqual({ channel_model_id: 101, ref_group_name: "" });
+      expect(update?.body.items_to_delete).toEqual(replaceAll ? [1] : []);
     });
+    expect(calls.some((c) => c.url.includes("/group/active/"))).toBe(false);
   });
 
-  it("新建 manual 分组：选中第二个未保存成员为「当前」→ 创建后 setActive 用对应 id（非默认第一个）", async () => {
+  it("新建手动分组时在创建请求内指定第二个成员", async () => {
     const user = userEvent.setup();
     const calls: Array<{ url: string; body?: any }> = [];
     // create 响应：两个成员按 priority 获得 id=11 / 12
@@ -359,7 +411,7 @@ describe("手动模式当前成员：新增成员即可指定，保存才生效"
       id: 30,
       name: "new-manual",
       mode: "manual",
-      active_item_id: 0,
+      active_item_id: 12,
       relay_config: { ...sampleGroup.relay_config },
       items: [
         { id: 11, group_id: 30, channel_model_id: 100, ref_group_name: "", priority: 1 },
@@ -400,12 +452,11 @@ describe("手动模式当前成员：新增成员即可指定，保存才生效"
 
     await user.click(screen.getByRole("button", { name: /^保存$/ }));
 
-    // 创建后 setActive 用第二个成员的 id=12，而非默认的第一个 id=11
     await waitFor(() => {
-      const activeCall = calls.find((c) => c.url.includes("/group/active/"));
-      expect(activeCall).toBeTruthy();
-      expect((activeCall!.body as any).item_id).toBe(12);
+      const create = calls.find((c) => c.url.includes("/group/create"));
+      expect(create?.body.active_item).toEqual({ channel_model_id: 101, ref_group_name: "" });
     });
+    expect(calls.some((c) => c.url.includes("/group/active/"))).toBe(false);
   });
 });
 

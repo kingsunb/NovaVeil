@@ -33,6 +33,35 @@ func newModelsTestServer(t *testing.T, status int, body string) *httptest.Server
 	return httptest.NewServer(mux)
 }
 
+func TestModelListUsesPrimaryKey(t *testing.T) {
+	for _, provider := range []model.ChannelProvider{model.ChannelProviderOpenAI, model.ChannelProviderAnthropic} {
+		t.Run(string(provider), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				header, want := "Authorization", "Bearer first"
+				if provider == model.ChannelProviderAnthropic {
+					header, want = "X-Api-Key", "first"
+				}
+				if r.Header.Get(header) != want {
+					http.Error(w, "wrong key", http.StatusUnauthorized)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":[{"id":"model-a"}],"has_more":false}`))
+			}))
+			t.Cleanup(srv.Close)
+			channel := model.Channel{Type: provider, BaseURL: srv.URL, Key: "legacy", Keys: []model.ChannelKey{{Key: "first"}, {Key: "second"}}}
+			fetch := fetchOpenAIModels
+			if provider == model.ChannelProviderAnthropic {
+				fetch = fetchAnthropicModels
+			}
+			models, err := fetch(srv.Client(), context.Background(), channel)
+			if err != nil || len(models) != 1 || models[0] != "model-a" {
+				t.Fatalf("拉取模型失败: %v, %v", models, err)
+			}
+		})
+	}
+}
+
 // TestFetchOpenAIModelsRejectsNon2xx 是 H-01 的核心回归: 上游返回 401/429 时, 错误响应体
 // (如 {"error":{...}}) 解码到 OpenAIModelList 会得到 Data: nil, 旧实现据此返回空切片且
 // nil error, SyncModelsTask 把它当成成功空同步并删除渠道全部 auto 模型, 级联清理分组与

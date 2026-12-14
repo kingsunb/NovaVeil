@@ -26,33 +26,37 @@ type ModelEvalPage struct {
 	PageSize int                      `json:"page_size"`
 }
 
+// ModelEvalCreate 保存历史与累计次数。
 func ModelEvalCreate(ctx context.Context, record *model.ModelEval) error {
+	return db.GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return createModelEval(tx, record)
+	})
+}
+
+func createModelEval(tx *gorm.DB, record *model.ModelEval) error {
 	if len(record.Content) > model.ModelEvalMaxContentBytes {
 		record.Content = truncateUTF8Bytes(record.Content, model.ModelEvalMaxContentBytes)
 		record.ContentTruncated = true
 	}
 	record.Error = truncateUTF8Bytes(redactSensitiveText(record.Error), 4096)
-	// 历史与累计次数同事务写入；裁剪历史或清空失败记录不回退累计次数。
-	return db.GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Create(record).Error; err != nil {
-			return err
-		}
-		stats := model.ModelEvalStats{
-			ChannelID:  record.ChannelID,
-			ModelName:  record.ModelName,
-			TotalCount: 1,
-		}
-		if record.Outcome == model.ModelEvalOK {
-			stats.SuccessCount = 1
-		}
-		return tx.Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "channel_id"}, {Name: "model_name"}},
-			DoUpdates: clause.Assignments(map[string]interface{}{
-				"total_count":   gorm.Expr("? + ?", clause.Column{Table: clause.CurrentTable, Name: "total_count"}, 1),
-				"success_count": gorm.Expr("? + ?", clause.Column{Table: clause.CurrentTable, Name: "success_count"}, stats.SuccessCount),
-			}),
-		}).Create(&stats).Error
-	})
+	if err := tx.Create(record).Error; err != nil {
+		return err
+	}
+	stats := model.ModelEvalStats{
+		ChannelID:  record.ChannelID,
+		ModelName:  record.ModelName,
+		TotalCount: 1,
+	}
+	if record.Outcome == model.ModelEvalOK {
+		stats.SuccessCount = 1
+	}
+	return tx.Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "channel_id"}, {Name: "model_name"}},
+		DoUpdates: clause.Assignments(map[string]interface{}{
+			"total_count":   gorm.Expr("? + ?", clause.Column{Table: clause.CurrentTable, Name: "total_count"}, 1),
+			"success_count": gorm.Expr("? + ?", clause.Column{Table: clause.CurrentTable, Name: "success_count"}, stats.SuccessCount),
+		}),
+	}).Create(&stats).Error
 }
 
 func ModelEvalStatsList(ctx context.Context) ([]model.ModelEvalStats, error) {

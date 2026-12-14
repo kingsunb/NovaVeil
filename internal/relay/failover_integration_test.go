@@ -144,6 +144,9 @@ func newIntegrationEngine(format llm.APIFormat) (*gin.Engine, string) {
 	case llm.APIFormatAnthropicMessage:
 		engine.POST("/v1/messages", Forward(format))
 		return engine, "/v1/messages"
+	case llm.APIFormatOpenAIResponse:
+		engine.POST("/v1/responses", Forward(format))
+		return engine, "/v1/responses"
 	default:
 		engine.POST("/v1/chat/completions", Forward(format))
 		return engine, "/v1/chat/completions"
@@ -580,6 +583,35 @@ func TestMidStreamUpstreamDisconnectSilentTruncation(t *testing.T) {
 	}
 }
 
+func TestForwardResponsesCompletedSnapshotOnly(t *testing.T) {
+	setupFailoverTest(t)
+	var hits atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeUpstreamSSE(t, w, "response.completed", `{"type":"response.completed","response":{"id":"resp_final","status":"completed","model":"snapshot-model","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"final answer"}]}],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}`)
+	}))
+	defer upstream.Close()
+	ch := createIntegrationChannel(t, "snapshot", model.ChannelProviderOpenAIResponses, upstream.URL, "snapshot-model")
+	config := hardeningGroupConfig()
+	config.MaxRequestRounds = 1
+	group := createIntegrationGroup(t, "snapshot", config, integrationLeafItem(t, ch, "snapshot-model"))
+	engine, path := newIntegrationEngine(llm.APIFormatOpenAIResponse)
+	body := fmt.Sprintf(`{"model":%q,"input":"hi","stream":true}`, group.Name)
+	id := nextRequestID()
+	recorder := postRelayJSON(t, engine, path, body, "", nil)
+	frames := parseSSEFrames(t, recorder.Body.Bytes())
+	if recorder.Code != http.StatusOK || hits.Load() != 1 || len(frames) != 1 ||
+		gjson.Get(frames[0].data, "response.output.0.content.0.text").String() != "final answer" {
+		t.Fatalf("应直接交付唯一完成帧，得到 %d，调用 %d 次，正文 %s", recorder.Code, hits.Load(), recorder.Body.String())
+	}
+	state := requestStateOf(t, id)
+	if state.Status != StatusSuccess || state.Usage.CompletionTokens != 2 ||
+		gjson.Get(ResponseBody(id), "output.0.content.0.text").String() != "final answer" {
+		t.Fatalf("应保留终帧输出和用量，得到 %s，%+v，%s", state.Status, state.Usage, ResponseBody(id))
+	}
+}
+
 // TestStreamFinishWithoutDoneSentinelDelivered 验证缺 [DONE] 哨兵的完整流:
 // 上游发出内容块与 finish_reason=stop 终止块后直接干净关闭连接(不发 [DONE], 如 MiniMax),
 // 终止块已声明生成完整结束, 不按提前关闭判失败: 客户端收到合成 [DONE] 规范收尾, 请求按成功定稿。
@@ -620,8 +652,8 @@ func TestStreamFinishWithoutDoneSentinelDelivered(t *testing.T) {
 		t.Fatalf("客户端应收到完整内容, 实际: %s", recorder.Body.String())
 	}
 	frames := parseSSEFrames(t, recorder.Body.Bytes())
-	if len(frames) == 0 || frames[len(frames)-1].data != "[DONE]" {
-		t.Fatalf("缺哨兵的完整流应由合成 [DONE] 规范收尾, 实际末帧: %+v", frames[max(len(frames)-1, 0)])
+	if len(frames) != 4 || frames[3].data != "[DONE]" || gjson.Get(frames[2].data, "choices.0.finish_reason").String() != "stop" {
+		t.Fatalf("缺哨兵时应保留原结束原因并只补 [DONE]，得到 %+v", frames)
 	}
 	if got := hits.Load(); got != 1 {
 		t.Fatalf("上游应恰好承载一次, 实际 %d 次", got)
@@ -635,7 +667,7 @@ func TestStreamFinishWithoutDoneSentinelDelivered(t *testing.T) {
 // TestAnthropicFinishWithoutMessageStopDelivered 验证 Anthropic 协议缺 message_stop 哨兵的完整流:
 // 上游发出内容块与 message_delta(stop_reason=end_turn) 后直接干净关闭连接(不发 message_stop,
 // 部分 Anthropic 兼容第三方代理如此), message_delta 已声明生成完整结束, 不按提前关闭判失败:
-// 客户端收到合成的 message_delta + message_stop 规范收尾, 请求按成功定稿。
+// 客户端只收到补发的 message_stop。
 // 修复前该场景被误判为 errStreamEarlyClose 静默截断, opencode/Codex 等客户端按「流缺终止事件
 // 即断开」无限重试, 表现为用户感知的"断流"。
 func TestAnthropicFinishWithoutMessageStopDelivered(t *testing.T) {
@@ -678,8 +710,8 @@ func TestAnthropicFinishWithoutMessageStopDelivered(t *testing.T) {
 	}
 	frames := parseSSEFrames(t, recorder.Body.Bytes())
 	// 末帧应为合成的 message_stop, 而非静默截断(无终止帧)。
-	if len(frames) == 0 {
-		t.Fatal("应收到流式帧, 实际为空")
+	if len(frames) != 6 || gjson.Get(frames[4].data, "usage.output_tokens").Int() != 2 {
+		t.Fatalf("仅补 message_stop，保留真实输出用量，得到 %+v", frames)
 	}
 	lastFrame := frames[len(frames)-1]
 	if lastFrame.frameType() != "message_stop" {
@@ -1082,5 +1114,102 @@ func TestTerminalEventClosesStreamWithoutUpstreamClose(t *testing.T) {
 	case <-upstreamClosed:
 	default:
 		// 上游 handler 尚在 sleep 属预期; 不影响断言。
+	}
+}
+
+func TestThinkingLevelAutoUsesSelectedChannelModelEffort(t *testing.T) {
+	cases := []struct {
+		name   string
+		format llm.APIFormat
+		body   func(string) string
+	}{
+		{
+			name:   "Chat 透传",
+			format: llm.APIFormatOpenAIChatCompletion,
+			body: func(group string) string {
+				return fmt.Sprintf(`{"model":%q,"reasoning_effort":"minimal","messages":[{"role":"user","content":"hi"}],"stream":false}`, group)
+			},
+		},
+		{
+			name:   "Anthropic 转换为 Chat",
+			format: llm.APIFormatAnthropicMessage,
+			body: func(group string) string {
+				return fmt.Sprintf(`{"model":%q,"max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":false}`, group)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setupFailoverTest(t)
+
+			selectedModelName := integrationUniqueName("it-auto-effort-selected")
+			otherModelName := integrationUniqueName("it-auto-effort-other")
+			requestBodies := make(chan []byte, 1)
+			var upstreamHits atomic.Int64
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("读取上游请求失败: %v", err)
+					return
+				}
+				upstreamHits.Add(1)
+				select {
+				case requestBodies <- body:
+				default:
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(chatCompletionBody("chatcmpl-auto-effort", "ok", 1, 1))
+			}))
+			defer upstream.Close()
+
+			channel := model.Channel{
+				Name:    integrationUniqueName("it-auto-effort-channel"),
+				Type:    model.ChannelProviderOpenAI,
+				Enabled: true,
+				BaseURL: upstream.URL,
+				Key:     "integration-key",
+				ModelLimits: map[string]model.ChannelModelLimit{
+					selectedModelName: {ThinkingLevel: "auto"},
+				},
+				Models: []model.ChannelModel{
+					{Name: otherModelName, Source: model.ChannelModelSourceManual, MaxReasoningEffort: "low"},
+					{Name: selectedModelName, Source: model.ChannelModelSourceManual, MaxReasoningEffort: "xhigh"},
+				},
+			}
+			if err := op.ChannelCreate(&channel, context.Background()); err != nil {
+				t.Fatalf("创建测试渠道失败: %v", err)
+			}
+			core, err := op.ChannelGetCore(channel.ID)
+			if err != nil {
+				t.Fatalf("读取渠道核心缓存失败: %v", err)
+			}
+			if len(core.Models) != 0 {
+				t.Fatalf("渠道核心缓存不应加载模型关联, 实际含 %d 个模型", len(core.Models))
+			}
+
+			group := createIntegrationGroup(t, "it-auto-effort-group", refSkipConfig(), integrationLeafItem(t, channel, selectedModelName))
+			engine, path := newIntegrationEngine(tc.format)
+			recorder := postRelayJSON(t, engine, path, tc.body(group.Name), "", nil)
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("真实转发应成功, 实际 %d: %s", recorder.Code, recorder.Body.String())
+			}
+
+			var upstreamBody []byte
+			select {
+			case upstreamBody = <-requestBodies:
+			case <-time.After(5 * time.Second):
+				t.Fatal("转发未向上游发送请求")
+			}
+			if got := upstreamHits.Load(); got != 1 {
+				t.Fatalf("上游应仅收到一次请求, 实际 %d", got)
+			}
+			if got := gjson.GetBytes(upstreamBody, "model").String(); got != selectedModelName {
+				t.Fatalf("上游模型应为选中的渠道模型 %q, 实际 %q", selectedModelName, got)
+			}
+			if got := gjson.GetBytes(upstreamBody, "reasoning_effort").String(); got != "xhigh" {
+				t.Fatalf("auto 应使用选中模型声明的最大等级 xhigh, 实际 %q, 请求体 %s", got, upstreamBody)
+			}
+		})
 	}
 }

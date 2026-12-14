@@ -229,11 +229,16 @@ func buildOutbound(channel model.Channel, channelModel *model.ChannelModel, form
 	}
 }
 
+const (
+	minThinkingBudget    = 1024
+	thinkingOutputMargin = 1024
+)
+
 // thinkingBudgets 返回思考等级对应的 Anthropic thinking 预算。
 func thinkingBudgets(level string) (budget int, ok bool) {
 	switch strings.ToLower(strings.TrimSpace(level)) {
 	case "minimal":
-		return 1024, true
+		return minThinkingBudget, true
 	case "low":
 		return 2048, true
 	case "medium":
@@ -297,9 +302,7 @@ func effectiveContextWindow(channel model.Channel, channelModel *model.ChannelMo
 	return 0
 }
 
-// applyChannelModelLimits 将模型输出与思考配置按渠道协议写入上游请求体。
-// 经过出站转换后请求体始终是渠道协议的原生格式, 因此这里可以按渠道类型直接注入。
-// 限制按请求中的真实模型名从渠道的 model_limits 中读取, 未配置则保持上游默认行为。
+// 按实际出站协议写入模型限制。
 func applyChannelModelLimits(channel model.Channel, request *httpclient.Request) error {
 	modelName := gjson.GetBytes(request.Body, "model").String()
 	limit, _ := lookupModelLimit(channel.ModelLimits, modelName)
@@ -325,8 +328,8 @@ func applyChannelModelLimits(channel model.Channel, request *httpclient.Request)
 		level = maxReasoningEffortFor(channel, modelName)
 	}
 
-	switch channel.Type {
-	case model.ChannelProviderOpenAI:
+	switch llm.APIFormat(request.APIFormat) {
+	case llm.APIFormatOpenAIChatCompletion:
 		if maxOutput != nil && *maxOutput > 0 {
 			if err := set("max_tokens", *maxOutput); err != nil {
 				return err
@@ -348,7 +351,7 @@ func applyChannelModelLimits(channel model.Channel, request *httpclient.Request)
 				}
 			}
 		}
-	case model.ChannelProviderOpenAIResponses:
+	case llm.APIFormatOpenAIResponse:
 		if maxOutput != nil && *maxOutput > 0 {
 			if err := set("max_output_tokens", *maxOutput); err != nil {
 				return err
@@ -361,15 +364,30 @@ func applyChannelModelLimits(channel model.Channel, request *httpclient.Request)
 				}
 			}
 		}
-	case model.ChannelProviderAnthropic:
+	case llm.APIFormatAnthropicMessage:
 		budget, hasBudget := thinkingBudgets(level)
 		maxTokens := 0
 		if maxOutput != nil {
 			maxTokens = *maxOutput
 		}
+		if hasBudget && maxTokens <= 0 {
+			// 保留客户端的总输出上限。
+			if limit := gjson.GetBytes(body, "max_tokens"); limit.Exists() {
+				total := limit.Int()
+				if limit.Type != gjson.Number || total <= 0 || limit.Float() != float64(total) {
+					return fmt.Errorf("max_tokens 必须是正整数")
+				}
+				if total <= minThinkingBudget {
+					return nil
+				}
+				if total <= int64(budget) {
+					budget = max(minThinkingBudget, int(total)-thinkingOutputMargin)
+				}
+			}
+		}
 		// Anthropic 要求 max_tokens 大于思考预算, 配置过小时自动抬高避免上游直接拒绝。
 		if hasBudget && maxTokens > 0 && maxTokens <= budget {
-			maxTokens = budget + 1024
+			maxTokens = budget + thinkingOutputMargin
 		}
 		if maxTokens > 0 {
 			if err := set("max_tokens", maxTokens); err != nil {

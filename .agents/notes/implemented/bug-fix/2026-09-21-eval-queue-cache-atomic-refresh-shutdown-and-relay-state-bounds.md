@@ -16,7 +16,7 @@ Status: implemented
 
 ## 决定
 
-- **RELI-04**：PopNext 在事务内查完候选后，对 `RowsAffected != len(tasks)` 的 UPDATE 结果按未成功派发处理并返回空；调度器下一轮重试，绝不返回已由他人置 running 的任务。`ModelEvalQueueStop`/`ModelEvalQueueMoveUp` 也使用 `WHERE id = ? AND status = 'queued'` + `RowsAffected == 1` 判定，避免把并行派发的 running/已离队任务误置回 queued。
+- **RELI-04**：PopNext 在事务内查完候选后逐条条件更新，只返回实际由本实例从 queued 抢到 running 的任务。`ModelEvalQueueStop`/`ModelEvalQueueMoveUp` 也使用 `WHERE id = ? AND status = 'queued'` + `RowsAffected == 1` 判定，避免把并行派发的 running/已离队任务误置回 queued。
 - **RELI-05**：Enqueue 的 `MAX(position)` 读取、去重与 `Create` 移入同一个 `db.Transaction`，SQLite 写事务串行化；MySQL 在事务内加 `GET_LOCK('novaveil:model_eval_queue:enqueue',10)`，PostgreSQL 在事务内加 `pg_advisory_lock(0x4e5651455145)`，把多实例并发也串行化，position 不再由锁外 MAX 生成。
 - **RELI-06**：`internal/utils/cache` 引入 `generation`（一整套只读 shard 集合）+ 原子 `atomic.Pointer` 发布；`RefreshAll`/`Clear` 在 `refreshMu` 写锁下构造新一代再一次替换；`Set`/`Del` 持 `refreshMu` 读锁，避免写入落到刚被替换的退休旧代而悄然丢失。读者始终看某一代的完整视图。
 - **RELI-07**：新增 `internal/op/apikey_lastused.go`：单 writer goroutine，`apiKeyTouchPending` 去重 map、1024 有界队列、256 批量合并、2s 去抖；停用后丢弃新触碰，停写路径把已 pending 但与 channel 调度窗口竞态的事件也迁入最后一批 flush。`cmd/start.go` 在 shutdown 时调用 `APIKeyTouchLastUsedFlush`。

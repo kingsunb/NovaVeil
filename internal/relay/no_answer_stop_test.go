@@ -19,6 +19,7 @@ import (
 
 	"github.com/kingsunb/NovaVeil/internal/model"
 	"github.com/looplj/axonhub/llm"
+	"github.com/tidwall/gjson"
 )
 
 // TestAnalyzeChatStreamEventAnswerSplit 校验 chat 流事件的回答/推理信号拆分与 stop 终止标记:
@@ -34,6 +35,8 @@ func TestAnalyzeChatStreamEventAnswerSplit(t *testing.T) {
 		{"role 帧", `{"choices":[{"delta":{"role":"assistant"}}]}`, false, false, false},
 		{"推理增量", `{"choices":[{"delta":{"reasoning_content":"think"}}]}`, false, true, false},
 		{"文本增量", `{"choices":[{"delta":{"content":"hi"}}]}`, true, false, false},
+		{"文本块增量", `{"choices":[{"delta":{"content":[{"type":"text","text":"hi"}]}}]}`, true, false, false},
+		{"空文本块", `{"choices":[{"delta":{"content":[{"type":"text","text":""}]}}]}`, false, false, false},
 		{"工具调用", `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1"}]}}]}`, true, false, false},
 		{"stop 终止", `{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`, false, false, true},
 		{"length 终止", `{"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}`, false, false, false},
@@ -221,13 +224,23 @@ func TestForwardNonStreamNoAnswerStopFailoverToHealthyMember(t *testing.T) {
 // TestForwardStreamingReasoningWithAnswerDelivered 回归守卫:
 // 推理与最终回答齐全的轮次不受思考-only 拦截, 照常以正常终止帧交付。
 func TestForwardStreamingReasoningWithAnswerDelivered(t *testing.T) {
+	t.Run("字符串", func(t *testing.T) {
+		testStreamingReasoningWithAnswer(t, `"final answer"`)
+	})
+	t.Run("文本块", func(t *testing.T) {
+		testStreamingReasoningWithAnswer(t, `[{"type":"text","text":"final answer"}]`)
+	})
+}
+
+func testStreamingReasoningWithAnswer(t *testing.T, content string) {
+	t.Helper()
 	setupFailoverTest(t)
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		writeUpstreamSSE(t, w, "", `{"id":"c2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant"}}]}`)
 		writeUpstreamSSE(t, w, "", `{"id":"c2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"reasoning_content":"think"}}]}`)
-		writeUpstreamSSE(t, w, "", `{"id":"c2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"final answer"}}]}`)
+		writeUpstreamSSE(t, w, "", `{"id":"c2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":`+content+`}}]}`)
 		writeUpstreamSSE(t, w, "", `{"id":"c2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":30,"total_tokens":33}}`)
 		writeUpstreamSSE(t, w, "", "[DONE]")
 	}))
@@ -250,8 +263,12 @@ func TestForwardStreamingReasoningWithAnswerDelivered(t *testing.T) {
 			t.Fatalf("不应合成错误帧, 实际: %s", frame.data)
 		}
 	}
-	if !strings.Contains(recorder.Body.String(), `"finish_reason":"stop"`) {
-		t.Fatal("stop 终止帧应照常交付")
+	if !strings.Contains(recorder.Body.String(), content) || !strings.Contains(recorder.Body.String(), `"finish_reason":"stop"`) ||
+		!strings.Contains(recorder.Body.String(), "[DONE]") {
+		t.Fatalf("完整回答和结束帧均应交付，得到 %s", recorder.Body.String())
+	}
+	if got := gjson.Get(ResponseBody(expectedID), "choices.0.message.content").String(); got != "final answer" {
+		t.Fatalf("聚合正文缺少最终回答，得到 %q", got)
 	}
 	state := requestStateOf(t, expectedID)
 	if state.Status != StatusSuccess {

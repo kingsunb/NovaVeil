@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
 
 	"github.com/kingsunb/NovaVeil/internal/db"
 	"github.com/kingsunb/NovaVeil/internal/model"
@@ -52,6 +53,7 @@ func openSettingValue(key model.SettingKey, stored string) (string, error) {
 }
 
 var settingCache = cache.New[model.SettingKey, string](16)
+var settingWriteMu sync.Mutex
 
 func SettingList(ctx context.Context) ([]model.Setting, error) {
 	settings := make([]model.Setting, 0, settingCache.Len())
@@ -72,6 +74,11 @@ func SettingGetString(key model.SettingKey) (string, error) {
 	if key == model.SettingKeyAuthJWTSecret {
 		return "", fmt.Errorf("setting is managed internally and cannot be read")
 	}
+	if value, ok := settingCache.Get(key); ok {
+		return value, nil
+	}
+	settingWriteMu.Lock()
+	defer settingWriteMu.Unlock()
 	if value, ok := settingCache.Get(key); ok {
 		return value, nil
 	}
@@ -110,7 +117,7 @@ func loadSettingFromDB(key model.SettingKey) (string, error) {
 	if database == nil {
 		return "", errSettingNotFound
 	}
-	if err := database.Where("key = ?", key).First(&row).Error; err != nil {
+	if err := database.Where(map[string]any{"key": key}).First(&row).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return "", errSettingNotFound
 		}
@@ -124,6 +131,8 @@ func loadSettingFromDB(key model.SettingKey) (string, error) {
 }
 
 func SettingSetString(key model.SettingKey, value string) error {
+	settingWriteMu.Lock()
+	defer settingWriteMu.Unlock()
 	valueCache, ok := settingCache.Get(key)
 	if !ok {
 		return fmt.Errorf("设置项不存在")
@@ -142,11 +151,20 @@ func SettingSetString(key model.SettingKey, value string) error {
 	if result.RowsAffected == 0 {
 		return fmt.Errorf("保存设置失败: 设置项不存在")
 	}
-	settingCache.Set(key, value)
-	if key == model.SettingKeyChannelRandomHeaders {
-		refreshChannelRandomHeaderCache(value)
-	}
+	publishSetting(key, value)
 	return nil
+}
+
+func publishSetting(key model.SettingKey, value string) {
+	settingCache.Set(key, value)
+	switch key {
+	case model.SettingKeyChannelRandomHeaders:
+		refreshChannelRandomHeaderCache(value)
+	case model.SettingKeyClientStatMaxCount:
+		clientStatMu.Lock()
+		trimClientStatCacheLocked()
+		clientStatMu.Unlock()
+	}
 }
 
 func SettingGetInt(key model.SettingKey) (int, error) {
@@ -172,6 +190,8 @@ func SettingGetBool(key model.SettingKey) (bool, error) {
 }
 
 func SettingSetInt(key model.SettingKey, value int) error {
+	settingWriteMu.Lock()
+	defer settingWriteMu.Unlock()
 	valueCache, ok := settingCache.Get(key)
 	if !ok {
 		return fmt.Errorf("设置项不存在")
@@ -190,11 +210,13 @@ func SettingSetInt(key model.SettingKey, value int) error {
 	if result.RowsAffected == 0 {
 		return fmt.Errorf("保存设置失败: 设置项不存在")
 	}
-	settingCache.Set(key, strconv.Itoa(value))
+	publishSetting(key, strconv.Itoa(value))
 	return nil
 }
 
 func settingRefreshCache(ctx context.Context) error {
+	settingWriteMu.Lock()
+	defer settingWriteMu.Unlock()
 	jwtSecretMu.Lock()
 	defer jwtSecretMu.Unlock()
 
@@ -243,12 +265,8 @@ func settingRefreshCache(ctx context.Context) error {
 		if setting.Key == model.SettingKeyAuthJWTSecret {
 			authJWTSecretPublishLocked(plain)
 		} else {
-			settingCache.Set(setting.Key, plain)
+			publishSetting(setting.Key, plain)
 		}
-	}
-	// 初始化随机头规则解析缓存: 从当前设置值解析, 避免热路径首次请求冷加载。
-	if raw, ok := settingCache.Get(model.SettingKeyChannelRandomHeaders); ok {
-		refreshChannelRandomHeaderCache(raw)
 	}
 	return nil
 }

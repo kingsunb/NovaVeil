@@ -234,7 +234,7 @@ export function downloadText(
  * 导入完整数据库备份前的校验。
  * 后端 /setting/import 接受 DBDump（不是只有 KV 的设置对象），上限与后端
  * maxDBImportBodyBytes 对齐为 128 MiB；对象数量和表结构由后端再次校验。
- * 这里只做粗校验：顶层结构、版本号、关键表字段必须是数组，避免前端发起的非
+ * 这里只做粗校验：顶层结构、版本号、表字段必须是数组，避免前端发起的非
  * DBDump（手工 KV 平铺、误传 settings 列表等）被后端忽略但前端以为导入成功。
  */
 export function validateDBDumpImport(
@@ -265,6 +265,8 @@ export function validateDBDumpImport(
     "group_items",
     "api_keys",
     "settings",
+    "client_stats",
+    "usage_buckets",
   ];
   for (const key of arrayFields) {
     const value = (dump as unknown as Record<string, unknown>)[key];

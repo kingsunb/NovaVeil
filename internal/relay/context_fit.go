@@ -307,7 +307,6 @@ func (s *contextFitScan) scanGroup(group model.Group, refDepth int, visiting map
 			s.scanGroup(ref, refDepth+1, visiting)
 			if s.candidates > beforeCandidates && s.fitting == beforeFitting {
 				s.blockedRefs[item.ID] = true
-				clearSessionStickyByItem(group.ID, item.ID)
 			}
 			continue
 		}
@@ -336,6 +335,5 @@ func (s *contextFitScan) scanGroup(group model.Group, refDepth int, visiting map
 			continue
 		}
 		s.skipped[item.ID] = true
-		clearSessionStickyByItem(group.ID, item.ID)
 	}
 }

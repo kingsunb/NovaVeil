@@ -96,7 +96,7 @@ func (e *Engine) Apply(body string, sessionKey string, enabledRules map[string]b
 		trimmed := strings.TrimSpace(body)
 		// 裸数字仍按纯文本扫描, 保持 Apply("13800138000") 的既有用法。
 		if len(trimmed) > 0 && strings.ContainsAny(trimmed[:1], "{[\"") && json.Valid([]byte(body)) {
-			result.Masked = mapJSONStringValues(body, maskText)
+			result.Masked = mapMessageStrings(body, maskText)
 		} else {
 			result.Masked = maskText("", body)
 		}
@@ -543,6 +543,29 @@ func captureGroupBounds(loc []int, group int) (int, int) {
 }
 
 // ---- JSON 感知扫描 ----
+
+func mapMessageStrings(body string, transform func(string, string) string) string {
+	return mapJSONStringValues(body, func(context, text string) string {
+		if context != "arguments: " {
+			return transform(context, text)
+		}
+		trimmed := strings.TrimSpace(text)
+		if trimmed == "" || !strings.ContainsAny(trimmed[:1], "{[\"") || !json.Valid([]byte(text)) {
+			return transform(context, text)
+		}
+		// 工具参数只解开一层。
+		changed := false
+		inner := mapJSONStringValues(text, func(key, value string) string {
+			out := transform(key, value)
+			changed = changed || out != value
+			return out
+		})
+		if !changed {
+			return text
+		}
+		return inner
+	})
+}
 
 // mapJSONStringValues 对合法 JSON 文本, 仅对解码后的字符串值调用 mask(键名作为上下文),
 // 键名与非字符串字段 (number/bool/null) 不变。用 token 流式重建紧凑 JSON, 保留键序与数字

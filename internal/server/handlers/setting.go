@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -137,6 +138,10 @@ func setSetting(c *gin.Context) {
 		resp.Error(c, http.StatusBadRequest, err.Error())
 		return
 	}
+	if setting.Key == model.SettingKeyMaskConfig {
+		resp.Error(c, http.StatusBadRequest, "请通过 /api/v1/mask/config 携带最新版本保存脱敏配置")
+		return
+	}
 	if err := setting.Validate(); err != nil {
 		resp.Error(c, http.StatusBadRequest, err.Error())
 		return
@@ -176,27 +181,72 @@ func exportDB(c *gin.Context) {
 		return
 	}
 
-	c.Header("Content-Type", "application/json")
+	body, err := encodeDBDump(dump)
+	if err != nil {
+		status := http.StatusInternalServerError
+		var invalid *op.DBImportValidationError
+		switch {
+		case errors.Is(err, errDBImportTooLarge):
+			status = http.StatusRequestEntityTooLarge
+		case errors.As(err, &invalid):
+			status = http.StatusUnprocessableEntity
+		}
+		resp.Error(c, status, err.Error())
+		return
+	}
 	c.Header("Content-Disposition", "attachment; filename=\"novaveil-export-"+time.Now().Format("20060102150405")+".json\"")
-	c.JSON(http.StatusOK, dump)
+	c.Data(http.StatusOK, "application/json", body)
 }
 
 const (
-	maxDBImportBodyBytes = 128 * 1024 * 1024
-	maxDBImportObjects   = 100000
+	maxDBImportBodyBytes      = 128 * 1024 * 1024
+	maxDBImportConfigObjects  = 100_000
+	maxDBImportHistoryObjects = 1_000_000
+	maxMultipartOverhead      = 1 << 20
 )
 
-var errDBImportTooLarge = errors.New("database import is too large")
+var errDBImportTooLarge = errors.New("备份超过限制（单文件 128 MiB、配置 10 万条、历史统计 100 万条），请使用数据库原生备份")
+
+func encodeDBDump(dump *model.DBDump) ([]byte, error) {
+	if err := validateDBDumpLimits(dump); err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(dump)
+	if err != nil {
+		return nil, fmt.Errorf("编码数据库备份失败: %w", err)
+	}
+	if len(body) > maxDBImportBodyBytes {
+		return nil, errDBImportTooLarge
+	}
+	if err := op.ValidateExportConfig(dump); err != nil {
+		return nil, fmt.Errorf("备份无法在空库恢复，请修正配置或使用数据库原生备份: %w", err)
+	}
+	return body, nil
+}
 
 func importDB(c *gin.Context) {
+	params, err := url.ParseQuery(c.Request.URL.RawQuery)
+	if err != nil {
+		resp.Error(c, http.StatusBadRequest, "导入查询参数格式无效")
+		return
+	}
+	var dryRun bool
+	if values, ok := params["dry_run"]; ok {
+		if len(values) != 1 {
+			resp.Error(c, http.StatusBadRequest, "dry_run 只能指定一次")
+			return
+		}
+		dryRun, err = strconv.ParseBool(values[0])
+		if err != nil {
+			resp.Error(c, http.StatusBadRequest, "dry_run 必须是布尔值")
+			return
+		}
+	}
 	var dump model.DBDump
 
-	// Apply the limit before multipart parsing so both the multipart envelope and
-	// its file contents are bounded, then apply the object limit after decoding.
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxDBImportBodyBytes)
-
-	contentType := c.GetHeader("Content-Type")
-	if strings.Contains(contentType, "multipart/form-data") {
+	if strings.Contains(c.GetHeader("Content-Type"), "multipart/form-data") {
+		// 文件与表单封装分别限长。
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxDBImportBodyBytes+maxMultipartOverhead)
 		fh, err := c.FormFile("file")
 		if err != nil {
 			var maxBytesErr *http.MaxBytesError
@@ -227,7 +277,8 @@ func importDB(c *gin.Context) {
 			return
 		}
 	} else {
-		body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxDBImportBodyBytes+1))
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxDBImportBodyBytes)
+		body, err := io.ReadAll(c.Request.Body)
 		if err != nil {
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(err, &maxBytesErr) {
@@ -253,7 +304,7 @@ func importDB(c *gin.Context) {
 	}
 
 	// dry-run: 仅预检不写入, 返回新增/跳过/冲突/无效引用/校验问题供确认。
-	if dryRun, _ := strconv.ParseBool(c.Query("dry_run")); dryRun {
+	if dryRun {
 		preview, err := op.DBImportPreview(c.Request.Context(), &dump)
 		if err != nil {
 			resp.Error(c, http.StatusBadRequest, err.Error())
@@ -275,7 +326,7 @@ func importDB(c *gin.Context) {
 		return
 	}
 
-	// 提交后发布同代配置: InitCache 原子刷新全部缓存(各 RefreshAll)。
+	// 补齐导入后的其他运行时缓存。
 	// 失败时 DB 已提交但运行态部分旧, 返回 500 让运维感知并手动重建缓存。
 	if err := op.InitCache(); err != nil {
 		resp.Error(c, http.StatusInternalServerError, fmt.Sprintf("数据库已提交但缓存刷新失败, 请手动重启或重试: %v", err))
@@ -285,13 +336,9 @@ func importDB(c *gin.Context) {
 	// 应用任务副作用: 导入的设置若包含同步间隔, 更新运行期任务调度。
 	applyImportedSettingSideEffects(&dump)
 
-	// 导入可能用已删除渠道的旧 ID 重建渠道(如整库恢复), 只清理 dump 中涉及
-	// 的渠道在 relay 侧遗留的冷却 / 限速 / 粘合状态, 防止新渠道被旧状态污染;
-	// 不清理 dump 之外的渠道, 避免误伤其正在进行的冷却窗口。
-	for _, ch := range dump.Channels {
-		if ch.ID > 0 {
-			relay.CleanupChannelKeyState(ch.ID)
-		}
+	// 仅新建渠道需要清理旧编号状态。
+	for _, channelID := range result.ImportedChannelIDs {
+		relay.CleanupChannelKeyState(channelID)
 	}
 
 	resp.Success(c, result)
@@ -301,40 +348,40 @@ func validateDBDumpLimits(dump *model.DBDump) error {
 	if dump == nil {
 		return nil
 	}
-	total := len(dump.Channels) + len(dump.Groups) + len(dump.ChannelModels) + len(dump.GroupItems) + len(dump.Settings) + len(dump.APIKeys) + len(dump.ClientStats) + len(dump.UsageBuckets)
-	if total > maxDBImportObjects {
+	configObjects := len(dump.Channels) + len(dump.Groups) + len(dump.ChannelModels) + len(dump.GroupItems) + len(dump.Settings) + len(dump.APIKeys)
+	historyObjects := len(dump.ClientStats) + len(dump.UsageBuckets)
+	if configObjects > maxDBImportConfigObjects || historyObjects > maxDBImportHistoryObjects {
 		return errDBImportTooLarge
 	}
 	return nil
 }
 
 func decodeDBDump(body []byte, dump *model.DBDump) error {
-	if dump == nil {
-		return json.Unmarshal(body, &struct{}{})
+	var input struct {
+		model.DBDump
+		Data *model.DBDump `json:"data"`
 	}
-
-	if err := json.Unmarshal(body, dump); err != nil {
+	if err := json.Unmarshal(body, &input); err != nil {
 		return err
 	}
-
-	if dump.Version == 0 &&
-		len(dump.Channels) == 0 &&
-		len(dump.Groups) == 0 &&
-		len(dump.ChannelModels) == 0 &&
-		len(dump.GroupItems) == 0 &&
-		len(dump.Settings) == 0 &&
-		len(dump.APIKeys) == 0 {
-		var wrapper struct {
-			Code    int             `json:"code"`
-			Message string          `json:"message"`
-			Data    json.RawMessage `json:"data"`
+	// 兼容旧版响应包装。
+	if input.Data != nil {
+		if hasDumpFields(&input.DBDump) {
+			return errors.New("备份不能同时包含顶层数据和 data 包装")
 		}
-		if err := json.Unmarshal(body, &wrapper); err == nil && len(wrapper.Data) > 0 {
-			return json.Unmarshal(wrapper.Data, dump)
-		}
+		input.DBDump = *input.Data
 	}
-
+	if !hasDumpFields(&input.DBDump) {
+		return errors.New("未找到有效的备份版本或数据表")
+	}
+	*dump = input.DBDump
 	return nil
+}
+
+func hasDumpFields(dump *model.DBDump) bool {
+	return dump.Version != 0 || dump.Channels != nil || dump.Groups != nil ||
+		dump.ChannelModels != nil || dump.GroupItems != nil || dump.Settings != nil ||
+		dump.APIKeys != nil || dump.ClientStats != nil || dump.UsageBuckets != nil
 }
 
 // applyImportedSettingSideEffects 对导入的设置应用与正常写接口相同的运行期副作用。

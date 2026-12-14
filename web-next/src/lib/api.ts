@@ -13,12 +13,14 @@ import type {
   BuildInfo,
   GroupClearCooldownResult,
   LastSyncTime,
+  DBImportPreview,
   DBImportResult,
   ErrorLog,
   FailedRuntime,
   FetchedModel,
   Group,
   GroupTestResult,
+  GroupCreateRequest,
   GroupUpdateRequest,
   HeaderTemplate,
   MaskConfig,
@@ -355,10 +357,10 @@ async function rawDownload(
 async function rawDownloadJson<T>(
   path: string,
   init: RequestInit = {},
-): Promise<{ data: T; filename?: string }> {
+): Promise<{ data: T; text: string; filename?: string }> {
   const { text, filename } = await rawDownload(path, init);
   try {
-    return { data: JSON.parse(text) as T, filename };
+    return { data: JSON.parse(text) as T, text, filename };
   } catch {
     throw new APIError(200, "Invalid JSON response", text);
   }
@@ -1054,7 +1056,7 @@ export const api = {
     );
   },
   // 同渠道：保存/设当前成员的响应即最新分组实体，归一化后供调用方写回缓存。
-  createGroup: async (body: Omit<Group, "id">) =>
+  createGroup: async (body: GroupCreateRequest) =>
     normalizeGroupOne(
       await http<unknown>("/group/create", {
         method: "POST",
@@ -1267,10 +1269,15 @@ export const api = {
     }),
   exportSettings: () =>
     rawDownloadJson<DBDump>("/setting/export", { method: "POST", body: "{}" }),
-  importSettings: (data: DBDump) =>
+  previewImportSettings: (data: DBDump | string) =>
+    http<DBImportPreview>("/setting/import?dry_run=true", {
+      method: "POST",
+      body: typeof data === "string" ? data : JSON.stringify(data),
+    }),
+  importSettings: (data: DBDump | string) =>
     http<DBImportResult>("/setting/import", {
       method: "POST",
-      body: JSON.stringify(data),
+      body: typeof data === "string" ? data : JSON.stringify(data),
     }),
 
   // ----- 对话审计/训练留存 -----

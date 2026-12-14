@@ -50,6 +50,48 @@ func TestRestoreJSONBytes_EscapesSpecialCharacters(t *testing.T) {
 	assert.Equal(t, "prefix "+original+" suffix", decoded.Content)
 }
 
+func TestRestoreJSONBytes_EscapesNestedToolArguments(t *testing.T) {
+	m := newMapping()
+	original := `text "quoted" and \\path`
+	ph := m.Recall(original, "TERM")
+	arguments := `{"value":"prefix ` + ph + ` suffix"}`
+	body, err := json.Marshal(map[string]any{"arguments": arguments})
+	require.NoError(t, err)
+
+	restored := RestoreJSONBytes(body, m)
+	var decoded struct {
+		Arguments string `json:"arguments"`
+	}
+	require.NoError(t, json.Unmarshal(restored, &decoded))
+	require.True(t, json.Valid([]byte(decoded.Arguments)), "inner tool arguments must remain valid JSON: %s", decoded.Arguments)
+	var toolArgs struct {
+		Value string `json:"value"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(decoded.Arguments), &toolArgs))
+	assert.Equal(t, "prefix "+original+" suffix", toolArgs.Value)
+}
+
+func TestRestoreJSONBytes_ArgumentsRoundTrip(t *testing.T) {
+	original := "词\"\\\n\x00\x0b<含特殊字符>"
+	args, err := json.Marshal(map[string]any{"value": original, "count": 42, "nested": []string{original}})
+	require.NoError(t, err)
+	body, err := json.Marshal(map[string]string{"arguments": string(args), "content": original})
+	require.NoError(t, err)
+	engine := NewEngine(NewSessionStore())
+	res, err := engine.Apply(string(body), "", nil, []CustomTerm{{Value: original}})
+	require.NoError(t, err)
+	require.Len(t, res.Matches, 1)
+	require.Equal(t, original, res.Matches[0].Original)
+	require.NotContains(t, res.Masked, "含特殊字符")
+	var masked map[string]string
+	require.NoError(t, json.Unmarshal([]byte(res.Masked), &masked))
+	require.True(t, json.Valid([]byte(masked["arguments"])))
+	require.Equal(t, res.Matches[0].Placeholder, masked["content"])
+	require.Contains(t, masked["arguments"], masked["content"])
+	require.JSONEq(t, string(body), string(RestoreJSONBytes([]byte(res.Masked), res.Mapping)))
+	require.Equal(t, string(args), RestoreJSONString(masked["arguments"], res.Mapping))
+}
+
 func TestRestoreJSONBytes_NoPlaceholderKeepsOriginalBytes(t *testing.T) {
 	m := newMapping()
 	m.Recall("13800138000", "PHONE")

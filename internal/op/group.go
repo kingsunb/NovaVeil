@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/charmbracelet/log"
 	"github.com/kingsunb/NovaVeil/internal/db"
@@ -22,7 +23,8 @@ var (
 	ErrGroupNotFound          = errors.New("group not found")
 	ErrGroupRefTargetMissing  = errors.New("referenced group not found")
 	ErrGroupReferencedBy      = errors.New("group is referenced and cannot be deleted")
-	ErrGroupItemMissingTarget = errors.New("group item must reference a channel model or a group")
+	ErrGroupItemMissingTarget = errors.New("group item must reference exactly one channel model or group")
+	ErrGroupActiveItemInvalid = errors.New("手动生效成员必须属于保存后的分组")
 	ErrGroupDuplicateRef      = errors.New("duplicate reference to group in group items")
 	ErrGroupDuplicateMember   = errors.New("duplicate channel model in group items")
 	ErrGroupSelfReference     = errors.New("group cannot reference itself")
@@ -31,8 +33,9 @@ var (
 )
 
 var (
-	groupCache     = cache.New[int, model.Group](16) // 按主键保存完整分组配置。
-	groupNameIndex = cache.New[string, int](16)      // 客户端模型名对应的分组主键。
+	groupCache           = cache.New[int, model.Group](16) // 按主键保存完整分组配置。
+	groupNameIndex       = cache.New[string, int](16)      // 客户端模型名对应的分组主键。
+	groupTopologyWriteMu sync.Mutex
 )
 
 // GroupList 返回缓存中的全部分组。
@@ -83,6 +86,13 @@ func GroupGetByName(name string) (model.Group, error) {
 
 // GroupCreate 创建分组及其成员并刷新缓存。
 func GroupCreate(group *model.Group, ctx context.Context) error {
+	return GroupCreateWithActiveItem(group, nil, ctx)
+}
+
+// GroupCreateWithActiveItem 同步指定生效成员。
+func GroupCreateWithActiveItem(group *model.Group, target *model.GroupItemTarget, ctx context.Context) error {
+	groupTopologyWriteMu.Lock()
+	defer groupTopologyWriteMu.Unlock()
 	if group == nil {
 		return fmt.Errorf("group is required")
 	}
@@ -115,17 +125,56 @@ func GroupCreate(group *model.Group, ctx context.Context) error {
 	if err := validateGroupReferences(0, group.Name, group.Items); err != nil {
 		return err
 	}
-	if err := db.GetDB().WithContext(ctx).Create(group).Error; err != nil {
+	if err := db.GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(group).Error; err != nil {
+			return err
+		}
+		sortGroupItems(group.Items)
+		return saveGroupSelection(tx, group, target, true)
+	}); err != nil {
 		return err
 	}
-	sortGroupItems(group.Items)
 	groupCache.Set(group.ID, groupSnapshot(*group))
 	groupNameIndex.Set(group.Name, group.ID)
 	return nil
 }
 
+func saveGroupSelection(tx *gorm.DB, group *model.Group, target *model.GroupItemTarget, chooseFirst bool) error {
+	active, emergency := 0, 0
+	for _, item := range group.Items {
+		if item.ID == group.RelayConfig.EmergencyItemID {
+			emergency = item.ID
+		}
+		if target == nil {
+			if item.ID == group.ActiveItemID {
+				active = item.ID
+			}
+		} else if item.ChannelModelID == target.ChannelModelID && item.RefGroupName == strings.TrimSpace(target.RefGroupName) {
+			active = item.ID
+		}
+	}
+	if target != nil && (group.Mode != model.GroupModeManual || active == 0) {
+		return ErrGroupActiveItemInvalid
+	}
+	if chooseFirst && group.Mode == model.GroupModeManual && active == 0 && len(group.Items) != 0 {
+		active = group.Items[0].ID
+	}
+	if group.ActiveItemID == active && group.RelayConfig.EmergencyItemID == emergency {
+		return nil
+	}
+	return updateGroupSelection(tx, group, active, emergency)
+}
+
+func updateGroupSelection(tx *gorm.DB, group *model.Group, active, emergency int) error {
+	group.ActiveItemID = active
+	group.RelayConfig.EmergencyItemID = emergency
+	return tx.Model(group).Select("active_item_id", "relay_config").Updates(group).Error
+}
+
 // GroupUpdate 更新分组配置和成员，并返回刷新后的分组。
 func GroupUpdate(req *model.GroupUpdateRequest, ctx context.Context) (*model.Group, error) {
+	groupTopologyWriteMu.Lock()
+	defer groupTopologyWriteMu.Unlock()
 	oldGroup, ok := groupCache.Get(req.ID)
 	if !ok {
 		return nil, fmt.Errorf("group not found")
@@ -216,11 +265,6 @@ func GroupUpdate(req *model.GroupUpdateRequest, ctx context.Context) (*model.Gro
 				return fmt.Errorf("failed to find deleted items: %w", err)
 			}
 			if len(deletedIDs) > 0 {
-				if err := tx.Model(&model.Group{}).
-					Where("id = ? AND active_item_id IN ?", req.ID, deletedIDs).
-					Update("active_item_id", 0).Error; err != nil {
-					return fmt.Errorf("failed to clear active item: %w", err)
-				}
 				if err := tx.Where("id IN ?", deletedIDs).Delete(&model.GroupItem{}).Error; err != nil {
 					return fmt.Errorf("failed to delete items: %w", err)
 				}
@@ -256,13 +300,18 @@ func GroupUpdate(req *model.GroupUpdateRequest, ctx context.Context) (*model.Gro
 		if err := tx.Preload("Items").First(&group, req.ID).Error; err != nil {
 			return fmt.Errorf("failed to load updated group: %w", err)
 		}
+		sortGroupItems(group.Items)
+		if req.ActiveItem != nil || req.Mode != nil || req.RelayConfig != nil || len(req.ItemsToDelete)+len(newItems) > 0 {
+			// 后台移除生效项后等管理员指定。
+			chooseFirst := oldGroup.Mode != model.GroupModeManual || oldGroup.ActiveItemID != 0 || len(oldGroup.Items) == 0
+			return saveGroupSelection(tx, &group, req.ActiveItem, chooseFirst)
+		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	sortGroupItems(group.Items)
 	snapshot := groupSnapshot(group)
 	groupCache.Set(group.ID, snapshot)
 	groupNameIndex.Set(group.Name, group.ID)
@@ -274,6 +323,8 @@ func GroupUpdate(req *model.GroupUpdateRequest, ctx context.Context) (*model.Gro
 
 // GroupActiveItemUpdate 更新或清空分组当前手动指定的成员。
 func GroupActiveItemUpdate(groupID int, req *model.GroupActiveItemUpdateRequest, ctx context.Context) (*model.Group, error) {
+	groupTopologyWriteMu.Lock()
+	defer groupTopologyWriteMu.Unlock()
 	group, ok := groupCache.Get(groupID)
 	if !ok {
 		return nil, fmt.Errorf("group not found")
@@ -305,6 +356,8 @@ func GroupActiveItemUpdate(groupID int, req *model.GroupActiveItemUpdateRequest,
 // 先校验没有其它分组仍在引用本分组的 ref_group_name, 否则会留下悬空引用,
 // 引用方请求会落到 errNoAvailableChannels, 无审计日志与告警。
 func GroupDel(id int, ctx context.Context) error {
+	groupTopologyWriteMu.Lock()
+	defer groupTopologyWriteMu.Unlock()
 	group, ok := groupCache.Get(id)
 	if !ok {
 		return ErrGroupNotFound
@@ -329,7 +382,7 @@ func normalizeAndValidateGroupItems(items []model.GroupItem) error {
 		if item.IsGroupRef() {
 			continue
 		}
-		if item.ChannelModelID == 0 {
+		if item.ChannelModelID <= 0 || item.RefGroupName != "" {
 			return fmt.Errorf("%w (item %d)", ErrGroupItemMissingTarget, i)
 		}
 		if _, err := ChannelModelGet(item.ChannelModelID); err != nil {
@@ -381,48 +434,75 @@ func groupRefTargetNames(items []model.GroupItem) []string {
 	return names
 }
 
-// validateGroupReferences 校验变更后生效成员里的全部引用成员:
-// 目标分组必须存在; 禁止自引; 沿引用链 DFS 防环并限制深度。
-// selfID 为被校验分组的主键(创建时为 0), selfName 为其名称,
-// 用于识别"引用到改名前/创建中的自己"这类经名称解析仍会落回自身的自引形态。
 func validateGroupReferences(selfID int, selfName string, items []model.GroupItem) error {
-	for _, name := range groupRefTargetNames(items) {
-		target, err := GroupGetByName(name)
-		if err != nil {
+	targets := groupRefTargetNames(items)
+	if len(targets) == 0 {
+		return nil
+	}
+	for _, name := range targets {
+		if name == selfName {
+			return fmt.Errorf("%w: %q", ErrGroupSelfReference, name)
+		}
+		if _, ok := groupNameIndex.Get(name); !ok {
 			return fmt.Errorf("%w: %q", ErrGroupRefTargetMissing, name)
 		}
-		visited := map[int]bool{target.ID: true}
-		if err := walkGroupRefChain(target, selfID, selfName, visited, 1); err != nil {
-			return fmt.Errorf("reference to group %q invalid: %w", name, err)
-		}
 	}
-	return nil
+	groups := groupCache.GetAll()
+	groups[selfID] = model.Group{ID: selfID, Name: selfName, Items: items}
+	cycles, err := groupReferenceIssues(groups)
+	if len(cycles) > 0 {
+		return fmt.Errorf("%w: %w: %s", ErrGroupSelfReference, ErrGroupRefCycle, cycles[0])
+	}
+	return err
 }
 
-// walkGroupRefChain 从当前分组沿引用边深度优先搜索: 命中被编辑分组自身即判定自引/成环,
-// 链上分组数超过 model.MaxGroupRefDepth 判定超限。visited 记录途中分组主键,
-// 既防环死循环也避免菱形引用重复展开; 链上悬空引用不再延伸, 由运行期按本轮失败处理。
-func walkGroupRefChain(current model.Group, selfID int, selfName string, visited map[int]bool, depth int) error {
-	if current.ID == selfID || (selfID == 0 && selfName != "" && current.Name == selfName) {
-		return fmt.Errorf("%w: %q", ErrGroupSelfReference, current.Name)
+func groupReferenceIssues(groups map[int]model.Group) ([]string, error) {
+	refs := make(map[string][]string, len(groups))
+	names := make([]string, 0, len(groups))
+	for _, group := range groups {
+		refs[group.Name] = groupRefTargetNames(group.Items)
+		sort.Strings(refs[group.Name])
+		names = append(names, group.Name)
 	}
-	if depth > model.MaxGroupRefDepth {
-		return fmt.Errorf("%w (max %d, current depth %d)", ErrGroupRefDepthExceeded, model.MaxGroupRefDepth, depth)
+	sort.Strings(names)
+	var cycles, path []string
+	visiting := make(map[string]int)
+	depths := make(map[string]int)
+	var visit func(string) (int, error)
+	visit = func(name string) (int, error) {
+		if start, seen := visiting[name]; seen {
+			cycle := append(slices.Clone(path[start:]), name)
+			cycles = append(cycles, "分组引用循环: "+strings.Join(cycle, " → "))
+			return 0, nil
+		}
+		// 共享下游也要计入完整深度。
+		if len(path) > 0 && len(path)+depths[name] > model.MaxGroupRefDepth {
+			return 0, fmt.Errorf("%w: %q (max %d)", ErrGroupRefDepthExceeded, path[0], model.MaxGroupRefDepth)
+		}
+		if depth, ok := depths[name]; ok {
+			return depth, nil
+		}
+		visiting[name] = len(path)
+		path = append(path, name)
+		depth := 0
+		for _, ref := range refs[name] {
+			childDepth, err := visit(ref)
+			if err != nil {
+				return 0, err
+			}
+			depth = max(depth, childDepth+1)
+		}
+		path = path[:len(path)-1]
+		delete(visiting, name)
+		depths[name] = depth
+		return depth, nil
 	}
-	for _, name := range groupRefTargetNames(current.Items) {
-		next, err := GroupGetByName(name)
-		if err != nil {
-			continue
-		}
-		if visited[next.ID] {
-			return fmt.Errorf("%w: %q", ErrGroupRefCycle, next.Name)
-		}
-		visited[next.ID] = true
-		if err := walkGroupRefChain(next, selfID, selfName, visited, depth+1); err != nil {
-			return err
+	for _, name := range names {
+		if _, err := visit(name); err != nil {
+			return cycles, err
 		}
 	}
-	return nil
+	return cycles, nil
 }
 
 // firstGroupReferrer 返回除 excludeID 外第一个引用了 groupName 的分组名, 无引用者时返回空串。
@@ -518,12 +598,40 @@ func GroupClearKeyCooldown(groupID int) (GroupClearCooldownResult, []int, error)
 
 // groupRefreshCache 从数据库刷新完整分组缓存和名称索引。
 func groupRefreshCache(ctx context.Context) error {
-	groups := []model.Group{}
-	if err := db.GetDB().WithContext(ctx).
-		Preload("Items").
-		Find(&groups).Error; err != nil {
+	groupTopologyWriteMu.Lock()
+	defer groupTopologyWriteMu.Unlock()
+	groups, err := readGroupSnapshot(db.GetDB().WithContext(ctx))
+	if err != nil {
 		return err
 	}
+	publishGroupCache(groups)
+	return nil
+}
+
+func readGroupSnapshot(tx *gorm.DB) ([]model.Group, error) {
+	var groups []model.Group
+	if err := tx.Find(&groups).Error; err != nil {
+		return nil, fmt.Errorf("读取分组失败: %w", err)
+	}
+	// 全量预加载会超过绑定参数上限。
+	var items []model.GroupItem
+	if err := tx.Find(&items).Error; err != nil {
+		return nil, fmt.Errorf("读取分组成员失败: %w", err)
+	}
+	byID := make(map[int]*model.Group, len(groups))
+	for i := range groups {
+		groups[i].Items = []model.GroupItem{}
+		byID[groups[i].ID] = &groups[i]
+	}
+	for _, item := range items {
+		if group := byID[item.GroupID]; group != nil {
+			group.Items = append(group.Items, item)
+		}
+	}
+	return groups, nil
+}
+
+func publishGroupCache(groups []model.Group) {
 	// 以 RefreshAll 原子替换缓存和名称索引，消除先 Clear 再 Set 的空窗口。
 	groupMap := make(map[int]model.Group, len(groups))
 	nameIndexMap := make(map[string]int, len(groups))
@@ -534,7 +642,6 @@ func groupRefreshCache(ctx context.Context) error {
 	}
 	groupCache.RefreshAll(groupMap)
 	groupNameIndex.RefreshAll(nameIndexMap)
-	return nil
 }
 
 // sortGroupItems 按优先级和主键生成稳定的成员顺序。
@@ -588,6 +695,8 @@ type GroupReplaceReport struct {
 // 被并发删除留下悬空分组成员」的竞态。分组不存在则按 failover + 默认 Relay 配置创建。
 // 返回分组快照、处理说明与是否新建。
 func GroupReplaceItemsByName(ctx context.Context, name string, ranks []model.ModelEvalRankSummary) (*model.Group, GroupReplaceReport, bool, error) {
+	groupTopologyWriteMu.Lock()
+	defer groupTopologyWriteMu.Unlock()
 	name = strings.TrimSpace(name)
 	report := GroupReplaceReport{
 		KeptDisabled: make([]GroupReplaceEntry, 0),
@@ -698,9 +807,13 @@ func GroupReplaceItemsByName(ctx context.Context, name string, ranks []model.Mod
 
 		// 复核存活的成员按 position 顺序入组: priority 从 1 递增, 数值越小路由越优先。
 		newItems := make([]model.GroupItem, 0, liveCount)
-		for _, cmID := range resolvedModelIDs {
+		firstEnabled := -1
+		for i, cmID := range resolvedModelIDs {
 			if _, ok := liveSet[cmID]; !ok {
 				continue
+			}
+			if firstEnabled == -1 && !resolvedKeptDisabled[i] {
+				firstEnabled = len(newItems)
 			}
 			newItems = append(newItems, model.GroupItem{
 				ChannelModelID: cmID,
@@ -711,10 +824,17 @@ func GroupReplaceItemsByName(ctx context.Context, name string, ranks []model.Mod
 
 		existingID, exists := groupNameIndex.Get(name)
 		if exists {
-			// 清空可能指向被删成员的 active_item。
-			if err := tx.Model(&model.Group{}).Where("id = ? AND active_item_id > 0", existingID).
-				Update("active_item_id", 0).Error; err != nil {
-				return fmt.Errorf("failed to clear active item: %w", err)
+			if err := tx.Preload("Items").First(&group, existingID).Error; err != nil {
+				return fmt.Errorf("failed to load group: %w", err)
+			}
+			var activeModel, emergencyModel int
+			for _, item := range group.Items {
+				if item.ID == group.ActiveItemID {
+					activeModel = item.ChannelModelID
+				}
+				if item.ID == group.RelayConfig.EmergencyItemID {
+					emergencyModel = item.ChannelModelID
+				}
 			}
 			if err := tx.Where("group_id = ?", existingID).Delete(&model.GroupItem{}).Error; err != nil {
 				return fmt.Errorf("failed to clear group items: %w", err)
@@ -726,10 +846,24 @@ func GroupReplaceItemsByName(ctx context.Context, name string, ranks []model.Mod
 			if err := tx.Create(&newItems).Error; err != nil {
 				return fmt.Errorf("failed to create group items: %w", err)
 			}
-			if err := tx.Preload("Items").First(&group, existingID).Error; err != nil {
-				return fmt.Errorf("failed to load group: %w", err)
+			active, emergency := 0, 0
+			for _, item := range newItems {
+				if item.ChannelModelID == activeModel {
+					active = item.ID
+				}
+				if item.ChannelModelID == emergencyModel {
+					emergency = item.ID
+				}
 			}
-			return nil
+			if group.Mode == model.GroupModeManual && active == 0 {
+				if len(group.Items) == 0 {
+					active = newItems[0].ID
+				} else if group.ActiveItemID != 0 {
+					active = newItems[max(firstEnabled, 0)].ID
+				}
+			}
+			group.Items = newItems
+			return updateGroupSelection(tx, &group, active, emergency)
 		}
 
 		created = true

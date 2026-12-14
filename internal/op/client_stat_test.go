@@ -2,18 +2,21 @@ package op
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/kingsunb/NovaVeil/internal/db"
 	"github.com/kingsunb/NovaVeil/internal/model"
+	"github.com/stretchr/testify/require"
 )
 
 // resetClientStatForTest 清空内存缓存与数据库表, 保证用例隔离。
 func resetClientStatForTest(t *testing.T) {
 	t.Helper()
 	clientStatMu.Lock()
-	clientStatCache = make(map[string]*model.ClientStat)
+	clientStatCache = make(map[string]*clientStatEntry)
+	clientStatDirty = make(map[string]*clientStatEntry)
 	clientStatMu.Unlock()
 	if err := db.GetDB().Where("1 = 1").Delete(&model.ClientStat{}).Error; err != nil {
 		t.Fatalf("clear client_stats: %v", err)
@@ -88,6 +91,160 @@ func TestClientStatLoadStartupLoadsAll(t *testing.T) {
 	defer clientStatMu.Unlock()
 	if len(clientStatCache) != 2 {
 		t.Fatalf("启动空缓存应全量加载 2 条, 实际 %d", len(clientStatCache))
+	}
+}
+
+func TestClientStatEvictionFlushAndReturn(t *testing.T) {
+	resetClientStatForTest(t)
+	t.Cleanup(func() { resetClientStatForTest(t) })
+	key := model.SettingKeyClientStatMaxCount
+	old, err := SettingGetString(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := SettingSetString(key, old); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := SettingSetString(key, "1"); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	const ip = "10.0.0.1"
+	first := time.Now().Add(-time.Hour).Truncate(time.Second)
+	initial := model.ClientStat{IP: ip, FirstSeen: first, LastSeen: first, RequestCount: 99}
+	if err := db.GetDB().Create(&initial).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := ClientStatLoad(ctx); err != nil {
+		t.Fatal(err)
+	}
+	TrackClientStat(ip)
+	TrackClientStat("10.0.0.2")
+	if rows := ClientStatList(); len(rows) != 1 || rows[0].IP == ip {
+		t.Fatalf("未淘汰旧条目: %+v", rows)
+	}
+	if err := ClientStatFlush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	TrackClientStat(ip)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := ClientStatFlush(cancelled); err == nil {
+		t.Fatal("取消的写入应失败")
+	}
+	for i := 0; i < 2; i++ {
+		if err := ClientStatFlush(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var row model.ClientStat
+	if err := db.GetDB().First(&row, "ip = ?", ip).Error; err != nil {
+		t.Fatal(err)
+	}
+	if row.RequestCount != 101 || !row.FirstSeen.Equal(first) || !row.LastSeen.After(first) {
+		t.Fatalf("数据库累计错误: %+v", row)
+	}
+	if rows := ClientStatList(); len(rows) != 1 || rows[0].RequestCount != 101 || !rows[0].FirstSeen.Equal(first) {
+		t.Fatalf("缓存累计错误: %+v", rows)
+	}
+}
+
+func TestClientStatLimitChangePreservesPending(t *testing.T) {
+	resetClientStatForTest(t)
+	t.Cleanup(func() { resetClientStatForTest(t) })
+	ctx := t.Context()
+	key := model.SettingKeyClientStatMaxCount
+	old, err := SettingGetString(key)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, SettingSetString(key, old)) })
+	require.NoError(t, SettingSetString(key, "0"))
+
+	for _, ip := range []string{"10.0.0.3", "10.0.0.2", "10.0.0.1"} {
+		TrackClientStat(ip)
+	}
+	require.Equal(t, 3, ClientStatCount())
+	require.NoError(t, SettingSetString(key, "1"))
+	rows := ClientStatList()
+	require.Len(t, rows, 1)
+	require.Equal(t, "10.0.0.1", rows[0].IP)
+	TrackClientStat("10.0.0.3")
+	require.NoError(t, ClientStatFlush(ctx))
+	require.Equal(t, 1, ClientStatCount())
+	var stored []model.ClientStat
+	require.NoError(t, db.GetDB().Order("ip").Find(&stored).Error)
+	require.Len(t, stored, 3)
+	require.EqualValues(t, 1, stored[0].RequestCount)
+	require.EqualValues(t, 1, stored[1].RequestCount)
+	require.EqualValues(t, 2, stored[2].RequestCount)
+
+	newer := time.Now().Add(time.Minute)
+	imported := model.ClientStat{IP: "10.0.0.4", FirstSeen: newer, LastSeen: newer, RequestCount: 12}
+	require.NoError(t, db.GetDB().Create(&imported).Error)
+	require.NoError(t, ClientStatLoad(ctx))
+	rows = ClientStatList()
+	require.Len(t, rows, 1)
+	require.Equal(t, imported.IP, rows[0].IP)
+	require.Equal(t, imported.RequestCount, rows[0].RequestCount)
+}
+
+func TestClientStatRetentionClearsCache(t *testing.T) {
+	resetClientStatForTest(t)
+	t.Cleanup(func() { resetClientStatForTest(t) })
+	ctx := t.Context()
+	past := time.Now().AddDate(0, 0, -clientStatRetentionDays-1)
+	expired := model.ClientStat{IP: "10.0.0.5", FirstSeen: past, LastSeen: past, RequestCount: 99}
+	require.NoError(t, db.GetDB().Create(&expired).Error)
+	require.NoError(t, ClientStatLoad(ctx))
+	require.NoError(t, ClientStatFlush(ctx))
+	require.Empty(t, ClientStatList())
+	count, err := ClientStatCountSince(ctx, time.Time{})
+	require.NoError(t, err)
+	require.Zero(t, count)
+
+	TrackClientStat(expired.IP)
+	require.NoError(t, ClientStatFlush(ctx))
+	var stored model.ClientStat
+	require.NoError(t, db.GetDB().First(&stored, "ip = ?", expired.IP).Error)
+	require.EqualValues(t, 1, stored.RequestCount)
+	require.True(t, stored.FirstSeen.After(past))
+}
+
+func TestClientStatConcurrentFlushAndReload(t *testing.T) {
+	resetClientStatForTest(t)
+	t.Cleanup(func() { resetClientStatForTest(t) })
+	const ip = "10.0.0.3"
+	ctx := context.Background()
+	TrackClientStat(ip)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				TrackClientStat(ip)
+			}
+			if err := ClientStatFlush(ctx); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	TrackClientStat(ip)
+	if err := ClientStatLoad(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := ClientStatFlush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var row model.ClientStat
+	if err := db.GetDB().First(&row, "ip = ?", ip).Error; err != nil {
+		t.Fatal(err)
+	}
+	if row.RequestCount != 402 {
+		t.Fatalf("并发写入后应有 402 次，实际 %d", row.RequestCount)
 	}
 }
 

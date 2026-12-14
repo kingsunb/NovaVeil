@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"github.com/kingsunb/NovaVeil/internal/op"
 	"github.com/kingsunb/NovaVeil/internal/relay/mask"
 	"github.com/looplj/axonhub/llm"
+	"github.com/looplj/axonhub/llm/httpclient"
 )
 
 // TestMaskRoundtrip_CustomTerms 验证自定义敏感词的脱敏→还原完整往返:
@@ -140,7 +142,7 @@ func TestRestoreStreamEvent_OpenAI(t *testing.T) {
 
 	// 模拟上游返回的 SSE 事件(含占位符)
 	data := []byte(`{"choices":[{"delta":{"content":"建议 ` + placeholder + ` 核对"}}]}`)
-	restorer := mask.NewStreamRestorer(mapping)
+	restorer := newMaskStream(mapping)
 	out, err := restoreStreamEvent(data, llm.APIFormatOpenAIChatCompletion, restorer)
 	if err != nil {
 		t.Fatal(err)
@@ -165,14 +167,100 @@ func TestRestoreStreamEvent_Anthropic(t *testing.T) {
 	mapping := result.Mapping
 	placeholder := extractPlaceholder(result.Masked)
 
-	data := []byte(`{"type":"content_block_delta","delta":{"type":"text_delta","text":"联系` + placeholder + `确认"}}`)
-	restorer := mask.NewStreamRestorer(mapping)
+	data := []byte(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"联系` + placeholder + `确认"}}`)
+	restorer := newMaskStream(mapping)
 	out, err := restoreStreamEvent(data, llm.APIFormatAnthropicMessage, restorer)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !contains(string(out), "王五") {
 		t.Errorf("restored Anthropic event should contain '王五': %s", out)
+	}
+}
+
+func TestRestoreStreamEvent_AnthropicToolArguments(t *testing.T) {
+	mapping := mask.NewSessionStore().GetOrCreate("")
+	original := `phrase "quoted" and \\path`
+	placeholder := mapping.Recall(original, "TERM")
+	cut := len(placeholder) / 2
+	restorer := newMaskStream(mapping)
+	var joined strings.Builder
+	for _, part := range []string{`{"value":"` + placeholder[:cut], placeholder[cut:] + `"}`} {
+		data := []byte(fmt.Sprintf(`{"type":"content_block_delta","index":5,"delta":{"type":"input_json_delta","partial_json":%q}}`, part))
+		out, err := restoreStreamEvent(data, llm.APIFormatAnthropicMessage, restorer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		joined.WriteString(gjson.GetBytes(out, "delta.partial_json").String())
+	}
+	arguments := joined.String()
+	if !json.Valid([]byte(arguments)) {
+		t.Fatalf("restored Anthropic tool arguments must be valid JSON: %s", arguments)
+	}
+	var decoded struct {
+		Value string `json:"value"`
+	}
+	if err := json.Unmarshal([]byte(arguments), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Value != original {
+		t.Fatalf("restored value = %q, want %q", decoded.Value, original)
+	}
+}
+
+func TestRestoreStreamEvent_ResponsesChannelsStayIndependent(t *testing.T) {
+	mapping := mask.NewSessionStore().GetOrCreate("")
+	textPlaceholder := mapping.Recall("回答机密", "TERM")
+	argumentOriginal := `secret "quoted" and \\path`
+	argumentPlaceholder := mapping.Recall(argumentOriginal, "TERM")
+	textCut := len(textPlaceholder) / 2
+	argumentCut := len(argumentPlaceholder) / 2
+	restorer := newMaskStream(mapping)
+	var textOutput, argumentOutput strings.Builder
+	frames := []struct {
+		kind   string
+		output int
+		part   int
+		chunk  string
+		tool   bool
+	}{
+		{kind: "response.output_text.delta", output: 1, part: 0, chunk: "建议 " + textPlaceholder[:textCut]},
+		{kind: "response.function_call_arguments.delta", output: 4, chunk: `{"value":"` + argumentPlaceholder[:argumentCut], tool: true},
+		{kind: "response.output_text.delta", output: 1, part: 0, chunk: textPlaceholder[textCut:]},
+		{kind: "response.function_call_arguments.delta", output: 4, chunk: argumentPlaceholder[argumentCut:] + `"}`, tool: true},
+	}
+	for _, frame := range frames {
+		var data []byte
+		if frame.tool {
+			data = []byte(fmt.Sprintf(`{"type":%q,"output_index":%d,"delta":%q}`, frame.kind, frame.output, frame.chunk))
+		} else {
+			data = []byte(fmt.Sprintf(`{"type":%q,"output_index":%d,"content_index":%d,"delta":%q}`, frame.kind, frame.output, frame.part, frame.chunk))
+		}
+		out, err := restoreStreamEvent(data, llm.APIFormatOpenAIResponse, restorer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if frame.tool {
+			argumentOutput.WriteString(gjson.GetBytes(out, "delta").String())
+		} else {
+			textOutput.WriteString(gjson.GetBytes(out, "delta").String())
+		}
+	}
+	if textOutput.String() != "建议 回答机密" {
+		t.Fatalf("text output = %q", textOutput.String())
+	}
+	arguments := argumentOutput.String()
+	if !json.Valid([]byte(arguments)) {
+		t.Fatalf("restored Responses tool arguments must be valid JSON: %s", arguments)
+	}
+	var decoded struct {
+		Value string `json:"value"`
+	}
+	if err := json.Unmarshal([]byte(arguments), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Value != argumentOriginal {
+		t.Fatalf("restored value = %q, want %q", decoded.Value, argumentOriginal)
 	}
 }
 
@@ -184,7 +272,7 @@ func TestRestoreStreamEvent_NoContentField(t *testing.T) {
 	mapping := result.Mapping
 
 	data := []byte(`{"choices":[{"delta":{},"finish_reason":"stop"}]}`)
-	restorer := mask.NewStreamRestorer(mapping)
+	restorer := newMaskStream(mapping)
 	out, err := restoreStreamEvent(data, llm.APIFormatOpenAIChatCompletion, restorer)
 	if err != nil {
 		t.Fatal(err)
@@ -200,7 +288,7 @@ func TestRestoreStreamEvent_InterleavedToolIndices(t *testing.T) {
 	second := mapping.Recall("李四", "TERM")
 	for _, indices := range [][2]int{{0, 1}, {3, 9}} {
 		t.Run(fmt.Sprintf("%d-%d", indices[0], indices[1]), func(t *testing.T) {
-			restorer := mask.NewStreamRestorer(mapping)
+			restorer := newMaskStream(mapping)
 			fragments := []struct {
 				index int
 				text  string
@@ -238,7 +326,7 @@ func TestRestoreStreamEvent_InterleavedToolIndices(t *testing.T) {
 func TestRestoreStreamEvent_MixedPendingChannels(t *testing.T) {
 	mapping := mask.NewSessionStore().GetOrCreate("")
 	placeholder := mapping.Recall("张三", "TERM")
-	restorer := mask.NewStreamRestorer(mapping)
+	restorer := newMaskStream(mapping)
 	for i, fragment := range []string{placeholder[:len(placeholder)/2], placeholder[len(placeholder)/2:]} {
 		data := []byte(fmt.Sprintf(`{"choices":[{"delta":{"content":%q,"reasoning_content":%q,"tool_calls":[{"index":7,"function":{"arguments":%q}}]}}]}`, fragment, fragment, fragment))
 		out, err := restoreStreamEvent(data, llm.APIFormatOpenAIChatCompletion, restorer)
@@ -265,7 +353,7 @@ func TestRestoreStreamEvent_RejectsInvalidToolIndex(t *testing.T) {
 				field = `"index":` + index + ","
 			}
 			data := []byte(`{"choices":[{"delta":{"tool_calls":[{"index":2,"function":{"arguments":"{{first"}},{` + field + `"function":{"arguments":"{{second"}}]}}]}`)
-			restorer := mask.NewStreamRestorer(nil)
+			restorer := newMaskStream(nil)
 			out, err := restoreStreamEvent(data, llm.APIFormatOpenAIChatCompletion, restorer)
 			if err == nil || out != nil {
 				t.Fatalf("invalid index %q returned data=%s err=%v", index, out, err)
@@ -279,8 +367,57 @@ func TestRestoreStreamEvent_RejectsInvalidToolIndex(t *testing.T) {
 		})
 	}
 	data := []byte(`{"choices":[{"delta":{"content":"{{pending","tool_calls":[{"function":{"arguments":"bad"}}]}}]}`)
-	if _, err := restoreStreamEvent(data, llm.APIFormatOpenAIChatCompletion, mask.NewStreamRestorer(nil)); err == nil {
+	if _, err := restoreStreamEvent(data, llm.APIFormatOpenAIChatCompletion, newMaskStream(nil)); err == nil {
 		t.Fatal("pending content must not bypass tool index validation")
+	}
+}
+
+func TestForwardMaskedStreamDeliversTailBeforeFinish(t *testing.T) {
+	setupFailoverTest(t)
+	mapping := mask.NewSessionStore().GetOrCreate("")
+	ph := mapping.Recall("机密", "TERM")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		frames := []string{
+			`{"id":"mask-tail","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"answer ` + ph[:5] + `"}}]}`,
+			`{"id":"mask-tail","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"` + ph[5:] + ` {{literal"}}]}`,
+			`{"id":"mask-tail","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+			"[DONE]",
+		}
+		if _, err := fmt.Fprint(w, "data: "+strings.Join(frames, "\n\ndata: ")+"\n\n"); err != nil {
+			t.Errorf("write stream: %v", err)
+		}
+	}))
+	defer upstream.Close()
+	channel := createIntegrationChannel(t, "mask-tail", model.ChannelProviderOpenAI, upstream.URL, "mask-tail-model")
+	group := createIntegrationGroup(t, "mask-tail", hardeningGroupConfig(), integrationLeafItem(t, channel, "mask-tail-model"))
+	original := requestMask
+	requestMask = func(body []byte, _ string, _ bool) ([]byte, *mask.Mapping, []mask.Match, error) {
+		return body, mapping, nil, nil
+	}
+	t.Cleanup(func() { requestMask = original })
+	engine, path := newIntegrationEngine(llm.APIFormatOpenAIChatCompletion)
+	body := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"stream":true}`, group.Name)
+	id := nextRequestID()
+	recorder := postRelayJSON(t, engine, path, body, "", nil)
+	var delivered strings.Builder
+	finished := false
+	for _, frame := range parseSSEFrames(t, recorder.Body.Bytes()) {
+		if part := gjson.Get(frame.data, "choices.0.delta.content").String(); part != "" {
+			if finished {
+				t.Fatal("content after finish")
+			}
+			delivered.WriteString(part)
+		}
+		if gjson.Get(frame.data, "choices.0.finish_reason").String() == "stop" {
+			finished = true
+		}
+	}
+	if !finished || delivered.String() != "answer 机密 {{literal" {
+		t.Fatalf("unexpected stream: %s", recorder.Body.String())
+	}
+	if got := gjson.Get(ResponseBody(id), "choices.0.message.content").String(); got != delivered.String() {
+		t.Fatalf("aggregated=%q delivered=%q", got, delivered.String())
 	}
 }
 
@@ -325,48 +462,210 @@ func TestForwardMaskedStreamRejectsInvalidToolIndex(t *testing.T) {
 }
 
 func TestFlushStreamRestorerWrapsChannels(t *testing.T) {
-	r := mask.NewStreamRestorer(nil)
-	_ = r.PushChannel(mask.DefaultChannel, []byte("text {{incomplete"))
-	_ = r.PushChannel(mask.ReasoningChannel, []byte("think {{x"))
-	_ = r.PushChannel(mask.ToolChannelPrefix+"0", []byte(`{"a":"{{y`))
-	_ = r.PushChannel(mask.ToolChannelPrefix+"7", []byte(`{"a":"{{z`))
-
-	frames := flushStreamRestorer(r, llm.APIFormatOpenAIChatCompletion)
-	if len(frames) != 4 {
-		t.Fatalf("frames = %d, want 4", len(frames))
+	r := newMaskStream(nil)
+	data := []byte(`{"id":"test","choices":[{"index":3,"delta":{"content":"text {{a","reasoning_content":"think {{b","reasoning":"{{c","function_call":{"arguments":"{{d"},"tool_calls":[{"index":0,"function":{"arguments":"{{e"}},{"index":7,"function":{"arguments":"{{f"}}]}}]}`)
+	if _, err := restoreStreamEvent(data, llm.APIFormatOpenAIChatCompletion, r); err != nil {
+		t.Fatal(err)
 	}
-	if got := gjson.GetBytes(frames[0], "choices.0.delta.content").String(); got != "{{incomplete" {
-		t.Errorf("default channel not wrapped as content delta: %s", frames[0])
+	finish := &httpclient.StreamEvent{Data: []byte(`{"choices":[{"index":3,"delta":{},"finish_reason":"stop"}]}`)}
+	frames, err := r.restore(finish, llm.APIFormatOpenAIChatCompletion, false)
+	if err != nil || len(frames) != 7 || !bytes.Equal(frames[6].Data, finish.Data) {
+		t.Fatalf("expected six deltas before finish, frames=%d err=%v", len(frames), err)
 	}
-	if got := gjson.GetBytes(frames[1], "choices.0.delta.reasoning_content").String(); got != "{{x" {
-		t.Errorf("reasoning channel not wrapped as reasoning_content delta: %s", frames[1])
+	want := map[string]string{
+		"content": "{{a", "reasoning_content": "{{b", "reasoning": "{{c", "function_call.arguments": "{{d",
+		"tool-0": "{{e", "tool-7": "{{f",
 	}
-	if got := gjson.GetBytes(frames[2], "choices.0.delta.tool_calls.0.function.arguments").String(); got != "{{y" {
-		t.Errorf("tool channel not wrapped as tool_calls.0.function.arguments delta: %s", frames[2])
-	}
-	for i, index := range []int64{0, 7} {
-		calls := gjson.GetBytes(frames[i+2], "choices.0.delta.tool_calls").Array()
-		if len(calls) != 1 || !calls[0].Get("index").Exists() || calls[0].Get("index").Int() != index {
-			t.Fatalf("flush must contain one tool with index %d: %s", index, frames[i+2])
+	for _, frame := range frames[:6] {
+		choice := gjson.GetBytes(frame.Data, "choices.0")
+		if choice.Get("index").Int() != 3 || choice.Get("finish_reason").Exists() || gjson.GetBytes(frame.Data, "id").String() != "test" {
+			t.Fatalf("bad choice metadata: %s", frame.Data)
+		}
+		delta := choice.Get("delta")
+		if calls := delta.Get("tool_calls").Array(); len(calls) != 0 {
+			key := "tool-" + calls[0].Get("index").Raw
+			if len(calls) != 1 || want[key] == "" || calls[0].Get("function.arguments").String() != want[key] {
+				t.Fatalf("misrouted tool arguments: %s", frame.Data)
+			}
+			delete(want, key)
+			continue
+		}
+		for key, text := range want {
+			if delta.Get(key).String() == text {
+				delete(want, key)
+			}
 		}
 	}
-	if got := gjson.GetBytes(frames[3], "choices.0.delta.tool_calls.0.function.arguments").String(); got != "{{z" {
-		t.Errorf("nonzero tool arguments routed incorrectly: %s", frames[3])
+	if len(want) != 0 || len(r.PendingChannels()) != 0 {
+		t.Fatalf("missing deltas %v, still pending %v", want, r.PendingChannels())
 	}
-	if remaining := flushStreamRestorer(r, llm.APIFormatOpenAIChatCompletion); len(remaining) != 0 {
-		t.Fatalf("flush repeated pending data: %s", remaining)
+	done, err := r.restore(&httpclient.StreamEvent{Data: []byte("[DONE]")}, llm.APIFormatOpenAIChatCompletion, true)
+	if err != nil || len(done) != 1 {
+		t.Fatalf("repeated flush: %v, err=%v", done, err)
+	}
+}
+
+func TestRestoreStreamEvent_InterleavedTextFields(t *testing.T) {
+	mapping := mask.NewSessionStore().GetOrCreate("")
+	ph := mapping.Recall("机密", "TERM")
+	cases := []struct {
+		format llm.APIFormat
+		frame  string
+		path   string
+	}{
+		{llm.APIFormatOpenAIChatCompletion, `{"choices":[{"index":%d,"delta":{"content":%q}}]}`, "choices.0.delta.content"},
+		{llm.APIFormatOpenAIChatCompletion, `{"choices":[{"index":%d,"delta":{"reasoning":%q}}]}`, "choices.0.delta.reasoning"},
+		{llm.APIFormatAnthropicMessage, `{"type":"content_block_delta","index":%d,"delta":{"type":"thinking_delta","thinking":%q}}`, "delta.thinking"},
+		{llm.APIFormatOpenAIResponse, `{"type":"response.reasoning_summary_text.delta","output_index":1,"summary_index":%d,"delta":%q}`, "delta"},
+		{llm.APIFormatOpenAIResponse, `{"type":"response.reasoning_text.delta","output_index":1,"content_index":%d,"delta":%q}`, "delta"},
+	}
+	for _, tc := range cases {
+		r := newMaskStream(mapping)
+		for i := range ph {
+			for _, index := range []int{1, 11} {
+				data := []byte(fmt.Sprintf(tc.frame, index, ph[i:i+1]))
+				out, err := restoreStreamEvent(data, tc.format, r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := ""
+				if i == len(ph)-1 {
+					want = "机密"
+				}
+				if got := gjson.GetBytes(out, tc.path).String(); got != want {
+					t.Fatalf("input=%s got=%q want=%q", data, got, want)
+				}
+			}
+		}
+	}
+}
+
+func TestFlushStreamRestorerBeforeBlockStop(t *testing.T) {
+	r := newMaskStream(nil)
+	push := func(format llm.APIFormat, frame string, terminal bool) []*httpclient.StreamEvent {
+		t.Helper()
+		events, err := r.restore(&httpclient.StreamEvent{Data: []byte(frame)}, format, terminal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return events
+	}
+	anthropic := llm.APIFormatAnthropicMessage
+	push(anthropic, `{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{{arg"}}`, false)
+	push(anthropic, `{"type":"content_block_start","index":3,"content_block":{"type":"text","text":"{{literal"}}`, false)
+	frames := push(anthropic, `{"type":"content_block_stop","index":3}`, false)
+	if len(frames) != 2 || frames[0].Type != "content_block_delta" || gjson.GetBytes(frames[0].Data, "delta.text").String() != "{{literal" ||
+		gjson.GetBytes(frames[0].Data, "index").Int() != 3 {
+		t.Fatalf("wrong block flush: %+v", frames)
+	}
+	frames = push(anthropic, `{"type":"message_stop"}`, true)
+	if len(frames) != 2 || gjson.GetBytes(frames[0].Data, "delta.partial_json").String() != "{{arg" ||
+		gjson.GetBytes(frames[0].Data, "index").Int() != 2 {
+		t.Fatalf("wrong tool flush: %+v", frames)
 	}
 
-	// Anthropic 只支持正文字段, 非默认通道残留不输出。
-	r2 := mask.NewStreamRestorer(nil)
-	_ = r2.PushChannel(mask.DefaultChannel, []byte("text {{incomplete"))
-	_ = r2.PushChannel(mask.ReasoningChannel, []byte("think {{x"))
-	frames2 := flushStreamRestorer(r2, llm.APIFormatAnthropicMessage)
-	if len(frames2) != 1 {
-		t.Fatalf("anthropic frames = %d, want 1", len(frames2))
+	r = newMaskStream(nil)
+	responses := llm.APIFormatOpenAIResponse
+	push(responses, `{"type":"response.output_text.delta","item_id":"item","output_index":4,"content_index":8,"delta":"end {","sequence_number":5}`, false)
+	frames = push(responses, `{"type":"response.output_text.done","output_index":4,"content_index":8,"text":"end {","sequence_number":6}`, false)
+	if len(frames) != 2 || frames[0].Type != "response.output_text.delta" || gjson.GetBytes(frames[0].Data, "delta").String() != "{" ||
+		gjson.GetBytes(frames[0].Data, "item_id").String() != "item" || gjson.GetBytes(frames[0].Data, "content_index").Int() != 8 {
+		t.Fatalf("invalid output_text tail: %+v", frames)
 	}
-	if got := gjson.GetBytes(frames2[0], "delta.text").String(); got != "{{incomplete" {
-		t.Errorf("anthropic default channel not wrapped as delta.text: %s", frames2[0])
+	frames = append(frames, push(responses, `{"type":"response.completed","sequence_number":7,"response":{"status":"completed"}}`, true)...)
+	for i, frame := range frames {
+		if gjson.GetBytes(frame.Data, "sequence_number").Int() != int64(6+i) {
+			t.Fatalf("unexpected event sequence: %s", frame.Data)
+		}
+	}
+}
+
+func TestRestoreStreamEvent_FinishWithContent(t *testing.T) {
+	r := newMaskStream(nil)
+	data := []byte(`{"choices":[{"index":0,"delta":{"content":"last {"},"finish_reason":"stop"}]}`)
+	events, err := r.restore(&httpclient.StreamEvent{Data: data}, llm.APIFormatOpenAIChatCompletion, false)
+	if err != nil || len(events) != 1 || gjson.GetBytes(events[0].Data, "choices.0.delta.content").String() != "last {" {
+		t.Fatalf("finish reordered content: %v err=%v", events, err)
+	}
+}
+
+func TestRestoreStreamEvent_ResponsesArgumentSnapshotsMatchDeltas(t *testing.T) {
+	original := "值\"\\\n\x00\x0b"
+	mapping := mask.NewSessionStore().GetOrCreate("")
+	ph := mapping.Recall(original, "TERM")
+	args := `{"value":"` + ph + `"}`
+	r := newMaskStream(mapping)
+	format := llm.APIFormatOpenAIResponse
+	var joined strings.Builder
+	for _, part := range []string{args[:15], args[15:]} {
+		data := []byte(fmt.Sprintf(`{"type":"response.function_call_arguments.delta","output_index":3,"delta":%q}`, part))
+		out, err := restoreStreamEvent(data, format, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		joined.WriteString(gjson.GetBytes(out, "delta").String())
+	}
+	var decoded map[string]string
+	if err := json.Unmarshal([]byte(joined.String()), &decoded); err != nil || decoded["value"] != original {
+		t.Fatalf("invalid tool input %q: %v", joined.String(), err)
+	}
+	for _, tc := range []struct{ frame, path string }{
+		{`{"type":"response.function_call_arguments.done","output_index":3,"arguments":%q}`, "arguments"},
+		{`{"type":"response.output_item.done","output_index":3,"item":{"type":"function_call","arguments":%q}}`, "item.arguments"},
+		{`{"type":"response.completed","response":{"output":[{"type":"function_call","arguments":%q}]}}`, "response.output.0.arguments"},
+	} {
+		out, err := restoreStreamEvent([]byte(fmt.Sprintf(tc.frame, args)), format, r)
+		if err != nil || gjson.GetBytes(out, tc.path).String() != joined.String() {
+			t.Fatalf("snapshot differs: %s err=%v", out, err)
+		}
+	}
+}
+
+func TestRestoreStreamEvent_PendingLimits(t *testing.T) {
+	r := newMaskStream(nil)
+	push := func(index int, text string) error {
+		data := []byte(fmt.Sprintf(`{"choices":[{"index":%d,"delta":{"content":%q}}]}`, index, text))
+		_, err := restoreStreamEvent(data, llm.APIFormatOpenAIChatCompletion, r)
+		return err
+	}
+	for i := range maxMaskPendingChannels {
+		if err := push(i, "{{"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := push(0, "literal"); err != nil {
+		t.Fatal(err)
+	}
+	if err := push(0, "}}"); err != nil {
+		t.Fatal(err)
+	}
+	if err := push(maxMaskPendingChannels, "{"); err != nil {
+		t.Fatal(err)
+	}
+	if err := push(maxMaskPendingChannels+1, "{"); err == nil {
+		t.Fatal("accepted too many pending channels")
+	}
+
+	data := []byte(fmt.Sprintf(`{"id":%q,"choices":[{"delta":{"content":"{"}}]}`, strings.Repeat("a", maxMaskTemplateBytes)))
+	if out, err := restoreStreamEvent(data, llm.APIFormatOpenAIChatCompletion, newMaskStream(nil)); err == nil || out != nil {
+		t.Fatal("accepted oversized delta template")
+	}
+}
+
+func TestRestoreStreamEvent_RejectsInvalidBlockIndex(t *testing.T) {
+	for _, tc := range []struct {
+		format llm.APIFormat
+		frame  string
+	}{
+		{llm.APIFormatAnthropicMessage, `{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{{x"}}`},
+		{llm.APIFormatOpenAIResponse, `{"type":"response.function_call_arguments.delta","output_index":-1,"delta":"{{x"}`},
+		{llm.APIFormatOpenAIResponse, `{"type":"response.output_text.delta","output_index":0,"content_index":0.5,"delta":"{{x"}`},
+		{llm.APIFormatOpenAIChatCompletion, `{"choices":[{"index":0,"delta":{"content":"{{x"}},{"delta":{"content":"{{x"}}]}`},
+	} {
+		r := newMaskStream(nil)
+		if out, err := restoreStreamEvent([]byte(tc.frame), tc.format, r); err == nil || out != nil || len(r.PendingChannels()) != 0 {
+			t.Fatalf("invalid frame accepted: %s", tc.frame)
+		}
 	}
 }
 
@@ -431,13 +730,26 @@ func TestApplyRequestMaskContract(t *testing.T) {
 	if err := op.InitCache(); err != nil {
 		t.Fatalf("InitCache: %v", err)
 	}
-	if err := op.MaskConfigSet(model.MaskConfig{
+	baseline, err := op.MaskConfigRead(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := baseline
+	next.MaskConfig = model.MaskConfig{
 		Enabled:           true,
 		BuiltinRuleSwitch: map[string]bool{},
 		CustomTerms:       []model.MaskConfigTerm{{Value: "机密项目", Category: "项目代号"}},
-	}); err != nil {
+	}
+	saved, err := op.MaskConfigSet(t.Context(), next)
+	if err != nil {
 		t.Fatalf("MaskConfigSet: %v", err)
 	}
+	t.Cleanup(func() {
+		baseline.Revision = saved.Revision
+		if _, err := op.MaskConfigSet(context.Background(), baseline); err != nil {
+			t.Errorf("restore mask config: %v", err)
+		}
+	})
 
 	t.Run("no match returns nil mapping", func(t *testing.T) {
 		body := []byte(`{"model":"gpt-4","messages":[{"role":"user","content":"今天天气真好"}]}`)

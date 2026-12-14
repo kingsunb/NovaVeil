@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { api, APIError } from "./api";
+import { api } from "./api";
+import type { MaskConfig } from "./types";
 
 const ok = <T,>(data: T) =>
   new Response(JSON.stringify({ code: 200, message: "success", data }), {
@@ -28,14 +29,28 @@ describe("api 端点覆盖", () => {
     expect(vi.mocked(fetch)).toHaveBeenCalled();
   });
 
-  it("脱敏端点", async () => {
-    await api.getMaskConfig();
-    await api.putMaskConfig({
+  it("脱敏配置提交读取版本并返回更新后的版本", async () => {
+    const initial: MaskConfig = {
+      revision: "initial",
       enabled: false,
       builtin_rule_switch: {},
       custom_terms: [],
+    };
+    const saved = { ...initial, enabled: true, revision: "updated" };
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(ok(initial))
+      .mockResolvedValueOnce(ok(saved));
+
+    const fresh = await api.getMaskConfig();
+    const result = await api.putMaskConfig({ ...fresh, enabled: true });
+    const [url, init] = vi.mocked(fetch).mock.calls[1];
+    expect(url).toContain("/mask/config");
+    expect(init?.method).toBe("PUT");
+    expect(JSON.parse(String(init?.body))).toEqual({
+      ...initial,
+      enabled: true,
     });
-    expect(vi.mocked(fetch)).toHaveBeenCalled();
+    expect(result).toEqual(saved);
   });
 
   it("getMaskRules 非数组返回空", async () => {

@@ -89,7 +89,7 @@ func pickSessionStickyLocked(group model.Group, sessionKey string, exclude int, 
 
 	now := time.Now().UnixMilli()
 	item := itemOf(group, entry.ItemID)
-	valid := entry.ExpireAtUnixMilli > now && item.ID != 0 && !itemExcluded(item, exclude, skipped)
+	valid := entry.ExpireAtUnixMilli > now && item.ID != 0 && item.ID != exclude
 	if valid {
 		// 目标成员正在冷却说明它刚进入 OPEN, 粘合随之失效。
 		if route := routes[group.ID]; route != nil {
@@ -107,6 +107,10 @@ func pickSessionStickyLocked(group model.Group, sessionKey string, exclude int, 
 		if len(sessions) == 0 {
 			delete(sessionStickies, group.ID)
 		}
+		return model.GroupItem{}
+	}
+	// 本次满载仍保留下次会话粘合。
+	if skipped[item.ID] {
 		return model.GroupItem{}
 	}
 	return item

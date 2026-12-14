@@ -43,6 +43,30 @@ func clearUsageBuckets(t *testing.T) {
 	}
 }
 
+func TestUsageHeatmapAcrossUTCMidnight(t *testing.T) {
+	clearUsageBuckets(t)
+	t.Cleanup(func() { clearUsageBuckets(t) })
+	today := usageBucketTestNow.UTC().Truncate(24 * time.Hour)
+	buckets := []model.UsageBucket{
+		{BucketAt: today.Add(-time.Hour), ModelName: "a", InputTokens: 7, RequestCount: 1},
+		{BucketAt: today, ModelName: "a", InputTokens: 1, OutputTokens: 2, RequestCount: 1, Cost: 0.25},
+		{BucketAt: today, ModelName: "b", OutputTokens: 4, RequestCount: 2, Cost: 0.5},
+		{BucketAt: today.Add(time.Hour), ModelName: "b", InputTokens: 8, RequestCount: 3},
+		{BucketAt: today.AddDate(0, 0, 1), ModelName: "c", InputTokens: 100},
+	}
+	if err := db.GetDB().Create(&buckets).Error; err != nil {
+		t.Fatal(err)
+	}
+	points, err := UsageHeatmapData(context.Background(), 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(points) != 7 || points[4].Tokens != 0 || points[5].Date != "2026-09-06" || points[5].Tokens != 7 ||
+		points[6] != (UsageHeatmapPoint{Date: "2026-09-07", Tokens: 15, Count: 6, Cost: 0.75}) {
+		t.Fatalf("UTC 分日汇总错误: %+v", points)
+	}
+}
+
 func TestRecordUsageBucketAccumulates(t *testing.T) {
 	clearUsageBuckets(t)
 
@@ -149,6 +173,21 @@ func TestUsageTrendPointsRanges(t *testing.T) {
 	// 第 28 点(30d 档步长 24h, 末点覆盖 now-24h..now 之前)
 	if p30[28].In != 999 || p30[28].Out != 999 {
 		t.Fatalf("30d 第 28 点应含 26h 前窗口内桶 999/999, 实际 %d/%d", p30[28].In, p30[28].Out)
+	}
+}
+
+func TestUsageTrendLongRangesIncludeLatestHour(t *testing.T) {
+	clearUsageBuckets(t)
+	recordUsageAt(t, usageBucketTestNow, "latest", 17, 9)
+	recordUsageAt(t, usageBucketTestNow.Add(time.Hour), "future", 31, 12)
+	for key, count := range map[string]int{"1y": 53, "3y": 37, "forever": 122} {
+		points, err := UsageTrendPoints(t.Context(), key)
+		if err != nil || len(points) != count {
+			t.Fatalf("%s: got %d points, err=%v, want %d", key, len(points), err, count)
+		}
+		if last := points[count-1]; last.In != 17 || last.Out != 9 {
+			t.Fatalf("%s: last point = %+v, want current hour only", key, last)
+		}
 	}
 }
 
@@ -268,7 +307,6 @@ func TestUsageKPIsByRange(t *testing.T) {
 	}
 }
 
-// TestUsageWindowSince 验证窗口下界计算: forever/非法返回零值, 其余返回当前小时减 span。
 func TestUsageWindowSince(t *testing.T) {
 	if s := UsageWindowSince("forever"); !s.IsZero() {
 		t.Fatalf("forever 应返回零值时间, 实际 %v", s)
@@ -277,11 +315,62 @@ func TestUsageWindowSince(t *testing.T) {
 		t.Fatalf("非法档位应返回零值时间, 实际 %v", s)
 	}
 	hour := usageBucketTestNow.UTC().Truncate(time.Hour)
-	if s := UsageWindowSince("24h"); !s.Equal(hour.Add(-24 * time.Hour)) {
-		t.Fatalf("24h 下界应为 当前小时-24h, 实际 %v", s)
+	if s := UsageWindowSince("24h"); !s.Equal(hour.Add(-23 * time.Hour)) {
+		t.Fatalf("24h 下界应为当前小时-23h, 实际 %v", s)
 	}
-	if s := UsageWindowSince("7d"); !s.Equal(hour.Add(-7 * 24 * time.Hour)) {
-		t.Fatalf("7d 下界应为 当前小时-7d, 实际 %v", s)
+	if s := UsageWindowSince("7d"); !s.Equal(hour.Add(-7*24*time.Hour + time.Hour)) {
+		t.Fatalf("7d 下界应与趋势首桶一致, 实际 %v", s)
+	}
+}
+
+func TestUsageRangeFunctionsShareWindowBounds(t *testing.T) {
+	clearUsageBuckets(t)
+	hour := usageBucketTestNow.UTC().Truncate(time.Hour)
+	rows := []model.UsageBucket{
+		{BucketAt: hour, ModelName: "current", InputTokens: 20, OutputTokens: 10, RequestCount: 1, ErrorCount: 1},
+		{BucketAt: hour.Add(-23 * time.Hour), ModelName: "edge", InputTokens: 30, OutputTokens: 15, ReasoningTokens: 3, CachedTokens: 4, Cost: 0.3, DurationMs: 300, RequestCount: 2, ErrorCount: 2},
+		{BucketAt: hour.Add(-24 * time.Hour), ModelName: "outside", InputTokens: 999, OutputTokens: 999, RequestCount: 99, ErrorCount: 99},
+		{BucketAt: hour.Add(time.Hour), ModelName: "future", InputTokens: 100, OutputTokens: 100, RequestCount: 10, ErrorCount: 10},
+	}
+	if err := db.GetDB().Create(&rows).Error; err != nil {
+		t.Fatalf("create boundary buckets: %v", err)
+	}
+
+	points, err := UsageTrendPoints(context.Background(), "24h")
+	if err != nil {
+		t.Fatalf("UsageTrendPoints: %v", err)
+	}
+	var trendInput, trendOutput int64
+	for _, point := range points {
+		trendInput += point.In
+		trendOutput += point.Out
+	}
+	kpiInput, kpiOutput, requestCount, err := UsageKPIsByRange(context.Background(), "24h")
+	if err != nil {
+		t.Fatalf("UsageKPIsByRange: %v", err)
+	}
+	if trendInput != 50 || trendOutput != 25 || kpiInput != trendInput || kpiOutput != trendOutput || requestCount != 3 {
+		t.Fatalf("trend=%d/%d KPI=%d/%d requests=%d, want trend/KPI 50/25 and 3 requests", trendInput, trendOutput, kpiInput, kpiOutput, requestCount)
+	}
+
+	errors, err := UsageErrorCountByRange(context.Background(), "24h")
+	if err != nil || errors != 3 {
+		t.Fatalf("UsageErrorCountByRange = %d, %v, want 3", errors, err)
+	}
+	top, err := UsageTotalsByModelRange(context.Background(), "24h")
+	if err != nil {
+		t.Fatalf("UsageTotalsByModelRange: %v", err)
+	}
+	if len(top) != 2 || top[0].Name != "edge" || top[1].Name != "current" {
+		t.Fatalf("UsageTotalsByModelRange = %+v, want edge and current", top)
+	}
+	detail, err := UsageDetailByRange(context.Background(), "24h")
+	if err != nil {
+		t.Fatalf("UsageDetailByRange: %v", err)
+	}
+	if detail.InputTokens != trendInput || detail.OutputTokens != trendOutput || detail.ReasoningTokens != 3 ||
+		detail.CachedTokens != 4 || detail.Cost != 0.3 || detail.DurationMs != 300 || detail.RequestCount != 3 {
+		t.Fatalf("UsageDetailByRange = %+v, want matching token/request window", detail)
 	}
 }
 
@@ -410,19 +499,34 @@ func TestUsageBucketWriterFlushesAtBatchSize(t *testing.T) {
 	}
 }
 
-func TestUsageBucketWriterQueueOverflowCountsDrops(t *testing.T) {
-	usageDropped.Store(0)
-	t.Cleanup(func() { usageDropped.Store(0) })
-
+func TestUsageBucketWriterQueueOverflowFallsBackToDatabase(t *testing.T) {
+	clearUsageBuckets(t)
+	previousFallbacks := usageFallback.Swap(0)
 	writer := &usageBucketWriter{queue: make(chan model.UsageBucket, 1)}
-	bucket := model.UsageBucket{ModelName: "overflow"}
-	if !writer.enqueue(bucket) {
-		t.Fatal("first enqueue should be accepted")
+	writer.queue <- model.UsageBucket{ModelName: "queued"}
+	usageWriterMu.Lock()
+	previous := usageWriter
+	usageWriter = writer
+	usageWriterMu.Unlock()
+	t.Cleanup(func() {
+		usageWriterMu.Lock()
+		usageWriter = previous
+		usageWriterMu.Unlock()
+		usageFallback.Store(previousFallbacks)
+	})
+
+	RecordErrorBucket("overflow")
+	RecordUsageBucket("overflow", 5, 6, 2, 1, 0.25, 120)
+
+	var row model.UsageBucket
+	if err := db.GetDB().Where("model_name = ?", "overflow").First(&row).Error; err != nil {
+		t.Fatalf("synchronous fallback should persist bucket: %v", err)
 	}
-	if !writer.enqueue(bucket) {
-		t.Fatal("full queue should drop without blocking")
+	if row.InputTokens != 5 || row.OutputTokens != 6 || row.ReasoningTokens != 2 || row.CachedTokens != 1 ||
+		row.Cost != 0.25 || row.DurationMs != 120 || row.RequestCount != 1 || row.ErrorCount != 1 {
+		t.Fatalf("synchronous fallback lost usage or error counts: %+v", row)
 	}
-	if got := UsageBucketDroppedCount(); got != 1 {
-		t.Fatalf("dropped count = %d, want 1", got)
+	if got := UsageBucketFallbackCount(); got != 2 {
+		t.Fatalf("fallback count = %d, want 2", got)
 	}
 }

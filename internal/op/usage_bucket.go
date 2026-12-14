@@ -49,7 +49,7 @@ type usageBucketWriter struct {
 var (
 	usageWriterMu sync.Mutex
 	usageWriter   *usageBucketWriter
-	usageDropped  atomic.Int64
+	usageFallback atomic.Int64
 )
 
 // StartUsageBucketWriter 启动后台用量写协程, 重复调用无副作用。
@@ -80,9 +80,9 @@ func StopUsageBucketWriter(ctx context.Context) error {
 	return writer.stop(ctx)
 }
 
-// UsageBucketDroppedCount 返回队列满时累计丢弃的用量记录数。
-func UsageBucketDroppedCount() int64 {
-	return usageDropped.Load()
+// UsageBucketFallbackCount 返回满队列回退次数。
+func UsageBucketFallbackCount() int64 {
+	return usageFallback.Load()
 }
 
 func (w *usageBucketWriter) stop(ctx context.Context) error {
@@ -114,13 +114,14 @@ func (w *usageBucketWriter) enqueue(bucket model.UsageBucket) bool {
 	}
 	select {
 	case w.queue <- bucket:
+		return true
 	default:
-		dropped := usageDropped.Add(1)
-		if dropped == 1 || dropped%1000 == 0 {
-			log.Warnf("usage bucket queue full, dropped %d records", dropped)
+		fallbacks := usageFallback.Add(1)
+		if fallbacks == 1 || fallbacks%1000 == 0 {
+			log.Warnf("usage bucket queue full, falling back to synchronous writes (%d records)", fallbacks)
 		}
+		return false
 	}
-	return true
 }
 
 func (w *usageBucketWriter) run() {
@@ -210,27 +211,30 @@ func writeUsageBuckets(gormDB *gorm.DB, buckets []model.UsageBucket) error {
 }
 
 func upsertUsageBucket(gormDB *gorm.DB, bucket *model.UsageBucket) error {
+	add := func(name string, delta any) clause.Expr {
+		return gorm.Expr("? + ?", clause.Column{Table: clause.CurrentTable, Name: name}, delta)
+	}
 	return gormDB.Clauses(clause.OnConflict{
 		Columns: []clause.Column{
 			{Name: "bucket_at"},
 			{Name: "model_name"},
 		},
 		DoUpdates: clause.Assignments(map[string]any{
-			"input_tokens":     gorm.Expr("input_tokens + ?", bucket.InputTokens),
-			"output_tokens":    gorm.Expr("output_tokens + ?", bucket.OutputTokens),
-			"reasoning_tokens": gorm.Expr("reasoning_tokens + ?", bucket.ReasoningTokens),
-			"cached_tokens":    gorm.Expr("cached_tokens + ?", bucket.CachedTokens),
-			"cost":             gorm.Expr("cost + ?", bucket.Cost),
-			"duration_ms":      gorm.Expr("duration_ms + ?", bucket.DurationMs),
-			"request_count":    gorm.Expr("request_count + ?", bucket.RequestCount),
-			"error_count":      gorm.Expr("error_count + ?", bucket.ErrorCount),
+			"input_tokens":     add("input_tokens", bucket.InputTokens),
+			"output_tokens":    add("output_tokens", bucket.OutputTokens),
+			"reasoning_tokens": add("reasoning_tokens", bucket.ReasoningTokens),
+			"cached_tokens":    add("cached_tokens", bucket.CachedTokens),
+			"cost":             add("cost", bucket.Cost),
+			"duration_ms":      add("duration_ms", bucket.DurationMs),
+			"request_count":    add("request_count", bucket.RequestCount),
+			"error_count":      add("error_count", bucket.ErrorCount),
 		}),
 	}).Create(bucket).Error
 }
 
 // RecordUsageBucket 累加一次请求用量到小时桶。
 // 跳过无 DB/空模型/双零; 负值钳零。
-// 写协程启动后入队, 否则同步落库。
+// 队列未启动或已满时同步落库。
 func RecordUsageBucket(targetModel string, input, output, reasoning, cached int64, cost float64, durationMs int64) {
 	gormDB := db.GetDB()
 	if gormDB == nil || targetModel == "" || (input <= 0 && output <= 0) {
@@ -286,18 +290,22 @@ type UsageTrendPoint struct {
 
 // usageWindow 各 range 档位的聚合参数: 窗口总时长与单点步长。
 type usageWindow struct {
-	span  time.Duration // 窗口总时长
-	step  time.Duration // 单点覆盖的桶时长
-	count int           // 点数
+	span time.Duration // 窗口总时长
+	step time.Duration // 单点覆盖的桶时长
+}
+
+func (w usageWindow) bounds() (time.Time, time.Time) {
+	end := usageBucketNow().UTC().Truncate(UsageBucketHour).Add(UsageBucketHour)
+	return end.Add(-w.span), end
 }
 
 var usageWindows = map[string]usageWindow{
-	"24h":     {span: 24 * time.Hour, step: time.Hour, count: 24},
-	"7d":      {span: 7 * 24 * time.Hour, step: 6 * time.Hour, count: 28},
-	"30d":     {span: 30 * 24 * time.Hour, step: 24 * time.Hour, count: 30},
-	"1y":      {span: 365 * 24 * time.Hour, step: 7 * 24 * time.Hour, count: 53},        // 1 年: 周粒度 53 点 (含当前周, 避免 idx 越界丢弃最新数据)
-	"3y":      {span: 3 * 365 * 24 * time.Hour, step: 30 * 24 * time.Hour, count: 37},   // 3 年: 月粒度 37 点 (含当前月)
-	"forever": {span: 10 * 365 * 24 * time.Hour, step: 30 * 24 * time.Hour, count: 121}, // 永久: 以 10 年月粒度近似, 覆盖全量历史 (含当前月)
+	"24h":     {span: 24 * time.Hour, step: time.Hour},
+	"7d":      {span: 7 * 24 * time.Hour, step: 6 * time.Hour},
+	"30d":     {span: 30 * 24 * time.Hour, step: 24 * time.Hour},
+	"1y":      {span: 365 * 24 * time.Hour, step: 7 * 24 * time.Hour},
+	"3y":      {span: 3 * 365 * 24 * time.Hour, step: 30 * 24 * time.Hour},
+	"forever": {span: 10 * 365 * 24 * time.Hour, step: 30 * 24 * time.Hour},
 }
 
 // ValidUsageRange 校验趋势查询档位, 供 handler 层 400 判定使用。
@@ -318,48 +326,36 @@ func UsageTrendPoints(ctx context.Context, rangeKey string) ([]UsageTrendPoint, 
 		rangeKey = "7d"
 		window = usageWindows[rangeKey]
 	}
-	points := make([]UsageTrendPoint, 0, window.count)
+	start, end := window.bounds()
+	// 不足一个步长的尾段也计入。
+	count := int((window.span + window.step - 1) / window.step)
+	points := make([]UsageTrendPoint, count)
+	for i := range points {
+		points[i].T = start.Add(time.Duration(i) * window.step).UnixMilli()
+	}
 
 	gormDB := db.GetDB()
 	if gormDB == nil {
-		now := usageBucketNow().UTC().Truncate(time.Hour)
-		start := now.Add(-window.span + time.Hour)
-		for i := 0; i < window.count; i++ {
-			points = append(points, UsageTrendPoint{T: start.Add(time.Duration(i) * window.step).UnixMilli()})
-		}
 		return points, nil
 	}
 
-	// 对齐到小时: 窗口从「当前小时 - span + 1 小时」起, 末点覆盖进行中的当前小时。
-	now := usageBucketNow().UTC().Truncate(time.Hour)
-	start := now.Add(-window.span + time.Hour)
-
 	buckets := make([]model.UsageBucket, 0)
-	// 读取下界多取一个步长: 30d 等大步长档位下, 窗口起点若落在桶中间,
-	// 该桶的用量按占比折算进首点没有意义, 直接整桶计入首点更直观。
 	err := gormDB.WithContext(ctx).
-		Where("bucket_at >= ? AND bucket_at < ?", start, now.Add(time.Hour)).
+		Where("bucket_at >= ? AND bucket_at < ?", start, end).
 		Find(&buckets).Error
 	if err != nil {
 		log.Warnf("query usage buckets failed: %v", err)
-	}
-	// 桶 → 点的映射: (桶时刻 - 窗口起点) / 步长 = 点下标; 边界桶归入相邻点。
-	sums := make(map[int]*UsageTrendPoint, window.count)
-	for i := 0; i < window.count; i++ {
-		sums[i] = &UsageTrendPoint{T: start.Add(time.Duration(i) * window.step).UnixMilli()}
+		return points, err
 	}
 	for _, b := range buckets {
 		idx := int(b.BucketAt.Sub(start) / window.step)
-		if idx < 0 || idx >= window.count {
-			continue
+		if idx < 0 || idx >= len(points) {
+			return nil, fmt.Errorf("用量桶时间 %s 超出统计窗口", b.BucketAt)
 		}
-		sums[idx].In += b.InputTokens
-		sums[idx].Out += b.OutputTokens
+		points[idx].In += b.InputTokens
+		points[idx].Out += b.OutputTokens
 	}
-	for i := 0; i < window.count; i++ {
-		points = append(points, *sums[i])
-	}
-	return points, err
+	return points, nil
 }
 
 // UsageTotals 返回全表 input/output token 总和(跨全部历史, 非 24h 窗口),
@@ -390,9 +386,9 @@ func UsageTotals(ctx context.Context) (totalInput, totalOutput int64, err error)
 	return row.Input, row.Output, nil
 }
 
-// UsageWindowSince 返回 rangeKey 档位的 KPI 统计下界时刻:
+// UsageWindowSince 返回 rangeKey 档位的统计下界时刻:
 //   - "forever" 或非法档位返回零值时间, 调用方据此走全量口径;
-//   - 其余档位返回「当前小时 − span」, 与桶的小时粒度对齐。
+//   - 其余档位与趋势图使用相同小时边界。
 //
 // 供 handler 层为 client_stats / error_logs 等非 usage_buckets 表计算窗口下界,
 // 让 KPI 卡片共享同一时间口径。
@@ -401,13 +397,15 @@ func UsageWindowSince(rangeKey string) time.Time {
 	if !ok || rangeKey == "forever" {
 		return time.Time{}
 	}
-	return usageBucketNow().UTC().Truncate(time.Hour).Add(-window.span)
+	start, _ := window.bounds()
+	return start
 }
 
 // UsageKPIsByRange 返回指定时间窗口内的 Token 用量与请求计数汇总, 供仪表盘 KPI
 // 按趋势档位联动。rangeKey 为 "forever" 时不加窗口条件(全表聚合, token 口径等同
-// UsageTotals, 额外返回 request_count 全表合计); 其余档位按 usageWindows 的 span
-// 计算 since, 仅聚合 bucket_at >= since 的行。forever 仍受用量保留天数约束, 与
+// UsageTotals, 额外返回 request_count 全表合计)。
+// 其余档位与趋势图使用相同的小时桶。
+// forever 仍受用量保留天数约束, 与
 // UsageTotals 保持一致; 非 forever 不再叠加保留下界(表内分桶已被 UsageBucketCleanExpired
 // 清理至保留窗口内, 窗口条件已隐含)。
 // DB 查询失败返回零值与非 nil error, 让调用方区分"无流量"与"统计不可用";
@@ -431,11 +429,9 @@ func UsageKPIsByRange(ctx context.Context, rangeKey string) (input, output, requ
 		"COALESCE(SUM(request_count), 0) AS req_cnt FROM usage_buckets"
 	var args []any
 	if rangeKey != "forever" {
-		// 非 forever: 按窗口下界过滤(表内分桶已被 UsageBucketCleanExpired 清理至保留窗口,
-		// 窗口条件已隐含保留约束, 无需再叠加 cutoff)。
-		since := usageBucketNow().UTC().Truncate(time.Hour).Add(-window.span)
-		sql += " WHERE bucket_at >= ?"
-		args = append(args, since)
+		start, end := window.bounds()
+		sql += " WHERE bucket_at >= ? AND bucket_at < ?"
+		args = append(args, start, end)
 	} else if cutoff := usageRetentionCutoff(); !cutoff.IsZero() {
 		// forever: 全量口径, 仅受用量保留天数约束, 与 UsageTotals 保持一致。
 		sql += " WHERE bucket_at >= ?"
@@ -480,7 +476,7 @@ func UsageTotalsByModel(ctx context.Context) ([]ModelTokenUsage, error) {
 
 // RecordErrorBucket 把一次业务失败累加到 (小时, 模型) 桶的 error_count。
 // 与错误日志表的条数上限解耦, 供仪表盘错误 KPI 按时间窗口统计。
-// 写协程启动后入队, 否则同步落库。
+// 队列未启动或已满时同步落库。
 func RecordErrorBucket(targetModel string) {
 	gormDB := db.GetDB()
 	if gormDB == nil || targetModel == "" {
@@ -514,9 +510,9 @@ func UsageErrorCountByRange(ctx context.Context, rangeKey string) (int64, error)
 	sql := "SELECT COALESCE(SUM(error_count), 0) FROM usage_buckets"
 	var args []any
 	if rangeKey != "forever" {
-		since := usageBucketNow().UTC().Truncate(time.Hour).Add(-window.span)
-		sql += " WHERE bucket_at >= ?"
-		args = append(args, since)
+		start, end := window.bounds()
+		sql += " WHERE bucket_at >= ? AND bucket_at < ?"
+		args = append(args, start, end)
 	} else if cutoff := usageRetentionCutoff(); !cutoff.IsZero() {
 		sql += " WHERE bucket_at >= ?"
 		args = append(args, cutoff)
@@ -541,11 +537,11 @@ func UsageTotalsByModelRange(ctx context.Context, rangeKey string) ([]ModelToken
 	if gormDB == nil {
 		return byModel, nil
 	}
-	since := usageBucketNow().UTC().Truncate(time.Hour).Add(-window.span)
+	start, end := window.bounds()
 	sql := "SELECT model_name AS name, COALESCE(SUM(input_tokens), 0) AS input, COALESCE(SUM(output_tokens), 0) AS output " +
-		"FROM usage_buckets WHERE bucket_at >= ? GROUP BY model_name " +
+		"FROM usage_buckets WHERE bucket_at >= ? AND bucket_at < ? GROUP BY model_name " +
 		"ORDER BY (COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(output_tokens), 0)) DESC LIMIT 10"
-	if err := gormDB.WithContext(ctx).Raw(sql, since).Scan(&byModel).Error; err != nil {
+	if err := gormDB.WithContext(ctx).Raw(sql, start, end).Scan(&byModel).Error; err != nil {
 		log.Warnf("aggregate usage by model range failed: %v", err)
 		return byModel, err
 	}
@@ -624,9 +620,9 @@ func UsageDetailByRange(ctx context.Context, rangeKey string) (detail UsageDetai
 		"COALESCE(SUM(request_count), 0) AS req_cnt FROM usage_buckets"
 	var args []any
 	if rangeKey != "forever" {
-		since := usageBucketNow().UTC().Truncate(time.Hour).Add(-window.span)
-		sql += " WHERE bucket_at >= ?"
-		args = append(args, since)
+		start, end := window.bounds()
+		sql += " WHERE bucket_at >= ? AND bucket_at < ?"
+		args = append(args, start, end)
 	} else if cutoff := usageRetentionCutoff(); !cutoff.IsZero() {
 		sql += " WHERE bucket_at >= ?"
 		args = append(args, cutoff)
@@ -687,48 +683,41 @@ func UsageHeatmapData(ctx context.Context, days int) ([]UsageHeatmapPoint, error
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	start := today.AddDate(0, 0, -(days - 1))
 
-	// 查询窗口内的分桶, 按日期聚合
+	// 按小时汇总后统一换算 UTC 日期。
 	var rows []struct {
-		Date   string
-		Tokens int64
-		Cost   float64
-		Count  int64
+		BucketAt time.Time
+		Tokens   int64
+		Cost     float64
+		Count    int64
 	}
 	err := gormDB.WithContext(ctx).Raw(
-		`SELECT DATE(bucket_at) AS date,
+		`SELECT bucket_at,
 		        COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens,
 		        COALESCE(SUM(cost), 0) AS cost,
 		        COALESCE(SUM(request_count), 0) AS count
 		 FROM usage_buckets
-		 WHERE bucket_at >= ?
-		 GROUP BY DATE(bucket_at)
-		 ORDER BY date ASC`,
-		start,
+		 WHERE bucket_at >= ? AND bucket_at < ?
+		 GROUP BY bucket_at
+		 ORDER BY bucket_at ASC`,
+		start, today.AddDate(0, 0, 1),
 	).Scan(&rows).Error
 	if err != nil {
 		log.Warnf("query usage heatmap failed: %v", err)
 		return make([]UsageHeatmapPoint, 0), err
 	}
 
-	// 构建日期 → 数据映射, 填充无数据日期为零值
-	byDate := make(map[string]UsageHeatmapPoint, len(rows))
-	for _, r := range rows {
-		byDate[r.Date] = UsageHeatmapPoint{
-			Date:   r.Date,
-			Tokens: r.Tokens,
-			Cost:   r.Cost,
-			Count:  r.Count,
-		}
+	points := make([]UsageHeatmapPoint, days)
+	for i := range points {
+		points[i].Date = start.AddDate(0, 0, i).Format(time.DateOnly)
 	}
-
-	points := make([]UsageHeatmapPoint, 0, days)
-	for i := 0; i < days; i++ {
-		d := start.AddDate(0, 0, i).Format("2006-01-02")
-		if p, ok := byDate[d]; ok {
-			points = append(points, p)
-		} else {
-			points = append(points, UsageHeatmapPoint{Date: d})
+	for _, row := range rows {
+		day := int(row.BucketAt.UTC().Sub(start) / (24 * time.Hour))
+		if day < 0 || day >= days {
+			return nil, fmt.Errorf("用量分桶超出查询区间: %v", row.BucketAt)
 		}
+		points[day].Tokens += row.Tokens
+		points[day].Cost += row.Cost
+		points[day].Count += row.Count
 	}
 	return points, nil
 }

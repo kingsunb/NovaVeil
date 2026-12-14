@@ -5,13 +5,14 @@
  * 配置热生效；出厂状态恒为全关（enabled=false、规则全关、自定义词为空）。
  * 与 CustomModels.tsx 同构：useQuery/useMutation + sonner toast + ui 组件。
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 
-import { api } from "@/lib/api";
+import { api, APIError } from "@/lib/api";
 import type { MaskConfig, MaskConfigTerm } from "@/lib/types";
+import { zhCN } from "@/locales/zh-CN";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -47,6 +48,7 @@ export default function MaskPage() {
   const qc = useQueryClient();
   const [adding, setAdding] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
+  const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   const configQ = useQuery({
     queryKey: ["mask-config"],
@@ -57,11 +59,10 @@ export default function MaskPage() {
     queryFn: api.getMaskRules,
   });
 
-  // 整份配置写回；成功后刷新配置查询，失败统一报错。
   const putMut = useMutation({
     mutationFn: (cfg: MaskConfig) => api.putMaskConfig(cfg),
+    retry: false,
     onSuccess: () => qc.invalidateQueries({ queryKey: ["mask-config"] }),
-    onError: (e: Error) => toast.error(e.message || "保存失败"),
   });
 
   const config = configQ.data;
@@ -69,9 +70,6 @@ export default function MaskPage() {
   const terms: MaskConfigTerm[] = config?.custom_terms ?? [];
   const switchMap: Record<string, boolean> = config?.builtin_rule_switch ?? {};
 
-  // 以最新 config 为底合并 patch 写回；onDone 仅在成功后执行（关弹窗/提示）。
-  const put = (cfg: MaskConfig, onDone?: () => void) =>
-    putMut.mutate(cfg, onDone ? { onSuccess: onDone } : undefined);
   // 写前重取，避免旧快照覆盖别处更新
   const refreshConfig = async (): Promise<MaskConfig | null> => {
     const res = await configQ.refetch();
@@ -80,36 +78,52 @@ export default function MaskPage() {
       toast.error(msg || "获取最新配置失败，请重试");
       return null;
     }
-    return res.data ?? null;
-  };
-  const patch = async (p: Partial<MaskConfig>) => {
-    const fresh = await refreshConfig();
-    if (!fresh) return;
-    put({ ...fresh, ...p });
-  };
-  const addTerm = async (term: MaskConfigTerm) => {
-    const fresh = await refreshConfig();
-    if (!fresh) return;
-    const freshTerms = fresh.custom_terms ?? [];
-    // 弹窗期间配置可能已更新，以最新数据查重
-    if (freshTerms.some((t) => t.value === term.value)) {
-      toast.error("该敏感词已存在");
-      return;
+    if (typeof res.data?.revision !== "string" || !res.data.revision.trim()) {
+      toast.error(zhCN.mask.missingRevision);
+      return null;
     }
-    put({ ...fresh, custom_terms: [...freshTerms, term] }, () => {
+    return res.data;
+  };
+  const updateLatest = (
+    update: (fresh: MaskConfig) => MaskConfig | null,
+    onDone?: () => void,
+  ) => {
+    writeQueueRef.current = writeQueueRef.current
+      .then(async () => {
+        const fresh = await refreshConfig();
+        if (!fresh) return;
+        const next = update(fresh);
+        if (!next) return;
+        await putMut.mutateAsync(next);
+        onDone?.();
+      })
+      .catch(async (err: unknown) => {
+        toast.error(err instanceof Error && err.message ? err.message : "保存失败");
+        if (err instanceof APIError && err.status === 409) {
+          await configQ.refetch();
+        }
+      });
+  };
+  const addTerm = (term: MaskConfigTerm) => {
+    updateLatest((fresh) => {
+      const freshTerms = fresh.custom_terms ?? [];
+      if (freshTerms.some((t) => t.value === term.value)) {
+        toast.error("该敏感词已存在");
+        return null;
+      }
+      return { ...fresh, custom_terms: [...freshTerms, term] };
+    }, () => {
       setAdding(false);
       toast.success("已添加");
     });
   };
-  const removeTerm = async () => {
-    if (!pendingDelete) return;
-    const fresh = await refreshConfig();
-    if (!fresh) return;
-    // 按词匹配最新快照，避免裸下标错删
-    const next = (fresh.custom_terms ?? []).filter(
-      (t) => t.value !== pendingDelete,
-    );
-    put({ ...fresh, custom_terms: next }, () => {
+  const removeTerm = () => {
+    const term = pendingDelete;
+    if (!term) return;
+    updateLatest((fresh) => ({
+      ...fresh,
+      custom_terms: (fresh.custom_terms ?? []).filter((t) => t.value !== term),
+    }), () => {
       setPendingDelete(null);
       toast.success("已删除");
     });
@@ -144,7 +158,9 @@ export default function MaskPage() {
                   checked={config.enabled}
                   disabled={putMut.isPending}
                   aria-label="全局脱敏总开关"
-                  onCheckedChange={(v) => void patch({ enabled: v })}
+                  onCheckedChange={(enabled) =>
+                    updateLatest((fresh) => ({ ...fresh, enabled }))
+                  }
                 />
                 {config.enabled ? (
                   <Pill tone="success">已启用</Pill>
@@ -208,12 +224,13 @@ export default function MaskPage() {
                                 disabled={putMut.isPending}
                                 aria-label={`启用内置规则 ${r.label}`}
                                 onCheckedChange={(v) =>
-                                  void patch({
+                                  updateLatest((fresh) => ({
+                                    ...fresh,
                                     builtin_rule_switch: {
-                                      ...switchMap,
+                                      ...(fresh.builtin_rule_switch ?? {}),
                                       [r.label]: v,
                                     },
-                                  })
+                                  }))
                                 }
                               />
                             </td>
@@ -309,7 +326,7 @@ export default function MaskPage() {
         pending={putMut.isPending}
         existingValues={terms.map((t) => t.value)}
         onClose={() => setAdding(false)}
-        onSubmit={(term) => void addTerm(term)}
+        onSubmit={addTerm}
       />
 
       {/* 删除确认弹窗 */}
@@ -338,7 +355,7 @@ export default function MaskPage() {
               variant="destructive"
               size="sm"
               loading={putMut.isPending}
-              onClick={() => void removeTerm()}
+              onClick={removeTerm}
             >
               删除
             </Button>

@@ -16,7 +16,7 @@ Status: implemented
 - 进程内请求体共用一把可取消的字节预算，默认 128MiB。读入的压缩字节和解压产出在重叠期间一起计入；压缩缓冲丢弃后只留解压占用。`string(raw.Body)` 是另一份同长度副本，用不等待的 `tryAcquireRelayBodyBudget` 再占一份，避免同一请求拿着第一份额度去等自己。单次预留大于整份预算、或副本放不下时直接 `ErrRelayBodyTooLarge`（HTTP 413）。暂时不够则等待其他请求释放，请求 ctx 取消就返回且不占额度。失败、取消、脱敏失败和 panic 都归还额度。脱敏失败走 `markFailed`；panic 走 `abandonUnfinishedRequest`，已是终态则不改写。两条路径都会把常驻正文截到 64KiB。413 不记成员冷却，和渠道并发槽位满一样只拒绝本次准入，不另建指标。
 - 粘合、上游会话号和脱敏共用 `sessionScopeKey`。`apiKeyID>0` 仍是 `apiKeyID:sessionKey`，不把脱敏键剥回原文。`apiKeyID<=0` 加稳定前缀 `console:`，该前缀不以数字开头，不会和数字隔离键相撞。客户端标识仍只读 `X-Session-Id`，没有再用 `x-opencode-session`。不收首条消息、`conversation_id` 或其他头。原文超过 256 字节视为无会话。粘合表单组仍是 4096，跨组合计 16384；满时先清过期，仍满则新会话不建立粘合，已有会话续期不受影响。
 - 脱敏会话只有 `Recall` 写出占位符才进入持久表。未命中的临时映射在 `End` 时丢掉，不占条数。持久表上限 4096，超限淘汰最久未访问的一条。已入表的会话在后续未命中时保留并续期，下次命中仍复用占位符。响应侧仍是「这次请求有命中才把映射交给还原」。
-- 污染流静默截断，不再调用 `terminalStreamFrames`。服务端仍按失败定稿并计提交后失败。缺哨兵但终止原因合法的完整流（如 MiniMax 不发 `[DONE]`）继续合成正常收尾。
+- 污染流静默截断，服务端按失败定稿并计提交后失败。上游已发合法终止原因且正常读完时，`missingStreamSentinel` 只补缺失的 Chat `[DONE]` 或 Anthropic `message_stop`。重复发送默认终止原因会改变工具调用等轮次的真实终态。补发经 `writeEvent` 写出，写入报错或字节数不足时保留已聚合用量，按下游写失败处理，不累计成员失败。
 
 ## 备选方案
 
@@ -37,3 +37,5 @@ Status: implemented
 - 粘合与 `sessionUUIDFor` 用例覆盖不同 API Key、控制台前缀、超长键和跨组条数上限。
 - 脱敏表用例覆盖未命中不入表、命中复用、超限淘汰最旧。
 - 污染流用例覆盖 OpenAI Chat、Anthropic 和 Responses：下游没有成功终止帧，请求状态为失败。缺 `[DONE]` 的合法完整流仍成功收尾。
+- `TestMissingStreamSentinel` 检查各协议补发内容。`TestMissingSentinelWriteFailure` 覆盖写入报错和短写，检查请求终态、用量与成员状态。
+- `TestCollapsedStreamPreservesOutput` 检查 Chat 文本块和 Responses 完成事件在非流式折叠后保留正文。

@@ -22,7 +22,7 @@ NovaVeil 的聚合分组（如 `auto`）把客户端请求的分组名当成模�
 - **非流式**：OpenAI Chat / Anthropic Messages / OpenAI Responses / Embedding 的非流式响应均用顶层 `model`，统一 `sjson.SetBytes(body, "model", …)`；不含 `model` 的响应体（图片/音频等）原样返回，不凭空注入。
 - **流式**：OpenAI Chat 每 chunk 的顶层 `model`；Anthropic `message_start` 里的 `message.model`；Responses `response.*` 事件里的 `response.model`；Embedding 不流式。只改写已存在字段，`[DONE]`/`ping`/`content_block_delta` 等无 model 的事件原样返回。
 
-Gemini（`APIFormatGeminiContents`）只作上游渠道类型、不是客户端入口协议（`Forward` 仅接 Chat/Responses/Anthropic/Embedding/图片/音频/视频），客户端响应里不会出现 Gemini 的 `modelVersion`，故无需处理。合成终止帧（`terminalStreamFrames`）的 Chat model 为空串、Anthropic/Responses 无 model 字段，不泄露真实名，不改写。
+Gemini（`APIFormatGeminiContents`）只作上游渠道类型、不是客户端入口协议（`Forward` 仅接 Chat/Responses/Anthropic/Embedding/图片/音频/视频），客户端响应里不会出现 Gemini 的 `modelVersion`，故无需处理。流式回显统一在 `writeEvent` 中执行。`missingStreamSentinel` 只补缺失的 `[DONE]` 或 `message_stop`，两者均无 `model` 字段，原样写出。
 
 实现集中在 `internal/relay/echo_model.go`（`echoNonStreamResponseModel` / `echoStreamResponseModel`），用 `gjson` 判存在 + `sjson` 点状改写，与仓库既有改写手法一致。
 

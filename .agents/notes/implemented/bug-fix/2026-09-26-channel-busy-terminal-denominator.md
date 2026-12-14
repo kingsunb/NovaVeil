@@ -15,9 +15,10 @@ Status: implemented
 
 ## 决定
 
-- 新增 `routableLeafCount(top model.Group) int`（route.go）：从顶层分组沿引用链展开，只统计**非引用**且**渠道未禁用**的叶子成员。引用成员递归展开进目标分组；禁用渠道成员跳过；沿链用 `visited` 按分组 ID 去重截断环形/复引用，与转发解析 `resolveGroupRefChainWithContext` 的防环口径一致。
-- 满载终止判定改为 `len(busyRejected) >= routableLeafCount(hops[0].group)`（handler.go）：分母从顶层分组（`hops[0].group`）数可达叶子，而非当前叶子分组的 `group.Items`。冷却成员仍计入——冷却到期后会被重试并可能满载，计入可避免过早按 503 终止；禁用成员与引用成员排除，因为它们不可能进入 `busyRejected`。
-- 确定性 4xx 快失败路径同样改为 `len(nonRetryable) >= routableLeafCount(hops[0].group)`（handler.go）：与满载共用同一个分母助手与口径，消除同源的两个失败方向。
+- `routableLeaves` 从顶层沿引用收集非禁用叶子成员的编号。手动分组只展开当前成员，多个分支指向同一分组时只统计一次。冷却成员到期后可能恢复，仍计入候选。
+- `rejections` 记录本次请求已排除的成员与原因。每次选路都跳过整个集合，避免两个满载成员相互轮换。无法解析的引用只跳过失败那一跳，等待重扫后可重新解析。
+- 若满载叶子所在的引用再次被选中，引用解析会因没有可选成员而失败，多消耗一轮，还会清除其他会话指向该引用的粘合。`scanRoutableLeaves` 在当轮按分组编号记住空组、叶子全被排除、仍有候选三种结果，仅将叶子全被排除的非空引用加入 `selectionSkipped`。空组继续按引用解析失败处理。
+- `exhaustedRequestError` 逐一核对当前候选编号。成员更换后，即使数量相同，新的成员也有尝试机会。满载、手动窗口不足与上游确定性拒绝可以共同耗尽候选。含满载时先返回 503 和重试间隔，其余见[窗口与请求级跳过](2026-10-23-manual-window-only-and-infeasible-skip.md)。
 - 与 `errChannelConcurrencyFull` 的归类修复（`ClassifyError` 把满载哨兵归入 `ErrClassChannelBusy`）同属这批准入语义收口，二者共用"满载是本地准入拒绝而非上游故障"的前提。
 
 ## 备选方案
@@ -28,12 +29,12 @@ Status: implemented
 
 ## 后果
 
-- **收益**：禁用成员、引用成员、冷却成员不再虚高分母，唯一可用成员满载时立即 503+Retry-After；引用链场景不再因叶子分组 `Items` 过小而丢弃顶层尚健康/未尝试的直连成员。确定性 4xx 快失败同享此收益：禁用成员不挡终止，引用目标 4xx 不再提前 400 丢掉顶层健康直连成员。
-- **代价与已知上限**：每次满载/确定性 4xx 命中多一次沿引用链的计数遍历（`groupLookupFunc`/`channelLookupFunc` 均为缓存命中，满载本就低频，开销可忽略）。计数以"当前快照"为口径，与转发解析之间若在单请求内发生分组/渠道配置变更会有一轮快照误差，属既有快照语义内的同源上限，只影响终止与否、不影响是否会错误漏试成员。`refSkips > len(group.Items)`（结构性跳过的退避触发阈值）仍是同类脆口径，但它只影响退避节奏、不影响终态正确性，优先级最低，本次不收口。
+满载和确定性拒绝共用同一组可达成员。代价是每次判定都要遍历引用关系并查询渠道缓存。判定使用当轮分组快照，后续配置变更由下一轮读取。
 
 ## 验证
 
 - `internal/relay/concurrency_admission_test.go` 新增三例：`TestAllChannelsBusyWithDisabledMemberStill503`（组内挂禁用成员时唯一可用成员满载仍 503）、`TestBusyReferenceDoesNotPrematurely503`（引用目标满载时切换到顶层直连成员而非过早 503）、`TestAllChannelsBusyAcrossReferenceChain503`（跨引用链全满载仍 503）。
 - `internal/relay/routable_leaf_count_test.go` 钉死分母语义：沿引用链展开数可达叶子、跳过禁用成员、按分组 ID 去重重复/环形引用、空组与全禁用组返回 0。
 - `internal/relay/keyless_test.go` 新增三例钉死确定性 4xx 同源收口：`TestDeterministic4xxWithDisabledMemberFailsFast`（禁用成员不计分母立即 400）、`TestDeterministic4xxReferenceDoesNotPrematurelyFail`（引用目标 401 切顶层直连而非提前 400）、`TestDeterministic4xxAcrossReferenceChainFailsFast`（跨引用链全员 401 仍按统一 400 终止）。
-- `go build ./...`、`go vet ./...`、`go test ./... -count=1`、`pnpm verify-notes` 全绿；`bash scripts/build.sh --local` 完整构建并本地启动后 `GET /` 返回 200。
+- `TestFailoverPastTwoUnavailableMembers` 验证前两个成员不可用时能到达第三个成员。`TestContextSkipAndUpstreamLimitEndInOneRound` 验证不同原因共同耗尽候选。
+- `TestBusyReferenceSkipsInTwoRoundsAndKeepsOtherSessions` 要求引用内唯一叶子满载后，第二轮即到达健康成员，其他会话仍粘合原引用。`TestRejectedLeavesSkipOnlyExhaustedReferences` 区分重复引用、空组和仍有可选叶子的分支。

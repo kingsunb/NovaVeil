@@ -157,8 +157,7 @@ type Group struct {
 	Items        []GroupItem      `json:"items" gorm:"foreignKey:GroupID;constraint:OnDelete:CASCADE"`                     // 该分组可手动选择或故障转移的分组项; 空集合也显式输出 []。
 }
 
-// MaxGroupRefDepth 分组引用链允许的最大深度(链上分组数上限),
-// 创建/更新的校验与转发时的运行期解析共用同一上限, 防止配置出超长链或环。
+// MaxGroupRefDepth 限制引用跳数。
 const MaxGroupRefDepth = 8
 
 // 分组内一个可选择的成员, 双态二选一:
@@ -180,8 +179,15 @@ type GroupItem struct {
 // 渠道模型 ID 为 0 且携带被引用分组名即引用语义。
 func (i GroupItem) IsGroupRef() bool { return i.ChannelModelID == 0 && i.RefGroupName != "" }
 
+// 草稿成员尚无数据库编号。
+type GroupItemTarget struct {
+	ChannelModelID int    `json:"channel_model_id"`
+	RefGroupName   string `json:"ref_group_name"`
+}
+
 // 分组普通配置和成员变更请求。
 type GroupUpdateRequest struct {
+	ActiveItem    *GroupItemTarget         `json:"active_item,omitempty"`
 	ID            int                      `json:"id" binding:"required"`                                    // 待更新的分组主键。
 	Name          *string                  `json:"name,omitempty"`                                           // Name 仅在名称变更时发送。
 	Mode          *GroupMode               `json:"mode,omitempty" binding:"omitempty,oneof=manual failover"` // Mode 仅在选择模式变更时发送。

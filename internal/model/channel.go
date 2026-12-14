@@ -109,6 +109,7 @@ type ChannelUpdateRequest struct {
 	Key                    *string                       `json:"key,omitempty"`                       // 新的上游访问凭据。
 	Keys                   *[]ChannelKey                 `json:"keys,omitempty"`                      // 新的多 Key 集合, 整体替换; 空数组表示清除并回退旧 Key 字段。
 	Models                 *[]ChannelModel               `json:"models,omitempty"`                    // 新的渠道模型集合。
+	ModelsBaseline         *[]ChannelModel               `json:"models_baseline,omitempty"`            // 模型整体替换前读取的基线。
 	FixedReply             *string                       `json:"fixed_reply,omitempty"`               // 新的固定回复文案, 仅 type=custom 渠道。
 	Proxy                  *bool                         `json:"proxy,omitempty"`                     // 新的代理开关。
 	AutoSync               *bool                         `json:"auto_sync,omitempty"`                 // 新的自动同步开关。

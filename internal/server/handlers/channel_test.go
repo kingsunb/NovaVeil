@@ -1,12 +1,42 @@
 package handlers
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	"github.com/kingsunb/NovaVeil/internal/model"
+	"github.com/kingsunb/NovaVeil/internal/op"
+	"github.com/stretchr/testify/require"
 )
+
+func TestUpdateChannelStaleModelsReturnsConflict(t *testing.T) {
+	ch := newTestChannel(t, t.Context(), "stale-models", "synced-model")
+	t.Cleanup(func() {
+		require.NoError(t, op.ChannelDel(ch.ID, context.Background()))
+	})
+	body, err := json.Marshal(map[string]any{
+		"id":              ch.ID,
+		"models":          []model.ChannelModel{{Name: "draft-model"}},
+		"models_baseline": []model.ChannelModel{},
+	})
+	require.NoError(t, err)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/channel/update", bytes.NewReader(body))
+	updateChannel(c)
+	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), op.ErrChannelModelsConflict.Error())
+	current, err := op.ChannelGet(ch.ID)
+	require.NoError(t, err)
+	require.Equal(t, ch.Models, current.Models)
+}
 
 func TestChannelKeyMaskedLeavesLast4Runes(t *testing.T) {
 	cases := []struct {

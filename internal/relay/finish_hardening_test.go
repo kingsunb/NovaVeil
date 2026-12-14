@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -383,16 +384,66 @@ func TestForwardEarlyEofGetsOneFreeRetryThenCounts(t *testing.T) {
 // failingWriter 在放行指定次数的写入后模拟客户端断开, 用于驱动转发期 clientGone 分支。
 type failingWriter struct {
 	gin.ResponseWriter
-	failAfter int
-	writes    int
+	failAfter  int
+	writes     int
+	shortWrite bool
 }
 
 func (w *failingWriter) Write(p []byte) (int, error) {
 	w.writes++
 	if w.writes > w.failAfter {
+		if w.shortWrite {
+			return len(p) - 1, nil
+		}
 		return 0, errors.New("simulated client gone")
 	}
 	return w.ResponseWriter.Write(p)
+}
+
+func TestMissingSentinelWriteFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		short bool
+		want  string
+	}{
+		{"返回错误", false, "simulated client gone"},
+		{"写入不完整", true, io.ErrShortWrite.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupFailoverTest(t)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeUpstreamSSE(t, w, "", `{"id":"tail","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"answer"}}]}`)
+				writeUpstreamSSE(t, w, "", `{"id":"tail","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":3,"completion_tokens":7,"total_tokens":10}}`)
+			}))
+			defer upstream.Close()
+			ch := createIntegrationChannel(t, "tail", model.ChannelProviderOpenAI, upstream.URL, "tail-model")
+			config := hardeningGroupConfig()
+			config.SessionStickyEnabled = true
+			group := createIntegrationGroup(t, "tail", config, integrationLeafItem(t, ch, "tail-model"))
+			itemID := itemIDByModelName(t, group, "tail-model")
+			engine := gin.New()
+			engine.Use(func(c *gin.Context) {
+				c.Writer = &failingWriter{ResponseWriter: c.Writer, failAfter: 2, shortWrite: tc.short}
+				c.Next()
+			})
+			engine.POST("/v1/chat/completions", Forward(llm.APIFormatOpenAIChatCompletion))
+			body := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"stream":true}`, group.Name)
+			id := nextRequestID()
+			recorder := postRelayJSON(t, engine, "/v1/chat/completions", body, "tail-session", nil)
+			state := requestStateOf(t, id)
+			if state.Status != StatusFailed || !strings.Contains(state.Error, tc.want) || state.Usage.CompletionTokens != 7 {
+				t.Fatalf("补发失败应记错并保留用量，得到 %s，%q，%+v", state.Status, state.Error, state.Usage)
+			}
+			if !strings.Contains(recorder.Body.String(), `"finish_reason":"length"`) || strings.Contains(recorder.Body.String(), "[DONE]") {
+				t.Fatalf("客户端应只收到原始结束原因，得到 %s", recorder.Body.String())
+			}
+			snapshot := routeSnapshot(t, group.ID)
+			if _, sticky := stickyTargetOf(t, group.ID, "tail-session"); sticky || snapshot.Cooldowns[itemID] != 0 || snapshot.PostCommitStrikes[itemID] != 0 {
+				t.Fatal("客户端写失败不应建立粘合或惩罚成员")
+			}
+		})
+	}
 }
 
 // TestForwardClientGoneExemptFromStrikes 验证 clientGone 豁免:

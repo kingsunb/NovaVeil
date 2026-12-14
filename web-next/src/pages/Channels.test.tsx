@@ -388,6 +388,27 @@ describe("<ChannelsPage />", () => {
     expect(screen.getAllByText(/openai-prod/).length).toBeGreaterThanOrEqual(1);
   });
 
+  it("删除渠道后刷新受模型删除影响的查询", async () => {
+    const user = userEvent.setup();
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    const keys = [["groups"], ["model-eval", "rank", "list"], ["token-densities"]];
+    for (const key of keys) client.setQueryData(key, []);
+    mockList([sampleChannel]);
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter><ChannelsPage /></MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await user.click(await screen.findByRole("button", { name: "删除 openai-prod" }));
+    await user.click(screen.getByRole("button", { name: "删除" }));
+    await user.click(screen.getByRole("button", { name: "再次点击确认" }));
+    await waitFor(() => {
+      for (const key of keys) expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+    });
+  });
+
   it("拉取模型：选择模式隐藏 Tab/Footer，提示已存在/可添加", async () => {
     const user = userEvent.setup();
     mockFetch({
@@ -701,7 +722,7 @@ describe("<ChannelsPage />", () => {
     });
   });
 
-  it("渠道代理在管理员界面直接显示完整地址，保存时原样提交", async () => {
+  it("渠道代理显示完整地址，仅修改后提交", async () => {
     const user = userEvent.setup();
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -727,6 +748,8 @@ describe("<ChannelsPage />", () => {
     expect(
       within(dialog).queryByRole("button", { name: "显示代理" }),
     ).not.toBeInTheDocument();
+    await user.clear(proxyInput);
+    await user.type(proxyInput, "http://new.example.com:7890");
 
     await user.click(within(dialog).getByRole("button", { name: /^保存$/ }));
     await waitFor(() => {
@@ -735,7 +758,7 @@ describe("<ChannelsPage />", () => {
       );
       expect(updateCalls.length).toBeGreaterThanOrEqual(1);
       const body = JSON.parse(String(updateCalls.at(-1)?.[1]?.body)) as Record<string, unknown>;
-      expect(body.channel_proxy).toBe(secret);
+      expect(body).toEqual({ id: sampleChannel.id, channel_proxy: "http://new.example.com:7890" });
     });
   });
 
@@ -1141,6 +1164,7 @@ describe("<ChannelsPage /> 渠道优先级行内编辑", () => {
     expect(within(dialog).queryByText("0")).not.toBeInTheDocument();
     expect(within(dialog).queryByRole("combobox", { name: /协议/ })).not.toBeInTheDocument();
 
+    await user.type(within(dialog).getByPlaceholderText(/手动添加模型名/), "zen-new{Enter}");
     await user.click(within(dialog).getByRole("button", { name: /^保存$/ }));
     await waitFor(() => {
       const updateCalls = fetchMock.mock.calls.filter(([url]) =>
@@ -1151,8 +1175,11 @@ describe("<ChannelsPage /> 渠道优先级行内编辑", () => {
         updateCalls[updateCalls.length - 1][1]?.body as string,
       ) as {
         models: Array<{ name: string; upstream_protocol?: string }>;
+        models_baseline: typeof opencode.models;
       };
+      expect(body.models_baseline).toEqual(opencode.models);
       const byName = Object.fromEntries(body.models.map((m) => [m.name, m]));
+      expect(byName["zen-new"]).toBeDefined();
       expect(byName["zen-chat"].upstream_protocol).toBe("chat");
       expect(byName["zen-responses"].upstream_protocol).toBe("responses");
       expect(byName["zen-anthropic"].upstream_protocol).toBe("anthropic");

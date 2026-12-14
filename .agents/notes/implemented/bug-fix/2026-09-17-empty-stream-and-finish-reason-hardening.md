@@ -38,6 +38,10 @@ passthrough 路径（Anthropic 客户端 → Anthropic 上游）不受此缺陷�
 
 `rejectZeroOutput` 先于 `!sawContent && !sawFinishSeen` 执行，确保 `TestReadStreamWindowRejectsExplicitZeroOutput`（上游明确上报 `completion_tokens=0`）仍返回 `errZeroOutput` 而非 `errStreamEarlyEof`，保持错误分类的精确性。
 
+Responses 上游可能把全部输出放在唯一的 `response.completed` 里。若这帧带有非空的 `response.error` 对象，输出可能只是失败前的部分结果。即使状态写着 `completed`，预读阶段仍允许切换渠道，已开始交付时则拦下这帧并记录失败。无错误时再检查 `response.output`，空消息和仅有工具名的未完成调用均不能触发交付。
+
+当前依赖的聚合器只从完成事件取元数据，单帧交付会让日志丢掉正文。因此 `restoreCompletedOutput` 仅在聚合结果没有有效输出时，从已处理的完成事件补回 `output`。已有增量聚合出的正文和用量保持原值。Chat 文本块数组也先临时折叠成字符串供日志聚合，原始事件不变。
+
 ### 修复 2：validChatFinishReason 白名单加入 "other"
 
 在 `validChatFinishReason`（`internal/relay/protocol.go`）的 switch 中增加 `"other"` 分支。`validUnifiedFinishReason` 委托给 `validChatFinishReason`，统一层同步放行。
@@ -62,9 +66,11 @@ axonhub/llm 是外部依赖模块（`github.com/looplj/axonhub/llm`），修改�
 
 - **收益**：转换路径的空流不再被当成功交付，客户端收到明确的错误响应（`errStreamEarlyEof` → 重试 → 耗尽后返回 `暂无可用渠道`）而非误导性的空 `[DONE]`。`finish_reason: "other"` 的响应不再被误判为异常终止，避免对健康响应的无谓重试。
 - **代价与已知上限**：`!sawContent && !sawFinishSeen` 检查在极少数合法空完成场景（模型主动停止且上游不发 `finish_reason`/`stop_reason` 只发 `[DONE]`/`message_stop`）会触发 early_eof 重试。这类上游不符合 OpenAI/Anthropic 协议规范（正常完成应携带终止原因），重试一次后仍空则按失败处理，行为可接受。如果后续发现合规上游被误拦截，可考虑放宽为仅检查 `!sawContent`（不要求 `sawFinishSeen`），但当前选择更保守的口径以防止合成终态漏网。
-- **测试覆盖**：`internal/relay/bug1_regression_test.go` 验证五种空流形态（`[DONE]`-only、`finish_reason`-only、`message_stop`-only、结构帧+`message_stop`、`response.completed`-only）均返回 `errStreamEarlyEof`，覆盖 OpenAI Chat、Anthropic、OpenAI Response 三种客户端协议格式；正常流（内容+终止）和合法空完成（`finish_reason: "stop"` + `[DONE]`、`stop_reason: "end_turn"` + `message_stop`）不受影响。`TestReadStreamWindowOtherFinishReasonExempt` 验证 Bug 1 × Bug 3 交互路径：`finish_reason: "other"` + `[DONE]` 无内容时因 `finishSeen=true` 豁免早期 EOF。`finish_guard_test.go` 的白名单契约表 `TestValidChatFinishReason` 和统一层回归 `TestValidateResponseFinishWhitelist` 均已同步补充 `"other"` 用例。现有测试 `TestReadStreamWindowDeliversWhenUsageMissing` 和 `TestReadStreamWindowRejectsExplicitZeroOutput` 保持通过。
+- `internal/relay/bug1_regression_test.go` 覆盖 Chat、Anthropic、Responses 的空流和合法完成。仅有空 `response.completed` 时仍返回 `errStreamEarlyEof`。`TestReadStreamWindowOtherFinishReasonExempt`、`TestValidChatFinishReason` 和 `TestValidateResponseFinishWhitelist` 覆盖 `"other"` 的窗口、协议和统一层判定。
 
 ## 验证
+
+`TestResponsesCompletedSnapshotNeedsActualOutput` 区分空快照和有效输出。`TestForwardResponsesCompletedSnapshotOnly` 检查单帧交付和日志正文。`TestCompletedSnapshotPreservesAggregatedOutput` 要求已有正文不被完成事件覆盖。
 
 ```
 go test -v -run 'TestReadStreamWindowTerminalWithoutContent|TestReadStreamWindowContentBeforeTerminal|TestValidChatFinishReasonOther' ./internal/relay/

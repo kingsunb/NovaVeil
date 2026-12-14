@@ -16,7 +16,7 @@ import (
 
 // 模型列表与 OpenCode 目录的拉取点，测试替换它们以避免真实网络请求。
 var (
-	fetchChannelModels   = helper.FetchModels
+	fetchChannelModels   = helper.FetchModelsWithGlobalFilter
 	fetchOpencodeCatalog = helper.FetchOpencodeCatalog
 )
 
@@ -59,10 +59,18 @@ func SyncModelsTask() error {
 			log.Warnf("skip syncing models for channel %s: %v", channel.Name, err)
 			continue
 		}
+		globalFilter, err := op.ModelFilterGet()
+		if err != nil {
+			log.Warnf("skip syncing models for channel %s: %v", channel.Name, err)
+			if syncErr == nil {
+				syncErr = fmt.Errorf("获取渠道 %s 的模型列表失败: %w", channel.Name, err)
+			}
+			continue
+		}
 		// 单渠道级超时: 全部渠道共享总预算时, 一个挂死渠道会耗尽 30 分钟预算,
 		// 其余渠道全部被饿死; 单渠道 3 分钟足够完成分页模型列表。
 		fetchCtx, fetchCancel := context.WithTimeout(ctx, 3*time.Minute)
-		fetchModels, err := fetchChannelModels(fetchCtx, channel)
+		fetchModels, err := fetchChannelModels(fetchCtx, channel, globalFilter)
 		if err != nil {
 			if errors.Is(err, helper.ErrModelListTruncated) {
 				log.Warnf("model list truncated for channel %s, keeping existing models: %v", channel.Name, err)
@@ -179,6 +187,11 @@ func SyncModelsTask() error {
 			}
 			autoModels = append(autoModels, cm)
 		}
+		if len(autoModels) == 0 && len(oldAutoModels) > 0 {
+			log.Warnf("skip syncing models for channel %s: no auto models remain after filtering, keeping existing models", channel.Name)
+			fetchCancel()
+			continue
+		}
 		addedModels := make([]string, 0)
 		newAutoNames := make(map[string]struct{}, len(autoModels))
 		for _, channelModel := range autoModels {
@@ -225,10 +238,7 @@ func SyncModelsTask() error {
 		}
 		models = append(models, autoModels...)
 
-		if _, err := op.ChannelUpdate(&model.ChannelUpdateRequest{
-			ID:     channel.ID,
-			Models: &models,
-		}, fetchCtx); err != nil {
+		if err := op.ChannelSyncModels(fetchCtx, channel, models, globalFilter); err != nil {
 			log.Warnf("failed to sync models for channel %s: %v", channel.Name, err)
 			if syncErr == nil {
 				syncErr = fmt.Errorf("更新渠道 %s 的模型失败: %w", channel.Name, err)

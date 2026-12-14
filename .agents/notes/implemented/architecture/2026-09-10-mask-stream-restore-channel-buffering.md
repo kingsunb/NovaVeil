@@ -10,16 +10,11 @@ Status: implemented
 
 `internal/relay/mask/stream_restore.go` 增量还原器：
 
-1. **每个增量文本槽位用独立通道键缓冲**（`DefaultChannel` / `ReasoningChannel` / `ToolChannelPrefix + "<index>"`），半截占位符只在本通道缓冲，不跨字段串；`Push`/`Flush` 委托给 `PushChannel(DefaultChannel, …)`/`FlushChannel(DefaultChannel)`，`FlushChannels` 返回按通道名索引的残留。
-2. **并行工具用 `tool_calls[].index` 标识**（协议标明增量属于第几个工具），数组位置只用于改写当前帧的 JSON 字段。索引必须能精确解码为非负 Go `int`；缺失、负数、溢出以及小数或指数表示（包括 `1.0` / `1e0`）直接报错，不分配默认槽位。补发工具参数使用单元素 `tool_calls` 数组并显式携带原索引，避免按索引构造稀疏数组。
-3. **单字段全部待拼接时只清空该字段**，仍处理同帧的其他正文、推理及工具字段并保留事件元数据；跨通道处理不会因某字段暂无输出而提前退出。
-4. **终止事件前吐净各通道滞留缓冲**，补发用最后一个同通道事件做模板（克隆真实事件保证客户端 SDK 字段校验通过），补发事件不带 `finish_reason`。
-5. 一个 SSE 事件到手立刻还原、立刻下发，首字延迟不等于整段生成时长。
-6. `restoreStreamEvent` 把索引及 JSON 改写错误返回转发器。转发器记录首个错误、抑制当前坏帧并结束流，不补发待拼接残留或成功终止帧。
-
-## 实现边界
-
-第 4 条的模板克隆与终止前补发尚未落地：`handler.go` 的现有补发仍位于事件循环之后，`mask_integration.go` 构造最小增量事件，未缓存最后的真实事件模板。因此这次索引修复只保证补发工具的身份与数组结构，不能作为所有 SDK 的收尾兼容性证明。正文和工具都只读取 `choices[0]`；多 choice（即：一次请求返回多个候选回答）不在当前还原契约内。
+1. 每个增量字段独立缓冲。Chat 使用候选、字段和工具索引，Anthropic 使用内容块索引和字段，Responses 使用输出索引、事件类型和内容或摘要索引。数组位置只定位当前工具字段。缺少工具索引或索引无法解析为非负整数时，转发器中止这条流。
+2. 请求与完整响应共用 `mapMessageStrings`。工具参数中编码成字符串的 JSON 多解析一层。分片参数尚不能完整解析，`PushChannelJSONString` 只转义替换进去的原文，正文则直接写入解码后的字符串。两者使用相同的映射。完整结果与增量各处理一次。
+3. 当前字段全部待拼接时保留空字段和同帧其他内容。闭合占位符后紧跟的单个左括号仍可能属于下一个占位符。每通道保留至多 64 字节待拼接文本。
+4. `maskStream` 只为待拼接通道保留补帧所需的标识和字段结构。为约束这些标识的内存占用，沿用转发器处理 OpenCode 增量时的上限，每条流同时最多 256 个待拼接通道，每份补帧信息最多 16,384 字节。内容块、候选或响应结束前先写该通道的残留。Chat 末帧自带增量时在原字段补尾，以免颠倒文字顺序。补帧不重复发送用量或结束原因。Responses 的事件序号随补帧顺延。补帧与普通事件共用写出、模型名回显和聚合路径。
+5. 还原失败时抑制错误增量并中止转发。异常终止或写入失败后不追加残留。未登记和未闭合的占位符仍保留原样。
 
 ## 备选方案
 
@@ -35,6 +30,4 @@ Status: implemented
 
 ## 验证
 
-流式还原在 `internal/relay/mask/stream_restore.go` + `*_test.go`；接入 `internal/relay/handler.go` 流式分支。设计溯源见 [docs/脱敏开发/03-流式还原设计.md](../../../../docs/脱敏开发/03-流式还原设计.md)。
-
-`internal/relay/mask_integration_test.go` 包含 `0/1` 与 `3/9` 工具索引交错分片、同帧多通道待拼接、非法索引、非零索引补发及转发失败收尾的回归源码。按仓库执行口径，本轮未运行编译与测试；由用户执行 `go test ./internal/relay/... -run 'Test(RestoreStreamEvent|FlushStreamRestorer|ForwardMaskedStream)'`。
+[流式还原设计](../../../../docs/脱敏开发/03-流式还原设计.md) 列出协议字段和测试入口。`TestStream_AllSplitsMatchNonStream` 枚举拆包位置，`TestFlushStreamRestorerBeforeBlockStop` 检查内容块和响应结束顺序，`TestForwardMaskedStreamRejectsInvalidToolIndex` 断言失败后无补帧。

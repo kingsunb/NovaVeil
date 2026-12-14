@@ -35,6 +35,8 @@ type DBDump struct {
 type DBImportResult struct {
 	// RowsAffected contains the rows affected for each table operation (insert/upsert depending on table).
 	RowsAffected map[string]int64 `json:"rows_affected"`
+	// 仅清理实际新增渠道的运行态。
+	ImportedChannelIDs []int `json:"-"`
 }
 
 // DBImportPreview 描述导入预检(dry-run)结果: 不写入任何数据, 仅报告将新增、跳过、

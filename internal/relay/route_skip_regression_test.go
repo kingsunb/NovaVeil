@@ -55,6 +55,90 @@ func chatUpstream(t *testing.T, hits *atomic.Int64, content string) *httptest.Se
 	return server
 }
 
+func TestFailoverPastTwoUnavailableMembers(t *testing.T) {
+	for _, kind := range []string{"busy", "empty-ref", "nested"} {
+		t.Run(kind, func(t *testing.T) {
+			setupFailoverTest(t)
+			resetChannelLimits()
+			config := contextFitRouteConfig()
+			config.MaxRequestRounds = 3
+			var hits atomic.Int64
+			upstream := chatUpstream(t, &hits, "third-available")
+			var items []model.GroupItem
+			for _, name := range []string{"first", "second"} {
+				if kind == "busy" {
+					ch := createIntegrationChannel(t, name, model.ChannelProviderOpenAI, upstream.URL, name)
+					limitChannelConcurrency(t, ch.ID, 1)
+					holdChannelConcurrencySlot(t, ch.ID)
+					items = append(items, integrationLeafItem(t, ch, name))
+				} else {
+					items = append(items, integrationRefItem(createIntegrationGroup(t, name, config).Name))
+				}
+			}
+			healthy := createIntegrationChannel(t, "third", model.ChannelProviderOpenAI, upstream.URL, "third")
+			items = append(items, integrationLeafItem(t, healthy, "third"))
+			group := createIntegrationGroup(t, "three-candidates", config, items...)
+			if kind == "nested" {
+				group = createIntegrationGroup(t, "top", config, integrationRefItem(group.Name))
+			}
+			recorder := postInfeasibleGroup(t, group)
+			if recorder.Code != http.StatusOK || hits.Load() != 1 || !strings.Contains(recorder.Body.String(), "third-available") {
+				t.Fatalf("第三个成员应承载一次，得到 %d 次，状态 %d: %s", hits.Load(), recorder.Code, recorder.Body.String())
+			}
+		})
+	}
+}
+
+func TestContextSkipAndUpstreamLimitEndInOneRound(t *testing.T) {
+	setupFailoverTest(t)
+	config := contextFitRouteConfig()
+	config.MaxRequestRounds = 1
+	config.SessionStickyEnabled = true
+	config.SessionStickySeconds = 300
+	var hits, skipped atomic.Int64
+	reject := fixedStatusUpstream(t, http.StatusRequestEntityTooLarge, contextOverflowRejectionBody, &hits)
+	a := createIntegrationChannel(t, "small", model.ChannelProviderOpenAI, chatUpstream(t, &skipped, "unexpected").URL, "small")
+	b := createIntegrationChannel(t, "large", model.ChannelProviderOpenAI, reject.URL, "large")
+	setIntegrationContextWindow(t, a.ID, "small", 1)
+	group := createIntegrationGroup(t, "mixed-limits", config, integrationLeafItem(t, a, "small"), integrationLeafItem(t, b, "large"))
+	largeID := itemIDByModelName(t, group, "large")
+	bindSessionSticky(group, sessionScopeKey(0, "other"), largeID)
+	engine, path := newIntegrationEngine(llm.APIFormatOpenAIChatCompletion)
+	recorder := postRelayJSON(t, engine, path, longContextBody(group.Name), "active", nil)
+	if recorder.Code != http.StatusRequestEntityTooLarge || hits.Load() != 1 || skipped.Load() != 0 {
+		t.Fatalf("混合拒绝应立即返回 413，得到 %d，调用 %d/%d", recorder.Code, skipped.Load(), hits.Load())
+	}
+	if target, ok := stickyTargetOf(t, group.ID, "other"); !ok || target != largeID {
+		t.Fatalf("413 不应清除其他会话的粘合，得到 %d/%v", target, ok)
+	}
+}
+
+func TestUpstreamContextOverflowOnlyMovesSuccessfulSession(t *testing.T) {
+	setupFailoverTest(t)
+	var rejected, served atomic.Int64
+	limit := fixedStatusUpstream(t, http.StatusBadRequest, contextOverflowRejectionBody, &rejected)
+	a := createIntegrationChannel(t, "limited", model.ChannelProviderOpenAI, limit.URL, "limited")
+	b := createIntegrationChannel(t, "available", model.ChannelProviderOpenAI, chatUpstream(t, &served, "ok").URL, "available")
+	config := model.DefaultGroupRelayConfig()
+	config.MaxRequestRounds = 2
+	group := createIntegrationGroup(t, "overflow-sticky", config, integrationLeafItem(t, a, "limited"), integrationLeafItem(t, b, "available"))
+	limitedID := itemIDByModelName(t, group, "limited")
+	for _, session := range []string{"active", "other"} {
+		bindSessionSticky(group, sessionScopeKey(0, session), limitedID)
+	}
+	engine, path := newIntegrationEngine(llm.APIFormatOpenAIChatCompletion)
+	recorder := postRelayJSON(t, engine, path, longContextBody(group.Name), "active", nil)
+	if recorder.Code != http.StatusOK || rejected.Load() != 1 || served.Load() != 1 {
+		t.Fatalf("超限后应切换一次，得到 %d，调用 %d/%d", recorder.Code, rejected.Load(), served.Load())
+	}
+	if target, ok := stickyTargetOf(t, group.ID, "other"); !ok || target != limitedID {
+		t.Fatalf("其他会话应继续使用原成员，得到 %d/%v", target, ok)
+	}
+	if target, ok := stickyTargetOf(t, group.ID, "active"); !ok || target != itemIDByModelName(t, group, "available") {
+		t.Fatalf("当前会话应绑定成功成员，得到 %d/%v", target, ok)
+	}
+}
+
 func TestContextSkipReleasesDirectMemberHold(t *testing.T) {
 	t.Run("恢复候选", func(t *testing.T) {
 		setupFailoverTest(t)
@@ -158,6 +242,62 @@ func TestStickyExcludedFallsBackToRegularRouting(t *testing.T) {
 	}
 }
 
+func TestRequestSkipPreservesBusySticky(t *testing.T) {
+	stubStickyChannels(t)
+	resetStickyState()
+	t.Cleanup(resetStickyState)
+	group := stickyTestGroup(300, stickyTestItem(21), stickyTestItem(22))
+	key := sessionScopeKey(0, "busy-sticky")
+	bindSessionSticky(group, key, 21)
+	item := pickRefChainHopSkipping(context.Background(), group, key, 0, map[int]bool{21: true})
+	if item.ID != 22 || pickSessionSticky(group, key).ID != 21 {
+		t.Fatal("本次应跳过满载成员，下次仍可复用原粘合")
+	}
+}
+
+func TestBusyReferenceSkipsInTwoRoundsAndKeepsOtherSessions(t *testing.T) {
+	setupFailoverTest(t)
+	resetChannelLimits()
+	config := model.DefaultGroupRelayConfig()
+	config.MaxRequestRounds = 2
+	var busyHits, fallbackHits atomic.Int64
+	busy := createIntegrationChannel(t, "busy", model.ChannelProviderOpenAI, chatUpstream(t, &busyHits, "unexpected").URL, "busy")
+	fallback := createIntegrationChannel(t, "fallback", model.ChannelProviderOpenAI, chatUpstream(t, &fallbackHits, "available").URL, "fallback")
+	limitChannelConcurrency(t, busy.ID, 1)
+	holdChannelConcurrencySlot(t, busy.ID)
+	sub := createIntegrationGroup(t, "busy-sub", config, integrationLeafItem(t, busy, "busy"))
+	top := createIntegrationGroup(t, "busy-top", config, integrationRefItem(sub.Name), integrationLeafItem(t, fallback, "fallback"))
+	refID := itemIDByModelName(t, top, sub.Name)
+	for _, session := range []string{"active", "other"} {
+		bindSessionSticky(top, sessionScopeKey(0, session), refID)
+	}
+
+	engine, path := newIntegrationEngine(llm.APIFormatOpenAIChatCompletion)
+	recorder := postRelayJSON(t, engine, path, longContextBody(top.Name), "active", nil)
+	if recorder.Code != http.StatusOK || busyHits.Load() != 0 || fallbackHits.Load() != 1 {
+		t.Fatalf("引用满载后应在第二轮到达备用成员，得到 %d，调用 %d/%d", recorder.Code, busyHits.Load(), fallbackHits.Load())
+	}
+	if target, ok := stickyTargetOf(t, top.ID, "other"); !ok || target != refID {
+		t.Fatalf("其他会话应保留原引用 %d，得到 %d/%v", refID, target, ok)
+	}
+	if target, ok := stickyTargetOf(t, top.ID, "active"); !ok || target != itemIDByModelName(t, top, "fallback") {
+		t.Fatalf("当前会话应粘合到成功的备用成员，得到 %d/%v", target, ok)
+	}
+}
+
+func TestRequestExhaustionTracksCurrentMemberIDs(t *testing.T) {
+	stubStickyChannels(t)
+	group := stickyTestGroup(300, stickyTestItem(21), stickyTestItem(22))
+	rejected := map[int]error{20: errAllChannelsBusy, 21: errRequestTooLarge}
+	if err := exhaustedRequestError(group, rejected, false); err != nil {
+		t.Fatalf("旧编号不能代替新成员: %v", err)
+	}
+	rejected[22] = errAllChannelsBusy
+	if err := exhaustedRequestError(group, rejected, false); err != errAllChannelsBusy {
+		t.Fatalf("含满载应允许稍后重试: %v", err)
+	}
+}
+
 func TestRefChainStickyHonorsExclude(t *testing.T) {
 	stubRelayEnv(t)
 	resetStickyState()
@@ -186,7 +326,7 @@ func TestManualPickHonorsExcludeAndCandidateCount(t *testing.T) {
 	if item := pickGroupItem(group, 0); item.ID != 11 {
 		t.Fatalf("未排除时应返回 ActiveItemID 11, 实际 %d", item.ID)
 	}
-	if got := routableCandidateCount(group); got != 1 {
+	if got := len(routableLeaves(group)); got != 1 {
 		t.Fatalf("手动模式候选数 = %d, 期望 1", got)
 	}
 
@@ -211,12 +351,12 @@ func TestManualPickHonorsExcludeAndCandidateCount(t *testing.T) {
 		return model.Group{}, fmt.Errorf("group %s not found", name)
 	}
 	t.Cleanup(func() { groupLookupFunc = oldLookup })
-	if got := routableCandidateCount(refGroup); got != 2 {
+	if got := len(routableLeaves(refGroup)); got != 2 {
 		t.Fatalf("手动引用候选数 = %d, 期望 2", got)
 	}
 
 	failover := testFailoverGroup(2, backoffConfig(10, 2, 30), 21, 22)
-	if got := routableCandidateCount(failover); got != 2 {
+	if got := len(routableLeaves(failover)); got != 2 {
 		t.Fatalf("故障转移候选数 = %d, 期望 2", got)
 	}
 }

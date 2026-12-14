@@ -9,6 +9,7 @@ import (
 	"github.com/looplj/axonhub/llm"
 	"github.com/looplj/axonhub/llm/httpclient"
 	"github.com/looplj/axonhub/llm/transformer/openai"
+	"github.com/looplj/axonhub/llm/transformer/openai/responses"
 	"github.com/tidwall/gjson"
 )
 
@@ -80,7 +81,9 @@ func TestStreamEventHasContent(t *testing.T) {
 		{"anthropic message_start", llm.APIFormatAnthropicMessage, `{"type":"message_start"}`, false},
 		{"anthropic ping", llm.APIFormatAnthropicMessage, `{"type":"ping"}`, false},
 		{"responses 文本增量", llm.APIFormatOpenAIResponse, `{"type":"response.output_text.delta","delta":"x"}`, true},
-		{"responses item added", llm.APIFormatOpenAIResponse, `{"type":"output_item.added","item":{}}`, true},
+		{"responses item added without item", llm.APIFormatOpenAIResponse, `{"type":"output_item.added","item":{}}`, false},
+		{"responses empty message added", llm.APIFormatOpenAIResponse, `{"type":"response.output_item.added","item":{"type":"message","status":"in_progress","content":[]}}`, false},
+		{"responses function item added", llm.APIFormatOpenAIResponse, `{"type":"response.output_item.added","item":{"type":"function_call","name":"lookup","arguments":""}}`, false},
 		{"responses created", llm.APIFormatOpenAIResponse, `{"type":"response.created"}`, false},
 	}
 	for _, tc := range cases {
@@ -113,25 +116,17 @@ func TestIsTerminalStreamEvent(t *testing.T) {
 	}
 }
 
-func TestTerminalStreamFrames(t *testing.T) {
-	// 缺 [DONE] 哨兵的完整流仍合成 finish chunk + [DONE]。污染流不再走这条收尾。
-	openaiOk := terminalStreamFrames(llm.APIFormatOpenAIChatCompletion)
-	if len(openaiOk) != 2 || gjson.GetBytes(openaiOk[0].Data, "choices.0.finish_reason").String() != "stop" {
-		t.Fatalf("chat 正常收尾应为 stop finish chunk + [DONE], 得到 %d 帧", len(openaiOk))
+func TestMissingStreamSentinel(t *testing.T) {
+	chat := missingStreamSentinel(llm.APIFormatOpenAIChatCompletion)
+	if chat == nil || string(chat.Data) != "[DONE]" {
+		t.Fatalf("Chat 应只补 [DONE]，得到 %v", chat)
 	}
-
-	anthropicFrames := terminalStreamFrames(llm.APIFormatAnthropicMessage)
-	if len(anthropicFrames) != 2 ||
-		anthropicFrames[0].Type != "message_delta" || anthropicFrames[1].Type != "message_stop" {
-		t.Fatalf("anthropic 终止序列应为 message_delta + message_stop, 得到 %+v", anthropicFrames)
+	anthropic := missingStreamSentinel(llm.APIFormatAnthropicMessage)
+	if anthropic == nil || anthropic.Type != "message_stop" || gjson.GetBytes(anthropic.Data, "type").String() != "message_stop" {
+		t.Fatalf("Anthropic 应只补 message_stop，得到 %v", anthropic)
 	}
-
-	okFrames := terminalStreamFrames(llm.APIFormatOpenAIResponse)
-	if len(okFrames) != 1 || okFrames[0].Type != "response.completed" {
-		t.Fatalf("responses 收尾应为 response.completed, 得到 %v", okFrames)
-	}
-	if gjson.GetBytes(okFrames[0].Data, "response.status").String() != "completed" {
-		t.Fatalf("response.status 应为 completed, 得到 %s", okFrames[0].Data)
+	if frame := missingStreamSentinel(llm.APIFormatOpenAIResponse); frame != nil {
+		t.Fatalf("Responses 不应合成成功事件，得到 %v", frame)
 	}
 }
 
@@ -155,6 +150,103 @@ func TestReadStreamWindowCommitsAtFirstContent(t *testing.T) {
 	// 剩余事件仍可从原流继续读取。
 	if !stream.Next() {
 		t.Fatal("内容信号之后的事件应留在原流中继续转发")
+	}
+}
+
+func TestResponsesWindowWaitsForActualOutput(t *testing.T) {
+	start := sseEvent(`{"type":"response.output_item.added","item":{"type":"message","status":"in_progress","content":[]}}`)
+	empty := sseEvent(`{"type":"response.output_text.delta","delta":""}`)
+	failure := sseEvent(`{"type":"response.failed","response":{"status":"failed","error":{"message":"failed"}}}`)
+	inbound := responses.NewInboundTransformer()
+	stream := &fakeStream{events: []*httpclient.StreamEvent{start, empty, failure}}
+	if window, _, _, err := readStreamWindow(context.Background(), llm.APIFormatOpenAIResponse, inbound, stream); err == nil || len(window) != 0 {
+		t.Fatalf("空消息后失败不应提交响应: %v, %v", window, err)
+	}
+	text := sseEvent(`{"type":"response.output_text.delta","delta":"hello"}`)
+	stream = &fakeStream{events: []*httpclient.StreamEvent{start, text}}
+	if window, _, _, err := readStreamWindow(context.Background(), llm.APIFormatOpenAIResponse, inbound, stream); err != nil || len(window) != 2 {
+		t.Fatalf("应保留前导事件直到首个文本增量: %v, %v", window, err)
+	}
+}
+
+func TestResponsesWindowAcceptsCompleteToolWithoutDelta(t *testing.T) {
+	done := sseEvent(`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","name":"lookup","arguments":"{}","call_id":"call_1"}}`)
+	end := sseEvent(`{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}`)
+	inbound := responses.NewInboundTransformer()
+	stream := &fakeStream{events: []*httpclient.StreamEvent{done, end}}
+	window, _, _, err := readStreamWindow(context.Background(), llm.APIFormatOpenAIResponse, inbound, stream)
+	if err != nil || len(window) != 1 || window[0] != done {
+		t.Fatalf("complete tool rejected: %v, %v", window, err)
+	}
+	empty := &fakeStream{events: []*httpclient.StreamEvent{end}}
+	if _, _, _, err := readStreamWindow(context.Background(), llm.APIFormatOpenAIResponse, inbound, empty); !errors.Is(err, errStreamEarlyEof) {
+		t.Fatalf("empty completion error = %v", err)
+	}
+}
+
+func TestResponsesCompletedSnapshotNeedsActualOutput(t *testing.T) {
+	inbound := responses.NewInboundTransformer()
+	for _, tc := range []struct {
+		item string
+		want bool
+	}{
+		{`{"type":"function_call","name":"lookup","arguments":"{}","call_id":"call_1"}`, true},
+		{`{"type":"message","content":[{"type":"output_text","text":"answer"}]}`, true},
+		{`{"type":"message","content":[]}`, false},
+		{`{"type":"function_call","name":"lookup","arguments":""}`, false},
+	} {
+		end := sseEvent(`{"type":"response.completed","response":{"status":"completed","output":[` + tc.item + `]}}`)
+		stream := &fakeStream{events: []*httpclient.StreamEvent{end}}
+		window, ended, terminal, err := readStreamWindow(context.Background(), llm.APIFormatOpenAIResponse, inbound, stream)
+		if tc.want {
+			if err != nil || len(window) != 1 || !ended || !terminal {
+				t.Fatalf("终帧有完整输出应放行 %s，得到 %v/%v/%v/%v", tc.item, window, ended, terminal, err)
+			}
+		} else if !errors.Is(err, errStreamEarlyEof) {
+			t.Fatalf("终帧缺少有效输出应拒绝 %s，得到 %v", tc.item, err)
+		}
+	}
+}
+
+func TestResponsesCompletedErrorOverridesOutput(t *testing.T) {
+	end := sseEvent(`{"type":"response.completed","response":{"status":"completed","error":{"message":"generation failed"},"output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}]}}`)
+	stream := &fakeStream{events: []*httpclient.StreamEvent{end}}
+	window, _, _, err := readStreamWindow(context.Background(), llm.APIFormatOpenAIResponse, responses.NewInboundTransformer(), stream)
+	var failure *llm.ResponseError
+	if len(window) != 0 || !errors.As(err, &failure) || failure.Detail.Message != "generation failed" {
+		t.Fatalf("完成事件带错时应保留错误并允许切换，得到 %v，错误 %v", window, err)
+	}
+	if !errors.Is(streamEventAbnormalFinish(llm.APIFormatOpenAIResponse, end), errAbnormalFinish) {
+		t.Fatal("已开始交付时应拦下带错的完成事件")
+	}
+}
+
+func TestCompletedSnapshotPreservesAggregatedOutput(t *testing.T) {
+	body := []byte(`{"output":[{"type":"message","content":[{"type":"output_text","text":"delivered"}]}]}`)
+	event := []byte(`{"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"snapshot"}]}]}}`)
+	got, err := restoreCompletedOutput(body, event)
+	if err != nil || string(got) != string(body) {
+		t.Fatalf("终帧不得覆盖已聚合的回答，得到 %s，错误 %v", got, err)
+	}
+}
+
+func TestCollapsedStreamPreservesOutput(t *testing.T) {
+	parts := sseEvent(`{"choices":[{"index":0,"delta":{"content":[{"type":"text","text":"hello"},{"type":"text","text":" world"}]}}]}`)
+	resp := &upstreamResponse{last: true, window: []*httpclient.StreamEvent{
+		parts,
+		sseEvent(`{"choices":[{"index":0,"delta":{"content":"!"},"finish_reason":"stop"}]}`),
+		sseEvent("[DONE]"),
+	}}
+	body, _, err := collapseOpencodeFreeStream(context.Background(), llm.APIFormatOpenAIChatCompletion, resp)
+	if err != nil || gjson.GetBytes(body, "choices.0.message.content").String() != "hello world!" ||
+		!gjson.GetBytes(parts.Data, "choices.0.delta.content").IsArray() {
+		t.Fatalf("文本块与字符串应按序聚合并保留原帧，得到 %s，错误 %v", body, err)
+	}
+	end := sseEvent(`{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"answer"}]}]}}`)
+	resp = &upstreamResponse{last: true, window: []*httpclient.StreamEvent{end}}
+	body, _, err = collapseOpencodeFreeStream(context.Background(), llm.APIFormatOpenAIResponse, resp)
+	if err != nil || gjson.GetBytes(body, "output.0.content.0.text").String() != "answer" {
+		t.Fatalf("完成事件应保留正文，得到 %s，错误 %v", body, err)
 	}
 }
 

@@ -18,6 +18,7 @@ var (
 	ErrEvalQueueModelUnavailable = errors.New("渠道或模型不可用")
 	ErrEvalQueueTaskNotFound     = errors.New("队列任务不存在")
 	ErrEvalQueueTaskConflict     = errors.New("任务状态冲突，仅待执行任务可操作")
+	ErrEvalQueueLeaseLost        = errors.New("评估任务已结束或已由其他执行者接管")
 	ErrEvalQueueMoveBounds       = errors.New("已到队首，无法继续上移")
 )
 
@@ -224,7 +225,8 @@ func ModelEvalQueuePopNext(ctx context.Context, limit int) ([]model.ModelEvalQue
 		if len(tasks) == 0 {
 			return nil
 		}
-		now := time.Now()
+		// 对齐数据库的毫秒精度
+		now := time.Now().UTC().Truncate(time.Millisecond)
 		kept := make([]model.ModelEvalQueueTask, 0, len(tasks))
 		for i := range tasks {
 			res := tx.Model(&model.ModelEvalQueueTask{}).
@@ -239,6 +241,14 @@ func ModelEvalQueuePopNext(ctx context.Context, limit int) ([]model.ModelEvalQue
 			}
 			tasks[i].Status = model.QueueTaskRunning
 			tasks[i].StartedAt = now
+			if tx.Dialector.Name() == "mysql" {
+				// 旧表可能只保留整秒
+				var claimed model.ModelEvalQueueTask
+				if err := tx.Select("started_at").First(&claimed, tasks[i].ID).Error; err != nil {
+					return err
+				}
+				tasks[i].StartedAt = claimed.StartedAt
+			}
 			kept = append(kept, tasks[i])
 		}
 		tasks = kept
@@ -258,7 +268,7 @@ func ModelEvalQueuePopNext(ctx context.Context, limit int) ([]model.ModelEvalQue
 // SQLite 单实例的进程重启入口——那种场景用 ModelEvalQueueResetRunningOnStart，
 // 否则崩溃或 SIGKILL 后任务会卡在 running，直到 15 分钟后再入队打一次上游。
 func ModelEvalQueueResetRunning(ctx context.Context) error {
-	cutoff := time.Now().Add(-evalQueueRunningLease)
+	cutoff := time.Now().UTC().Add(-evalQueueRunningLease)
 	return db.GetDB().WithContext(ctx).Model(&model.ModelEvalQueueTask{}).
 		Where("status = ? AND (started_at = ? OR started_at < ?)", model.QueueTaskRunning, time.Time{}, cutoff).
 		Updates(map[string]interface{}{"status": model.QueueTaskQueued}).Error
@@ -283,19 +293,27 @@ func ModelEvalQueueResetRunningOnStart(ctx context.Context) error {
 		}).Error
 }
 
-// ModelEvalQueueRequeueRunning 把指定的、仍为 running 的任务退回 queued。
-// 调度器停机时只传入本进程派发过的 id。已 MarkDone / stopped 的行 Rows 不匹配，
-// 保持原状，避免把已经完成的评估再送一次上游。ids 为空时不碰表。
-func ModelEvalQueueRequeueRunning(ctx context.Context, ids []int64) error {
-	if len(ids) == 0 {
+func runningEvalLease(tx *gorm.DB, id int64, startedAt time.Time) *gorm.DB {
+	return tx.Model(&model.ModelEvalQueueTask{}).
+		Where("id = ? AND status = ? AND started_at = ?", id, model.QueueTaskRunning, startedAt)
+}
+
+// ModelEvalQueueRequeueRunning 按租约退回任务。
+func ModelEvalQueueRequeueRunning(ctx context.Context, leases map[int64]time.Time) error {
+	if len(leases) == 0 {
 		return nil
 	}
-	return db.GetDB().WithContext(ctx).Model(&model.ModelEvalQueueTask{}).
-		Where("id IN ? AND status = ?", ids, model.QueueTaskRunning).
-		Updates(map[string]interface{}{
-			"status":     model.QueueTaskQueued,
-			"started_at": time.Time{},
-		}).Error
+	return db.GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for id, startedAt := range leases {
+			if err := runningEvalLease(tx, id, startedAt).Updates(map[string]interface{}{
+				"status":     model.QueueTaskQueued,
+				"started_at": time.Time{},
+			}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // ModelEvalQueueMoveUp 仅 queued 且非队首任务与前一 queued 任务交换 position；
@@ -397,15 +415,41 @@ func ModelEvalQueueClear(ctx context.Context) (int, error) {
 	return int(result.RowsAffected), nil
 }
 
-// ModelEvalQueueMarkDone 把任务置 done，回填 EvalID 与脱敏后的 Error、更新 CompletedAt。
-func ModelEvalQueueMarkDone(ctx context.Context, id int64, evalID int64, errMsg string) error {
+// ModelEvalQueueComplete 原子保存评估结果。
+func ModelEvalQueueComplete(ctx context.Context, task model.ModelEvalQueueTask, record *model.ModelEval) error {
+	saved := *record
+	err := db.GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := createModelEval(tx, &saved); err != nil {
+			return err
+		}
+		return markEvalQueueDone(tx, task, saved.ID, saved.Error)
+	})
+	if err != nil {
+		return err
+	}
+	*record = saved
+	return nil
+}
+
+// ModelEvalQueueFail 定稿执行器异常。
+func ModelEvalQueueFail(ctx context.Context, task model.ModelEvalQueueTask, errMsg string) error {
 	errMsg = truncateUTF8Bytes(redactSensitiveText(errMsg), 4096)
-	return db.GetDB().WithContext(ctx).Model(&model.ModelEvalQueueTask{}).
-		Where("id = ?", id).
+	return markEvalQueueDone(db.GetDB().WithContext(ctx), task, 0, errMsg)
+}
+
+func markEvalQueueDone(tx *gorm.DB, task model.ModelEvalQueueTask, evalID int64, errMsg string) error {
+	res := runningEvalLease(tx, task.ID, task.StartedAt).
 		Updates(map[string]interface{}{
 			"status":       model.QueueTaskDone,
 			"eval_id":      evalID,
 			"error":        errMsg,
 			"completed_at": time.Now(),
-		}).Error
+		})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != 1 {
+		return ErrEvalQueueLeaseLost
+	}
+	return nil
 }

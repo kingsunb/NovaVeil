@@ -134,6 +134,9 @@ export default function ChannelsPage() {
       toast.success("已删除");
       setPendingDelete(null);
       qc.invalidateQueries({ queryKey: ["channels"] });
+      void qc.invalidateQueries({ queryKey: ["groups"] });
+      void qc.invalidateQueries({ queryKey: ["model-eval", "rank"] });
+      void qc.invalidateQueries({ queryKey: ["token-densities"] });
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -635,10 +638,7 @@ export default function ChannelsPage() {
       <ChannelEditor
         channel={editing}
         onClose={() => setEditing(null)}
-        onSaved={() => {
-          setEditing(null);
-          qc.invalidateQueries({ queryKey: ["channels"] });
-        }}
+        onSaved={() => setEditing(null)}
       />
 
       {/* 导入弹窗：粘贴或选择文件，批量按导出格式建渠道。 */}

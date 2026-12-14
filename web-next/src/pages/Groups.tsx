@@ -540,10 +540,6 @@ export default function GroupsPage() {
       <GroupEditor
         group={editing}
         onClose={() => setEditing(null)}
-        onSaved={() => {
-          setEditing(null);
-          qc.invalidateQueries({ queryKey: ["groups"] });
-        }}
         routeState={
           editing && editing !== "new" ? runtime.get(editing.id) : undefined
         }
@@ -586,14 +582,12 @@ export default function GroupsPage() {
 function GroupEditor({
   group,
   onClose,
-  onSaved,
   routeState,
   onClearCooldown,
   clearingCooldown,
 }: {
   group: Group | "new" | null;
   onClose: () => void;
-  onSaved: () => void;
   routeState?: GroupRouteState;
   onClearCooldown?: (id: number) => void;
   clearingCooldown?: boolean;
@@ -606,10 +600,7 @@ function GroupEditor({
   const [relayConfig, setRelayConfig] = useState<GroupRelayConfig>(
     DEFAULT_GROUP_RELAY_CONFIG,
   );
-  // 手动模式选中的「当前成员」按 client_uid 记录，而非后端 id。
-  // 新增但尚未保存的成员 id=0，按 id 无法选中；client_uid 对草稿与已保存成员
-  // 都稳定（saved:id / new:n / auto:n），因此添加后即可指定，保存时再解析成
-  // 后端 id 调 setActive —— 保存才真正生效。
+  // 草稿成员尚无数据库编号。
   const [activeUid, setActiveUid] = useState<string | null>(null);
   // Tab 切分「成员」与「路由策略」两个独立页面。
   const [tab, setTab] = useState<"members" | "relay">("members");
@@ -659,7 +650,6 @@ function GroupEditor({
           client_uid: item.client_uid ?? `saved:${item.id}`,
         }));
       // active_item_id 是后端 id；映射到对应成员的 client_uid 作为本地选中态。
-      // 找不到（被删除/数据不一致）时为 null，保存时走回退逻辑。
       const activeItem = sorted.find(
         (it) => it.id === (group.active_item_id ?? 0),
       );
@@ -822,20 +812,27 @@ function GroupEditor({
     ]);
   }
 
+  const waitingForSelection =
+    group && group !== "new" && group.mode === "manual" &&
+    !group.active_item_id && originalItems.length > 0;
+  const selectedDraft =
+    mode === "manual"
+      ? (draftItems.find((item) => item.client_uid === activeUid) ??
+        (waitingForSelection ? undefined : draftItems[0]))
+      : undefined;
+
   const saveMut = useMutation({
     mutationFn: async () => {
-      // 解析手动模式当前选中的成员草稿（按 client_uid）。新增但未保存的成员
-      // id=0，只能用 client_uid 标识；保存时再解析成后端 id 调 setActive。
-      const selectedDraft =
-        mode === "manual" && activeUid
-          ? (draftItems.find((d) => d.client_uid === activeUid) ?? null)
-          : null;
-
+      const activeItem = selectedDraft && {
+        channel_model_id: selectedDraft.channel_model_id,
+        ref_group_name: selectedDraft.ref_group_name ?? "",
+      };
       if (isNew) {
-        const created = await api.createGroup({
+        return api.createGroup({
           name,
           mode,
           active_item_id: 0,
+          active_item: activeItem,
           relay_config: relayConfig,
           items: draftItems.map((d) => ({
             id: 0,
@@ -845,22 +842,6 @@ function GroupEditor({
             priority: d.priority,
           })),
         });
-        // 新成员在创建请求里 id 都是 0；创建成功后把用户选中的成员设为手动模式
-        // 当前成员（避免新建的 manual 分组没有可路由成员）。选中成员是新增的，
-        // 创建后才拿到 id：按 priority（草稿内唯一）在响应里定位解析出 id。
-        // 未选或定位失败时回退到第一条成员。setActive 响应即最终实体。
-        let latest = created;
-        if (mode === "manual" && created.items?.length) {
-          const targetId = selectedDraft
-            ? created.items.find((it) => it.priority === selectedDraft.priority)
-                ?.id
-            : undefined;
-          const idToActivate = targetId ?? created.items[0]?.id;
-          if (idToActivate) {
-            latest = await api.setActiveGroupItem(created.id, idToActivate);
-          }
-        }
-        return latest;
       }
       const diff = buildMemberDiff();
       // 仅向 patch 传递本次实际修改的 relay_config 字段；前端默认 0/undefined
@@ -879,8 +860,9 @@ function GroupEditor({
           relayUpdates[key] = relayConfig[key];
         }
       }
-      let latest = await api.updateGroup({
+      return api.updateGroup({
         id: group!.id,
+        active_item: activeItem,
         name,
         mode,
         relay_config:
@@ -891,36 +873,6 @@ function GroupEditor({
         items_to_update: diff.toUpdate,
         items_to_delete: diff.toDelete,
       });
-      if (mode === "manual") {
-        // 按 client_uid 跟踪的选中态分三种情况解析成后端 id：
-        //  1) 选中已保存成员（id>0）→ 直接 setActive；
-        //  2) 选中未保存新成员（id=0）→ update 后它获得 id，按 priority 在
-        //     响应里定位再 setActive；定位失败回退到第一条已保存成员；
-        //  3) 未选（含原 active 成员被删除）→ 回退到第一条已保存成员，否则清空。
-        if (selectedDraft && selectedDraft.id > 0) {
-          latest = await api.setActiveGroupItem(group!.id, selectedDraft.id);
-        } else if (selectedDraft) {
-          const createdItem = latest.items?.find(
-            (it) => it.priority === selectedDraft.priority,
-          );
-          if (createdItem?.id) {
-            latest = await api.setActiveGroupItem(group!.id, createdItem.id);
-          } else {
-            const fallback = draftItems.find((item) => item.id > 0);
-            latest = await api.setActiveGroupItem(
-              group!.id,
-              fallback?.id ?? null,
-            );
-          }
-        } else {
-          const fallback = draftItems.find((item) => item.id > 0);
-          latest = await api.setActiveGroupItem(
-            group!.id,
-            fallback?.id ?? null,
-          );
-        }
-      }
-      return latest;
     },
     // 与 reorderMut/deleteMut 相同的竞态防护：保存前取消在途轮询 refetch，
     // 避免 30s 兜底轮询的旧响应在乐观更新之后返回、把保存结果覆盖掉。
@@ -940,7 +892,7 @@ function GroupEditor({
         );
       }
       toast.success(isNew ? "已创建" : "已保存");
-      onSaved();
+      void qc.invalidateQueries({ queryKey: ["groups"] });
     },
     onError: (e: Error) => toast.error(e.message || "保存失败"),
   });
@@ -977,8 +929,14 @@ function GroupEditor({
 
   if (!open) return null;
 
+  function closeEditor() {
+    // 解绑旧保存请求的关闭回调。
+    saveMut.reset();
+    onClose();
+  }
+
   return (
-    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
+    <Dialog open={open} onOpenChange={(o) => !o && closeEditor()}>
       <DialogContent
         variant="wide"
         onEscapeKeyDown={(e) => {
@@ -1159,13 +1117,13 @@ function GroupEditor({
                               <input
                                 type="radio"
                                 name="active-group-item"
-                                checked={activeUid === it.client_uid}
+                                checked={selectedDraft?.client_uid === it.client_uid}
                                 onChange={() => setActiveUid(it.client_uid)}
                                 aria-label={`设为当前成员 ${label}`}
                                 className="h-3.5 w-3.5 accent-primary"
                               />
                               当前
-                              {activeUid === it.client_uid && it.id === 0 && (
+                              {selectedDraft?.client_uid === it.client_uid && it.id === 0 && (
                                 <span className="text-ink-subtle">·保存后生效</span>
                               )}
                             </label>
@@ -1576,7 +1534,7 @@ function GroupEditor({
         )}
 
         <DialogFooter>
-          <Button variant="ghost" size="sm" onClick={onClose}>
+          <Button variant="ghost" size="sm" onClick={closeEditor}>
             取消
           </Button>
           <Button
@@ -1595,7 +1553,7 @@ function GroupEditor({
                 relayConfig.member_cooldown_seconds >= 1
               )
             }
-            onClick={() => saveMut.mutate()}
+            onClick={() => saveMut.mutate(undefined, { onSuccess: onClose })}
           >
             保存
           </Button>

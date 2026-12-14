@@ -47,10 +47,8 @@ type Scheduler struct {
 	subMu sync.Mutex
 	subs  map[chan []model.ModelEvalQueueTask]struct{}
 
-	// inflight 是本进程 Pop 出去、尚未确认终态的任务 id。
-	// 停机只退回这里面仍为 running 的行，不碰其它实例的 running，也不把已 done 的再入队。
 	inflightMu sync.Mutex
-	inflight   map[int64]struct{}
+	inflight   map[int64]time.Time
 }
 
 func NewScheduler() *Scheduler {
@@ -114,7 +112,6 @@ func (s *Scheduler) Stop() error {
 	}
 	// 先取消 ctx 让 loop 退出；worker 用的是 ctx 派生上下文，也会被取消。
 	// 未发出或被取消的评估保持 running，等 worker 退出后只把本进程的未完成行退回 queued。
-	// 已经 MarkDone 的任务不在这批更新里，不会再打一次上游。
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -128,43 +125,37 @@ func (s *Scheduler) Stop() error {
 	return nil
 }
 
-func (s *Scheduler) track(id int64) {
+func (s *Scheduler) track(task model.ModelEvalQueueTask) {
 	s.inflightMu.Lock()
 	defer s.inflightMu.Unlock()
 	if s.inflight == nil {
-		s.inflight = make(map[int64]struct{})
+		s.inflight = make(map[int64]time.Time)
 	}
-	s.inflight[id] = struct{}{}
+	s.inflight[task.ID] = task.StartedAt
 }
 
-func (s *Scheduler) untrack(id int64) {
+func (s *Scheduler) untrack(task model.ModelEvalQueueTask) {
 	s.inflightMu.Lock()
 	defer s.inflightMu.Unlock()
-	delete(s.inflight, id)
+	if s.inflight[task.ID].Equal(task.StartedAt) {
+		delete(s.inflight, task.ID)
+	}
 }
 
 // requeueInflight 在 worker 全部退出后，把本进程仍标为 running 的任务退回 queued。
 // 用独立超时：此时 s.ctx 已经取消，不能再拿它写库。
 func (s *Scheduler) requeueInflight() error {
 	s.inflightMu.Lock()
-	ids := make([]int64, 0, len(s.inflight))
-	for id := range s.inflight {
-		ids = append(ids, id)
-	}
-	s.inflightMu.Unlock()
-	if len(ids) == 0 {
+	defer s.inflightMu.Unlock()
+	if len(s.inflight) == 0 {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := op.ModelEvalQueueRequeueRunning(ctx, ids); err != nil {
+	if err := op.ModelEvalQueueRequeueRunning(ctx, s.inflight); err != nil {
 		return err
 	}
-	s.inflightMu.Lock()
-	for _, id := range ids {
-		delete(s.inflight, id)
-	}
-	s.inflightMu.Unlock()
+	s.inflight = nil
 	return nil
 }
 
@@ -230,6 +221,7 @@ func (s *Scheduler) dispatch() {
 	}
 	for i := range tasks {
 		task := tasks[i]
+		s.track(task)
 		s.running.Add(1)
 		s.workerWG.Add(1)
 		go s.runWorker(task)
@@ -241,40 +233,38 @@ func (s *Scheduler) runWorker(task model.ModelEvalQueueTask) {
 	// defer 按注册逆序执行(执行顺序: recover → untrack → running+Notify → workerWG.Done)。
 	// Notify 必须在 running 递减之后触发, 否则 loop 被唤醒时看到的 running 仍占满
 	// 并发槽, 本次唤醒无效、队列可能迟迟不派发下一个任务(RELI-03 defer LIFO)。
-	s.track(task.ID)
 	defer s.workerWG.Done()
 	defer func() {
 		s.running.Add(-1)
 		s.Notify()
 	}()
-	// abandoned 为真表示任务仍是 running（停机取消，或 panic 后 MarkDone 失败）。
-	// 这类 id 留在 inflight，等 Stop 退回 queued；已定稿的从集合去掉。
+	// 未完成任务留给停机回收
 	abandoned := false
 	defer func() {
 		if !abandoned {
-			s.untrack(task.ID)
+			s.untrack(task)
 		}
 	}()
 	defer func() {
 		if r := recover(); r != nil {
 			log.Errorf("eval worker panicked: %v\n%s", r, debug.Stack())
-			// 兜底把队列行置为失败: 若只记日志, 该行将永久停留在 running,
-			// 重启 reset 期间也不再被派发(RELI-02)。MarkDone 失败则留给 Stop / 下次启动回收。
+			if abandoned {
+				return
+			}
 			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), evalSaveTimeout)
-			if err := op.ModelEvalQueueMarkDone(saveCtx, task.ID, 0, fmt.Sprintf("eval worker panic: %v", r)); err != nil {
-				log.Warnf("eval queue mark done after panic: %v", err)
+			defer cancel()
+			err := op.ModelEvalQueueFail(saveCtx, task, fmt.Sprintf("eval worker panic: %v", r))
+			if err != nil && !errors.Is(err, op.ErrEvalQueueLeaseLost) {
+				log.Warnf("eval queue fail task %d after panic: %v", task.ID, err)
 				abandoned = true
 			}
-			cancel()
 		}
 	}()
 	abandoned = s.executeTask(task)
 	s.Publish()
 }
 
-// executeTask 跑完一条评估。返回 true 表示队列行仍是 running（停机取消，或 MarkDone
-// 失败），调用方必须把 id 留在 inflight，由 Stop 退回 queued。返回 false 表示
-// MarkDone 已成功，这次尝试结束，Stop 不会再入队。
+// 返回值表示停机时是否需要回收
 func (s *Scheduler) executeTask(task model.ModelEvalQueueTask) bool {
 	if s.ctx.Err() != nil {
 		// 停机已经开始且上游请求还没发出：不要打上游。
@@ -294,17 +284,18 @@ func (s *Scheduler) executeTask(task model.ModelEvalQueueTask) bool {
 	}
 	evalCtx, cancel := context.WithTimeout(s.ctx, evalTimeout)
 	result, testErr := relay.TestChannelKeyFailover(evalCtx, task.ChannelID, task.ModelName, model.ModelEvalPrompt)
+	// 末次密钥错误可能只保留文本
+	ctxErr := evalCtx.Err()
 	cancel()
-	if testErr != nil && errors.Is(testErr, context.Canceled) {
-		// 停机取消不等于评估完成。不写失败历史、不 MarkDone，避免把未完成的任务
-		// 当成已结束（那样就不会重试），也避免和 Stop 的「只退回 running」竞态。
+	if testErr != nil && (errors.Is(testErr, context.Canceled) || errors.Is(ctxErr, context.Canceled)) {
+		// 停机取消不计入评估失败
 		return true
 	}
 	record.CompletedAt = time.Now()
 	record.LatencyMS = time.Since(started).Milliseconds()
 	if testErr != nil {
 		record.Outcome = model.ModelEvalError
-		if errors.Is(testErr, context.DeadlineExceeded) {
+		if errors.Is(testErr, context.DeadlineExceeded) || errors.Is(ctxErr, context.DeadlineExceeded) {
 			record.Error = "评估超时（最长等待 10 分钟）"
 		} else {
 			record.Error = testErr.Error()
@@ -327,18 +318,23 @@ func (s *Scheduler) executeTask(task model.ModelEvalQueueTask) bool {
 		record.CompletionTokens = result.CompletionTokens
 	}
 
-	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(s.ctx), evalSaveTimeout)
-	defer saveCancel()
+	return s.saveResult(task, record)
+}
 
-	if err := op.ModelEvalCreate(saveCtx, &record); err != nil {
-		log.Warnf("eval save history: %v", err)
-		if markErr := op.ModelEvalQueueMarkDone(saveCtx, task.ID, 0, record.Error); markErr != nil {
-			log.Warnf("eval queue mark done: %v", markErr)
-			return true
-		}
-		return false
+func (s *Scheduler) saveResult(task model.ModelEvalQueueTask, record model.ModelEval) bool {
+	ctx := context.WithoutCancel(s.ctx)
+	saveCtx, saveCancel := context.WithTimeout(ctx, evalSaveTimeout)
+	err := op.ModelEvalQueueComplete(saveCtx, task, &record)
+	saveCancel()
+	if err != nil {
+		log.Warnf("eval queue complete task %d: %v", task.ID, err)
+		return !errors.Is(err, op.ErrEvalQueueLeaseLost)
 	}
-	if _, err := op.ModelEvalPruneTarget(saveCtx, record.ChannelID, record.ModelName); err != nil {
+
+	pruneCtx, pruneCancel := context.WithTimeout(ctx, evalSaveTimeout)
+	_, err = op.ModelEvalPruneTarget(pruneCtx, record.ChannelID, record.ModelName)
+	pruneCancel()
+	if err != nil {
 		log.Warnf("eval prune target: %v", err)
 	}
 	rank := &model.ModelEvalRank{
@@ -356,12 +352,10 @@ func (s *Scheduler) executeTask(task model.ModelEvalQueueTask) bool {
 		LatencyMS:        record.LatencyMS,
 		SourceEvalID:     record.ID,
 	}
-	if err := op.ModelEvalRankUpsert(saveCtx, rank); err != nil {
+	rankCtx, rankCancel := context.WithTimeout(ctx, evalSaveTimeout)
+	defer rankCancel()
+	if err := op.ModelEvalRankUpsert(rankCtx, rank); err != nil {
 		log.Warnf("eval rank upsert: %v", err)
-	}
-	if err := op.ModelEvalQueueMarkDone(saveCtx, task.ID, record.ID, record.Error); err != nil {
-		log.Warnf("eval queue mark done: %v", err)
-		return true
 	}
 	return false
 }

@@ -183,6 +183,8 @@ describe("validateDBDumpImport", () => {
       group_items: [],
       api_keys: [],
       settings: [],
+      client_stats: [],
+      usage_buckets: [],
     });
     const parsed = validateDBDumpImport(text, text.length);
     expect(parsed.version).toBe(3);
@@ -200,6 +202,15 @@ describe("validateDBDumpImport", () => {
   it("channels 字段非数组被拒", () => {
     expect(() => validateDBDumpImport('{"channels": {}}', 16)).toThrow(
       /channels 必须是数组/,
+    );
+  });
+
+  it("client_stats 与 usage_buckets 非数组被拒", () => {
+    expect(() => validateDBDumpImport('{"client_stats": {}}', 19)).toThrow(
+      /client_stats 必须是数组/,
+    );
+    expect(() => validateDBDumpImport('{"usage_buckets": {}}', 20)).toThrow(
+      /usage_buckets 必须是数组/,
     );
   });
 

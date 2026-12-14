@@ -31,6 +31,7 @@ func writeGroupOpError(c *gin.Context, err error) {
 		resp.Error(c, http.StatusConflict, err.Error())
 	case errors.Is(err, op.ErrGroupNameRequired),
 		errors.Is(err, op.ErrGroupItemMissingTarget),
+		errors.Is(err, op.ErrGroupActiveItemInvalid),
 		errors.Is(err, op.ErrGroupDuplicateRef),
 		errors.Is(err, op.ErrGroupDuplicateMember),
 		errors.Is(err, op.ErrGroupSelfReference),
@@ -127,16 +128,19 @@ func getGroupList(c *gin.Context) {
 }
 
 func createGroup(c *gin.Context) {
-	var group model.Group
-	if err := c.ShouldBindJSON(&group); err != nil {
+	var req struct {
+		model.Group
+		ActiveItem *model.GroupItemTarget `json:"active_item"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
 		resp.Error(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := op.GroupCreate(&group, c.Request.Context()); err != nil {
+	if err := op.GroupCreateWithActiveItem(&req.Group, req.ActiveItem, c.Request.Context()); err != nil {
 		writeGroupOpError(c, err)
 		return
 	}
-	resp.Success(c, group)
+	resp.Success(c, req.Group)
 }
 
 func updateGroup(c *gin.Context) {

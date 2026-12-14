@@ -322,8 +322,8 @@ describe("api 关键 endpoint 路径", () => {
     });
   });
 
-  it("exportSettings / importSettings 走正确方法", async () => {
-    const dump = { version: 1, settings: [] };
+  it("导出、预检和增量导入走正确 endpoint", async () => {
+    const dump = { version: 4, settings: [] };
     const fetch = vi.fn((url: string) =>
       Promise.resolve(
         url.includes("/setting/export")
@@ -331,16 +331,23 @@ describe("api 关键 endpoint 路径", () => {
               status: 200,
               headers: { "content-type": "application/json" },
             })
-          : ok({ rows_affected: {} }),
+          : url.includes("dry_run=true")
+            ? ok({ summary: { new: {}, skipped: {}, updated: {} }, can_import: true })
+            : ok({ rows_affected: {} }),
       ),
     );
     vi.stubGlobal("fetch", fetch);
     await api.exportSettings();
     expect(urlOf(fetch.mock.calls[0])).toBe("/api/v1/setting/export");
     expect(methodOf(fetch.mock.calls[0])).toBe("POST");
-    await api.importSettings(dump);
-    expect(urlOf(fetch.mock.calls[1])).toBe("/api/v1/setting/import");
+    await api.previewImportSettings(dump);
+    expect(urlOf(fetch.mock.calls[1])).toBe("/api/v1/setting/import?dry_run=true");
     expect(methodOf(fetch.mock.calls[1])).toBe("POST");
+    expect(jsonBodyOf(fetch.mock.calls[1])).toEqual(dump);
+    await api.importSettings(dump);
+    expect(urlOf(fetch.mock.calls[2])).toBe("/api/v1/setting/import");
+    expect(methodOf(fetch.mock.calls[2])).toBe("POST");
+    expect(jsonBodyOf(fetch.mock.calls[2])).toEqual(dump);
   });
 
   it("listClientStats → GET /log/client-stats", async () => {

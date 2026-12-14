@@ -20,7 +20,7 @@ Status: implemented
 2. **用量有界队列**
    - 新增进程内 `usageBucketWriter`：队列容量 4096，500ms 或 100 条触发 flush；按 `(bucket_at, model_name)` 在内存合并增量，单协程单事务逐行 `OnConflict` 累加。
    - 未启动 writer 时保留同步 UPSERT，兼容测试与嵌入场景；启动后 `RecordUsageBucket`/`RecordErrorBucket` 非阻塞入队。
-   - 队列满时丢弃并累加原子计数，首条及每 1000 条打 `Warn`，`UsageBucketDroppedCount` 可观测，不再静默。
+   - 原策略在队列满时丢弃记录并累加原子计数，首条及每 1000 条打 `Warn`，`UsageBucketDroppedCount` 提供丢弃计数。该策略已由 [用量队列回退与统计窗口对齐](2026-12-13-usage-overflow-fallback-and-window-alignment.md) 取代。
    - 写失败保留批次下轮重试并记录错误；`StopUsageBucketWriter` 先排空队列再最终 flush，错误交给 shutdown 钩子。
    - 启动放在 `op.InitCache` 之后；停止钩子注册在 `task.StopAll` 之后、数据库关闭之前。
    - 不按驱动分支，继续用 GORM `OnConflict` 与事务覆盖 sqlite、mysql、postgres；错误计数进入同一聚合，避免额外队列。
@@ -49,7 +49,7 @@ Status: implemented
 ## 测试
 
 - 渠道并发写后数据库与缓存收敛：`TestChannelConcurrentWritesKeepCacheConsistent`。
-- 用量队列 Stop 排空、100 条批量 flush、满队列丢弃计数。
+- 用量队列停机排空、批量写入、满队列同步回退和计数。
 - 抖动边界（0 与负值不变、正数落在配置值与 1.2 倍之间）与随机性。
 - `markFailed`、`markCanceled`、`finishRound` 后台错误文本保留原文；下游 `downstreamErrorText` 仍按模式脱敏，错误分类不变。
 - 默认总时长与负值回退：`finish_hardening_test.go` 更新为 3600 秒与 3700 秒边界。
@@ -57,7 +57,7 @@ Status: implemented
 ## 后果
 
 - 渠道写路径串行化：管理端修改、自动停用/恢复、缓存刷新会互相等待；`ChannelAutoEnableExpired` 逐条事务持锁时间随到期数量增长。路由读仍无锁。
-- 用量统计最多延迟约 500ms 或 100 条；数据库故障时 pending 可能持续占用内存到队列上限；队列满仍会丢量，但现在有计数与日志。Stop 超时可能留下未落盘批次。
+- 用量统计按 500 毫秒或 100 个不同分桶触发批量写入。数据库故障时待写批次可能持续占用内存，停机超时可能留下未落盘批次。原先队列满时直接丢量，现行同步回退可能增加请求耗时。
 - 新分组默认 1 小时（3600 秒）上限；存量部分配置为 0 的分组仍不限时。需要统一收紧时应通过显式配置或后续迁移，不在本次暗中改变。
 - 所有重试等待最多延长 20%，请求总耗时可能略超截止边界附近；这是避免同步重试的代价。
 - 下游脱敏是模式匹配，未命中已知 Bearer 或字段名的秘密仍可能出现在下游错误文本中；后台/日志保留原文，错误分类保持原始语义。

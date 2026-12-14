@@ -8,9 +8,9 @@ Status: implemented
 
 ## 决定
 
-- `Forward` 在一次请求内维护局部布尔标记 `contextOverflowSeen`，不跨请求共享。确定性 4xx 到达时用既有 `looksLikeContextOverflow` 与 `contextOverflowHints` 判断是否属于上下文超限，不新增第二套探测关键词。
-- 标记口径是“本次请求出现过”，不要求所有失败成员同一原因。混合分组中一个成员上下文超限、另一个成员普通确定性 400 时，最终仍返回上下文超限提示。
-- 候选耗尽分支仍按 `len(nonRetryable) >= routableCandidateCount` 终止；标记为真时用新哨兵 `errContextWindowExceeded` 调用 `rejectRequest`，否则继续使用 `errNoAvailableChannels`。
+- `Forward` 用 `isContextOverflowRejection` 识别上游上下文超限，将 `errContextWindowExceeded` 按成员编号记入本次请求的 `rejections`。上游 413 单独记录，若正文提示上下文超限，则在 413 提示中附加说明。两类拒绝均不计冷却。
+- `exhaustedRequestError` 核对当前可达叶子的排除原因，避免已经移出分组的成员影响终态。若一个成员上下文超限、另一个成员普通确定性 400，候选耗尽时仍返回上下文超限提示。
+- 混合原因按满载 503、请求体过大 413、上游上下文超限 400、其他确定性拒绝 400、手动窗口不足 400 的顺序选取，保留满载时稍后重试的机会。
 - `errContextWindowExceeded` 的固定文案是 `请求上下文超出模型上限，请减少输入或提高模型窗口`。`rejectRequest` 默认状态码为 400，因此无需新增状态映射；上游原始错误正文、渠道信息与 request id 均不进入客户端响应。
 - 清理重试、401/403 换号、Key 轮换、冷却/半开、其它确定性 4xx 的失败记账与排除语义保持不变；OpenCode 兼容渠道与普通分组走同一终态文案。
 

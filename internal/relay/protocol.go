@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"mime/multipart"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/kingsunb/NovaVeil/internal/model"
 	"github.com/looplj/axonhub/llm"
@@ -19,6 +19,7 @@ import (
 	"github.com/looplj/axonhub/llm/transformer/openai"
 	"github.com/looplj/axonhub/llm/transformer/openai/responses"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // upstreamPath 返回客户端协议在标准上游中对应的请求路径。
@@ -251,18 +252,20 @@ func analyzeStreamEvent(format llm.APIFormat, event *httpclient.StreamEvent) str
 		verdict := streamEventVerdict{}
 		switch parsed.Type {
 		case responses.StreamEventTypeResponseCompleted:
-			// 已完成事件仍可能携带非 completed 的终态, 需按 status 与 error 区分成败。
-			if parsed.Response == nil || parsed.Response.Status == nil || *parsed.Response.Status == "" || *parsed.Response.Status == "completed" {
-				verdict.terminal = true
+			verdict.terminal = true
+			// 显式错误优先于完成状态。
+			if parsed.Response != nil && parsed.Response.Error != nil {
+				failure := parsed.Response.Error
+				verdict.abnormalErr = fmt.Errorf("%w: response.completed with error", errAbnormalFinish)
+				verdict.inspectErr = &llm.ResponseError{Detail: llm.ErrorDetail{Code: failure.Code, Message: failure.Message, Type: failure.Type}}
 				return verdict
 			}
-			verdict.terminal = true
-			verdict.abnormalErr = fmt.Errorf("%w: response status %q", errAbnormalFinish, *parsed.Response.Status)
-			if parsed.Response.Error != nil {
-				verdict.inspectErr = &llm.ResponseError{Detail: llm.ErrorDetail{Code: parsed.Response.Error.Code, Message: parsed.Response.Error.Message, Type: parsed.Response.Error.Type}}
-			} else {
-				verdict.inspectErr = &llm.ResponseError{Detail: llm.ErrorDetail{Message: "response " + *parsed.Response.Status, Type: "response_" + *parsed.Response.Status}}
+			if parsed.Response == nil || parsed.Response.Status == nil || *parsed.Response.Status == "" || *parsed.Response.Status == "completed" {
+				verdict.hasContent = responsesOutputHasContent(gjson.GetBytes(event.Data, "response.output"))
+				return verdict
 			}
+			verdict.abnormalErr = fmt.Errorf("%w: response status %q", errAbnormalFinish, *parsed.Response.Status)
+			verdict.inspectErr = &llm.ResponseError{Detail: llm.ErrorDetail{Message: "response " + *parsed.Response.Status, Type: "response_" + *parsed.Response.Status}}
 			return verdict
 		case responses.StreamEventTypeResponseFailed:
 			verdict.terminal = true
@@ -296,17 +299,64 @@ func analyzeStreamEvent(format llm.APIFormat, event *httpclient.StreamEvent) str
 			verdict.inspectErr = &llm.ResponseError{Detail: llm.ErrorDetail{Code: parsed.Code, Message: parsed.Message, Type: "stream_error"}}
 			return verdict
 		}
-		// 增量类事件必然承载内容; item 级 added/done 也视为内容开始,
-		// 覆盖 done-only 形态的上游(如 Codex 式一次性 function_call)。
-		eventType := string(parsed.Type)
-		if strings.HasSuffix(eventType, ".delta") {
-			verdict.hasContent = true
+		if strings.HasSuffix(string(parsed.Type), ".delta") {
+			verdict.hasContent = gjson.GetBytes(event.Data, "delta").String() != ""
 		}
-		verdict.hasContent = verdict.hasContent || eventType == "output_item.added" || eventType == "output_item.done"
+		switch parsed.Type {
+		case responses.StreamEventTypeOutputItemAdded, responses.StreamEventTypeOutputItemDone,
+			"output_item.added", "output_item.done":
+			verdict.hasContent = responsesOutputItemHasContent(gjson.GetBytes(event.Data, "item"), strings.HasSuffix(string(parsed.Type), ".done"))
+		}
 		return verdict
 
 	default:
 		return streamEventVerdict{}
+	}
+}
+
+func responsesOutputHasContent(output gjson.Result) bool {
+	if !output.IsArray() {
+		return false
+	}
+	for _, item := range output.Array() {
+		if responsesOutputItemHasContent(item, false) {
+			return true
+		}
+	}
+	return false
+}
+
+// 聚合器仅提取终帧元数据。
+func restoreCompletedOutput(body, event []byte) ([]byte, error) {
+	if gjson.GetBytes(event, "type").String() != string(responses.StreamEventTypeResponseCompleted) ||
+		responsesOutputHasContent(gjson.GetBytes(body, "output")) {
+		return body, nil
+	}
+	output := gjson.GetBytes(event, "response.output")
+	if !responsesOutputHasContent(output) {
+		return body, nil
+	}
+	return sjson.SetRawBytes(body, "output", []byte(output.Raw))
+}
+
+func responsesOutputItemHasContent(item gjson.Result, done bool) bool {
+	switch item.Get("type").String() {
+	case "":
+		return false
+	case "message", "reasoning":
+		for _, path := range []string{"content", "summary"} {
+			for _, part := range item.Get(path).Array() {
+				if part.Get("text").String() != "" || part.Get("refusal").String() != "" {
+					return true
+				}
+			}
+		}
+		return item.Get("encrypted_content").String() != ""
+	case "function_call", "custom_tool_call":
+		return item.Get("name").String() != "" &&
+			(item.Get("arguments").String() != "" || item.Get("input").String() != "" || item.Get("status").String() == "completed")
+	default:
+		return item.Get("status").String() == "completed" || done
 	}
 }
 
@@ -414,6 +464,9 @@ func analyzeChatStreamEvent(event *httpclient.StreamEvent) streamEventVerdict {
 		}
 		answer := rawStringBytes(choice.Delta.Content) ||
 			rawToolCallsPresent(choice.Delta.ToolCalls)
+		if content := choice.Delta.Content; !answer && len(content) > 0 && content[0] == '[' {
+			answer = chatPartsHaveText(gjson.ParseBytes(content))
+		}
 		reasoning := rawStringBytes(choice.Delta.ReasoningContent)
 		if answer {
 			verdict.hasAnswer = true
@@ -628,20 +681,55 @@ func validateToolArguments(name string, args gjson.Result) error {
 // 非空文本内容(字符串或分片数组)或工具调用; reasoning_content 不算回答。
 func chatMessageHasAnswer(message gjson.Result) bool {
 	content := message.Get("content")
-	switch {
-	case content.Type == gjson.String:
-		if content.Str != "" {
-			return true
-		}
-	case content.IsArray():
-		for _, part := range content.Array() {
-			if text := part.Get("text"); text.Type == gjson.String && text.Str != "" {
-				return true
-			}
-		}
+	if (content.Type == gjson.String && content.Str != "") || (content.IsArray() && chatPartsHaveText(content)) {
+		return true
 	}
 	toolCalls := message.Get("tool_calls")
 	return toolCalls.IsArray() && len(toolCalls.Array()) > 0
+}
+
+func chatPartsHaveText(content gjson.Result) bool {
+	for _, part := range content.Array() {
+		if text := part.Get("text"); text.Type == gjson.String && text.Str != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func aggregateRelayStream(ctx context.Context, format llm.APIFormat, inbound transformer.Inbound, chunks []*httpclient.StreamEvent) ([]byte, llm.ResponseMeta, error) {
+	if format == llm.APIFormatOpenAIChatCompletion {
+		return openai.AggregateStreamChunks(ctx, chunks, decodeChatForAggregation)
+	}
+	body, meta, err := inbound.AggregateStreamChunks(ctx, chunks)
+	if err == nil && format == llm.APIFormatOpenAIResponse && len(chunks) > 0 {
+		body, err = restoreCompletedOutput(body, chunks[len(chunks)-1].Data)
+	}
+	return body, meta, err
+}
+
+// 聚合器只读取字符串正文。
+func decodeChatForAggregation(ctx context.Context, event *httpclient.StreamEvent) (*openai.Response, error) {
+	response, err := openai.DefaultTransformChunk(ctx, event)
+	if err != nil {
+		return nil, err
+	}
+	for _, choice := range response.Choices {
+		if choice.Delta == nil || len(choice.Delta.Content.MultipleContent) == 0 {
+			continue
+		}
+		var text strings.Builder
+		for _, part := range choice.Delta.Content.MultipleContent {
+			if part.Text != nil {
+				text.WriteString(*part.Text)
+			}
+		}
+		if text.Len() > 0 {
+			content := text.String()
+			choice.Delta.Content = openai.MessageContent{Content: &content}
+		}
+	}
+	return response, nil
 }
 
 // streamEventHasContent 判断一个客户端协议流事件是否承载了实际输出内容(文本/推理/工具调用)。
@@ -652,60 +740,13 @@ func streamEventHasContent(format llm.APIFormat, event *httpclient.StreamEvent) 
 	return analyzeStreamEvent(format, event).hasContent
 }
 
-// terminalStreamFrames 在客户端协议缺终止事件时合成正常终止事件序列, 让客户端 SDK 收到
-// 规范的收尾而不是悬挂到超时。只用于缺 [DONE] / message_stop 哨兵、但终止原因已经合法的完整流
-// (如 MiniMax)。污染流不走本函数: 异常 finish 被抑制后静默截断, 不再补成功的 stop/[DONE]。
-// 提交后的流失败同样不走本函数(见转发循环): 流内错误帧无法触发客户端自动重试,
-// 缺失终止事件反而可以(Codex/opencode 等按 stream disconnected 自动重连重试)。
-func terminalStreamFrames(format llm.APIFormat) []*httpclient.StreamEvent {
-	now := time.Now().Unix()
+// 已发结束原因时只补缺失的哨兵。
+func missingStreamSentinel(format llm.APIFormat) *httpclient.StreamEvent {
 	switch format {
 	case llm.APIFormatOpenAIChatCompletion:
-		chunk := map[string]any{
-			"id":      "chatcmpl-novaveil-recovery",
-			"object":  "chat.completion.chunk",
-			"created": now,
-			"model":   "",
-			"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}},
-		}
-		done := &httpclient.StreamEvent{Data: []byte("[DONE]")}
-		if data, err := json.Marshal(chunk); err == nil {
-			return []*httpclient.StreamEvent{{Data: data}, done}
-		}
-		return []*httpclient.StreamEvent{done}
-
+		return &httpclient.StreamEvent{Data: []byte("[DONE]")}
 	case llm.APIFormatAnthropicMessage:
-		delta := map[string]any{
-			"type":  "message_delta",
-			"delta": map[string]any{"stop_reason": "end_turn", "stop_sequence": nil},
-			"usage": map[string]any{"output_tokens": 0},
-		}
-		stop := map[string]any{"type": "message_stop"}
-		deltaData, err1 := json.Marshal(delta)
-		stopData, err2 := json.Marshal(stop)
-		if err1 != nil || err2 != nil {
-			return nil
-		}
-		return []*httpclient.StreamEvent{
-			{Type: "message_delta", Data: deltaData},
-			{Type: "message_stop", Data: stopData},
-		}
-
-	case llm.APIFormatOpenAIResponse:
-		response := map[string]any{
-			"id":         "resp_novaveil_recovery",
-			"object":     "response",
-			"created_at": now,
-			"status":     "completed",
-			"output":     []any{},
-		}
-		payload := map[string]any{"type": "response.completed", "response": response}
-		data, err := json.Marshal(payload)
-		if err != nil {
-			return nil
-		}
-		return []*httpclient.StreamEvent{{Type: "response.completed", Data: data}}
-
+		return &httpclient.StreamEvent{Type: "message_stop", Data: []byte(`{"type":"message_stop"}`)}
 	default:
 		return nil
 	}

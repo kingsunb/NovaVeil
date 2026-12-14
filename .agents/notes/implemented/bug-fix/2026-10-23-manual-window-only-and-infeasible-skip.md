@@ -22,11 +22,13 @@ Status: implemented
 
 ### 413 与上下文超限只对本次请求跳过
 
-转发循环维护 `infeasibleForRequest`（成员 ID 到 413/400 原因码）。成员命中上游 413，或命中 400/404/422 的上下文超限正文时，只记录本次请求级不可用：清除该成员粘合、归还整链探测占用与紧急额度、加入选路跳过集合并立即换下一候选。该路径不调用 `recordRouteFailureIfReal` 或任何冷却入口。
+转发循环维护 [`rejections`（成员编号到拒绝原因）](2026-09-26-channel-busy-terminal-denominator.md)。上游返回 413，或 400/404/422 的正文表明上下文超限时，网关归还整链探测占用与紧急额度，把该成员加入本次请求的跳过集合并尝试下一候选。该路径不调用 `recordRouteFailureIfReal` 或任何冷却入口。
+
+每次请求的大小不同。按成员清空全部会话粘合会让其他仍能用该成员的会话失去绑定。手动窗口过滤和上游超限共用[请求级跳过集合](2026-10-21-context-skip-sticky-manual-route.md)，仅在备用成员成功时更新当前会话的绑定。
 
 413 分支位于通用失败记账之前。上下文超限仍先保留既有 400 清洗重试机会，清洗后再次超限才进入请求级跳过，因此 OpenCode developer 角色修正等既有兼容行为不变。
 
-全部可达候选都请求级不可用时按原因终止：含 413 时返回 `413` 与 `请求体超过上游限制（413），请减小上下文后重试`；仅上下文超限时沿用 `400` 与 `请求上下文超出模型上限，请减少输入或提高模型窗口`。若 413 正文同时命中上下文超限关键词，413 文案追加“输入可能超出上游上下文窗口”，状态码仍为 413。普通确定性 400/404/422 继续累计成员失败并冷却，保持原有快速失败语义。
+全部可达候选均有拒绝记录时，有满载成员则返回 503，其次在含 413 时返回 `413` 与 `请求体超过上游限制（413），请减小上下文后重试`；仅上下文超限时沿用 `400` 与 `请求上下文超出模型上限，请减少输入或提高模型窗口`。若 413 正文同时命中上下文超限关键词，413 文案追加“输入可能超出上游上下文窗口”，状态码仍为 413。普通确定性 400/404/422 继续累计成员失败并冷却，保持原有快速失败语义。
 
 ## 备选方案
 
@@ -47,3 +49,4 @@ Status: implemented
 - `GOTOOLCHAIN=go1.26.10 go test ./internal/relay/... -run 'TestEffectiveContextWindowOnlyUsesManualValue|TestContextFitIgnoresSyncedWindowForFiltering|TestRequestTooLargeSkipsMemberWithoutCooldown|TestContextOverflowSkipsMemberWithoutCooldown|TestAllMembersRequestTooLargeReturns413WithoutCooldown|TestAllMembersContextOverflowReturns400WithoutCooldown|TestOrdinaryDeterministic400StillCoolsMembers' -count=1`
 - `cd web-next && pnpm exec vitest run src/pages/Groups.test.tsx`
 - 请求级不可用用例连续发送两次请求，断言 413/上下文超限成员两次都被尝试，证明没有跨请求冷却或失败累计。
+- `TestContextSkipAndUpstreamLimitEndInOneRound` 与 `TestUpstreamContextOverflowOnlyMovesSuccessfulSession` 覆盖整组拒绝和换路成功时其他会话的绑定。
