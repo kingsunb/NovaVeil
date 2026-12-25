@@ -85,6 +85,18 @@ func TestStreamEventHasContent(t *testing.T) {
 		{"responses empty message added", llm.APIFormatOpenAIResponse, `{"type":"response.output_item.added","item":{"type":"message","status":"in_progress","content":[]}}`, false},
 		{"responses function item added", llm.APIFormatOpenAIResponse, `{"type":"response.output_item.added","item":{"type":"function_call","name":"lookup","arguments":""}}`, false},
 		{"responses created", llm.APIFormatOpenAIResponse, `{"type":"response.created"}`, false},
+		{"responses output_text done", llm.APIFormatOpenAIResponse, `{"type":"response.output_text.done","text":"answer"}`, true},
+		{"responses output_text done empty", llm.APIFormatOpenAIResponse, `{"type":"response.output_text.done","text":""}`, false},
+		{"responses reasoning_text done", llm.APIFormatOpenAIResponse, `{"type":"response.reasoning_text.done","text":"think"}`, true},
+		{"responses reasoning_summary_text done", llm.APIFormatOpenAIResponse, `{"type":"response.reasoning_summary_text.done","text":"summary"}`, true},
+		{"responses refusal done", llm.APIFormatOpenAIResponse, `{"type":"response.refusal.done","refusal":"no"}`, true},
+		{"responses function arguments done", llm.APIFormatOpenAIResponse, `{"type":"response.function_call_arguments.done","arguments":"{}"}`, true},
+		{"responses function arguments done empty", llm.APIFormatOpenAIResponse, `{"type":"response.function_call_arguments.done","arguments":""}`, false},
+		{"responses custom input done", llm.APIFormatOpenAIResponse, `{"type":"response.custom_tool_call_input.done","input":"{}"}`, true},
+		{"responses content part done", llm.APIFormatOpenAIResponse, `{"type":"response.content_part.done","part":{"type":"output_text","text":"answer"}}`, true},
+		{"responses content part done empty", llm.APIFormatOpenAIResponse, `{"type":"response.content_part.done","part":{"type":"output_text","text":""}}`, false},
+		{"responses reasoning summary part done", llm.APIFormatOpenAIResponse, `{"type":"response.reasoning_summary_part.done","part":{"type":"summary_text","text":"summary"}}`, true},
+		{"responses bare custom input done", llm.APIFormatOpenAIResponse, `{"type":"custom_tool_call_input.done","input":"{}"}`, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -179,7 +191,7 @@ func TestResponsesWindowAcceptsCompleteToolWithoutDelta(t *testing.T) {
 		t.Fatalf("complete tool rejected: %v, %v", window, err)
 	}
 	empty := &fakeStream{events: []*httpclient.StreamEvent{end}}
-	if _, _, _, err := readStreamWindow(context.Background(), llm.APIFormatOpenAIResponse, inbound, empty); !errors.Is(err, errStreamEarlyEof) {
+	if _, _, _, err := readStreamWindow(context.Background(), llm.APIFormatOpenAIResponse, inbound, empty); !errors.Is(err, errEmptyCompletion) {
 		t.Fatalf("empty completion error = %v", err)
 	}
 }
@@ -202,7 +214,7 @@ func TestResponsesCompletedSnapshotNeedsActualOutput(t *testing.T) {
 			if err != nil || len(window) != 1 || !ended || !terminal {
 				t.Fatalf("终帧有完整输出应放行 %s，得到 %v/%v/%v/%v", tc.item, window, ended, terminal, err)
 			}
-		} else if !errors.Is(err, errStreamEarlyEof) {
+		} else if !errors.Is(err, errEmptyCompletion) {
 			t.Fatalf("终帧缺少有效输出应拒绝 %s，得到 %v", tc.item, err)
 		}
 	}

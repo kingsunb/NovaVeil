@@ -2,6 +2,8 @@
 
 Status: implemented
 
+> 后续更新（2026-12-25）：Responses 流验证与空完成分类已由[Responses 空完成分类与流式窗口结构诊断](2026-12-25-responses-empty-completion-diagnostics.md)部分演进；本文保留当时修复的背景与决定。
+
 ## 问题
 
 对接 opencode zen 端点（`https://opencode.ai/zen`，`union-alpha` 模型，Anthropic 原生协议）时暴露两个流验证缺陷：
@@ -33,12 +35,12 @@ passthrough 路径（Anthropic 客户端 → Anthropic 上游）不受此缺陷�
 当终止事件（`verdict.terminal == true`）到达时，检查顺序为：
 
 1. **先调用 `rejectZeroOutput`**：如果上游明确上报了 0 输出用量（`usage.CompletionTokens == 0`），返回 `errZeroOutput`（更具体的错误分类，优先于 early_eof）；
-2. **再检查 `!sawContent && !sawFinishSeen`**：如果终止事件前既无内容信号也无白名单内终止原因，返回 `errStreamEarlyEof`。这精确命中"上游 0 字节 + outbound transformer 合成 `[DONE]`"的形态——合成 `[DONE]` 不携带 `finish_reason`，故 `sawFinishSeen` 为 false；
+2. **再检查 `!sawContent && !sawFinishSeen`**：如果终止事件前既无内容信号也无白名单内终止原因，Chat / Anthropic 在合成空终止时返回 `errStreamEarlyEof`。这精确命中"上游 0 字节 + outbound transformer 合成 `[DONE]`"的形态——合成 `[DONE]` 不携带 `finish_reason`，故 `sawFinishSeen` 为 false。Responses 正常完成但无可识别输出的情况现按后续笔记归 `errEmptyCompletion`，不再走这条 early EOF 分支；
 3. **豁免**：如果上游已发白名单内的非空终止原因（如 `finish_reason: "stop"` + `[DONE]`），即使无内容增量也视为合法空完成（模型主动停止），不拦截。这保留了 `TestReadStreamWindowDeliversWhenUsageMissing` 验证的行为。
 
 `rejectZeroOutput` 先于 `!sawContent && !sawFinishSeen` 执行，确保 `TestReadStreamWindowRejectsExplicitZeroOutput`（上游明确上报 `completion_tokens=0`）仍返回 `errZeroOutput` 而非 `errStreamEarlyEof`，保持错误分类的精确性。
 
-Responses 上游可能把全部输出放在唯一的 `response.completed` 里。若这帧带有非空的 `response.error` 对象，输出可能只是失败前的部分结果。即使状态写着 `completed`，预读阶段仍允许切换渠道，已开始交付时则拦下这帧并记录失败。无错误时再检查 `response.output`，空消息和仅有工具名的未完成调用均不能触发交付。
+Responses 上游可能把全部输出放在唯一的 `response.completed` 里。若这帧带有非空的 `response.error` 对象，输出可能只是失败前的部分结果。即使状态写着 `completed`，预读阶段仍允许切换渠道，已开始交付时则拦下这帧并记录失败。无错误时再检查 `response.output`，空消息和仅有工具名的未完成调用均不能触发交付。后续笔记补充：`response.completed` 之前承载实际输出的 done / part 事件现在会先触发提交；只有正常终止仍没有任何可识别输出时才归空完成。
 
 当前依赖的聚合器只从完成事件取元数据，单帧交付会让日志丢掉正文。因此 `restoreCompletedOutput` 仅在聚合结果没有有效输出时，从已处理的完成事件补回 `output`。已有增量聚合出的正文和用量保持原值。Chat 文本块数组也先临时折叠成字符串供日志聚合，原始事件不变。
 
@@ -64,13 +66,13 @@ axonhub/llm 是外部依赖模块（`github.com/looplj/axonhub/llm`），修改�
 
 ## 后果
 
-- **收益**：转换路径的空流不再被当成功交付，客户端收到明确的错误响应（`errStreamEarlyEof` → 重试 → 耗尽后返回 `暂无可用渠道`）而非误导性的空 `[DONE]`。`finish_reason: "other"` 的响应不再被误判为异常终止，避免对健康响应的无谓重试。
+- **收益**：Chat / Anthropic 转换路径的空流不再被当成功交付，客户端收到明确的错误响应（`errStreamEarlyEof` → 重试 → 耗尽后返回 `暂无可用渠道`）而非误导性的空 `[DONE]`。Responses 空完成自 2026-12-25 起由后续笔记接管，见[空完成分类与窗口诊断](2026-12-25-responses-empty-completion-diagnostics.md)。`finish_reason: "other"` 的响应不再被误判为异常终止，避免对健康响应的无谓重试。
 - **代价与已知上限**：`!sawContent && !sawFinishSeen` 检查在极少数合法空完成场景（模型主动停止且上游不发 `finish_reason`/`stop_reason` 只发 `[DONE]`/`message_stop`）会触发 early_eof 重试。这类上游不符合 OpenAI/Anthropic 协议规范（正常完成应携带终止原因），重试一次后仍空则按失败处理，行为可接受。如果后续发现合规上游被误拦截，可考虑放宽为仅检查 `!sawContent`（不要求 `sawFinishSeen`），但当前选择更保守的口径以防止合成终态漏网。
-- `internal/relay/bug1_regression_test.go` 覆盖 Chat、Anthropic、Responses 的空流和合法完成。仅有空 `response.completed` 时仍返回 `errStreamEarlyEof`。`TestReadStreamWindowOtherFinishReasonExempt`、`TestValidChatFinishReason` 和 `TestValidateResponseFinishWhitelist` 覆盖 `"other"` 的窗口、协议和统一层判定。
+- `internal/relay/bug1_regression_test.go` 覆盖 Chat、Anthropic、Responses 的空流和合法完成。Chat / Anthropic 的合成空终止仍返回 `errStreamEarlyEof`；仅有空 `response.completed` 的 Responses 流现返回 `errEmptyCompletion` 并归 `empty_completion`，对应断言已更新。`TestReadStreamWindowOtherFinishReasonExempt`、`TestValidChatFinishReason` 和 `TestValidateResponseFinishWhitelist` 覆盖 `"other"` 的窗口、协议和统一层判定。
 
 ## 验证
 
-`TestResponsesCompletedSnapshotNeedsActualOutput` 区分空快照和有效输出。`TestForwardResponsesCompletedSnapshotOnly` 检查单帧交付和日志正文。`TestCompletedSnapshotPreservesAggregatedOutput` 要求已有正文不被完成事件覆盖。
+`TestResponsesCompletedSnapshotNeedsActualOutput` 区分空快照和有效输出。`TestForwardResponsesCompletedSnapshotOnly` 检查单帧交付和日志正文。`TestCompletedSnapshotPreservesAggregatedOutput` 要求已有正文不被完成事件覆盖。Responses 空完成分类、done / part 内容事件与脱敏窗口诊断由[后续笔记](2026-12-25-responses-empty-completion-diagnostics.md)及 `internal/relay/empty_completion_test.go` 覆盖。
 
 ```
 go test -v -run 'TestReadStreamWindowTerminalWithoutContent|TestReadStreamWindowContentBeforeTerminal|TestValidChatFinishReasonOther' ./internal/relay/

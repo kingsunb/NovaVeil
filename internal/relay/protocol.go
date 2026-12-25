@@ -299,18 +299,35 @@ func analyzeStreamEvent(format llm.APIFormat, event *httpclient.StreamEvent) str
 			verdict.inspectErr = &llm.ResponseError{Detail: llm.ErrorDetail{Code: parsed.Code, Message: parsed.Message, Type: "stream_error"}}
 			return verdict
 		}
-		if strings.HasSuffix(string(parsed.Type), ".delta") {
-			verdict.hasContent = gjson.GetBytes(event.Data, "delta").String() != ""
-		}
-		switch parsed.Type {
-		case responses.StreamEventTypeOutputItemAdded, responses.StreamEventTypeOutputItemDone,
-			"output_item.added", "output_item.done":
-			verdict.hasContent = responsesOutputItemHasContent(gjson.GetBytes(event.Data, "item"), strings.HasSuffix(string(parsed.Type), ".done"))
-		}
+		verdict.hasContent = responsesStreamEventHasContent(string(parsed.Type), event.Data)
 		return verdict
 
 	default:
 		return streamEventVerdict{}
+	}
+}
+
+// 识别 Responses 输出承载事件。
+func responsesStreamEventHasContent(eventType string, data []byte) bool {
+	if strings.HasSuffix(eventType, ".delta") {
+		return gjson.GetBytes(data, "delta").String() != ""
+	}
+	switch strings.TrimPrefix(eventType, "response.") {
+	case "output_item.added", "output_item.done":
+		return responsesOutputItemHasContent(gjson.GetBytes(data, "item"), strings.HasSuffix(eventType, ".done"))
+	case "output_text.done", "reasoning_text.done", "reasoning_summary_text.done":
+		return gjson.GetBytes(data, "text").String() != ""
+	case "refusal.done":
+		return gjson.GetBytes(data, "refusal").String() != ""
+	case "function_call_arguments.done":
+		return gjson.GetBytes(data, "arguments").String() != ""
+	case "custom_tool_call_input.done":
+		return gjson.GetBytes(data, "input").String() != ""
+	case "content_part.added", "content_part.done", "reasoning_summary_part.added", "reasoning_summary_part.done":
+		part := gjson.GetBytes(data, "part")
+		return part.Get("text").String() != "" || part.Get("refusal").String() != ""
+	default:
+		return false
 	}
 }
 
@@ -506,6 +523,9 @@ var errStreamEarlyClose = errors.New("upstream stream closed before the terminal
 // 200 已下发但字节流戛然而止, 属于上游侧异常中断。本轮尚未写给客户端, 可安全换目标重试;
 // 首次发生时对同成员给予一次不计失败的立即重试, 第二次仍提前 EOF 才正常计入失败。
 var errStreamEarlyEof = errors.New("upstream stream ended before any content or terminal event")
+
+// 上游正常完成但未携带可识别输出。
+var errEmptyCompletion = errors.New("upstream completed the response without any output")
 
 // errAbnormalFinish 表示上游在普通数据帧中下发了协议白名单之外的异常终止原因,
 // 例如某上游渠道在 OpenAI 兼容流的普通 chunk 里携带 "finish_reason":"network_error"。

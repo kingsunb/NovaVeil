@@ -13,6 +13,7 @@ import (
 
 	"github.com/kingsunb/NovaVeil/internal/helper"
 	"github.com/kingsunb/NovaVeil/internal/model"
+	"github.com/kingsunb/NovaVeil/internal/op"
 	"github.com/looplj/axonhub/llm"
 	"github.com/looplj/axonhub/llm/httpclient"
 	"github.com/looplj/axonhub/llm/pipeline"
@@ -1314,15 +1315,17 @@ func sendConverted(ctx context.Context, format llm.APIFormat, raw *httpclient.Re
 // 流耗尽且聚合用量明确为 0 时返回 errZeroOutput, 本轮尚未写给客户端, 可安全换目标重试。
 // 流在任何内容信号与协议终止事件之前耗尽(ended 且未 terminated)时返回包装 errStreamEarlyEof 的错误:
 // 上游提前 EOF 属于异常中断, 本轮尚未写给客户端, 按可重试失败处理而不是把空流交付给客户端。
-// 窗口内出现终止事件但全程无内容信号且无白名单内非空终止原因时同样返回 errStreamEarlyEof:
-// 转换 pipeline 的 outbound transformer(如 Anthropic)会向流追加合成终止事件( DoneResponse / [DONE] ),
-// 当上游返回 0 字节 SSE 时该合成事件成为流中唯一事件, 形态上看似正常结束实则空响应。此处拦截以触发重试而非交付空成功。
+// 窗口内出现终止事件但全程无内容信号且无白名单内非空终止原因时:
+// Responses 正常完成事件返回 errEmptyCompletion, 属于协议层空完成而非传输 EOF;
+// 其他协议转换 pipeline 的 outbound transformer 会向流追加合成终止事件(如 Anthropic 的 DoneResponse / [DONE]) ,
+// 上游返回 0 字节 SSE 时该合成事件成为唯一事件, 仍返回 errStreamEarlyEof 以触发一次免费重试。
 // 豁免: 上游已发白名单内的非空终止原因(OpenAI Chat 的 finish_reason / Anthropic 的 stop_reason)时,
 // 即使无内容也视为合法的空完成(模型主动停止), 不拦截以免对合法空响应误判失败。
 // 用量缺失或聚合失败时不做判定, 与"只认明确上报的 0"的口径一致。
 // 窗口内累计事件数/字节数超过 streamWindowMaxEvents/streamWindowMaxBytes 时返回
 // errStreamWindowBudgetExceeded: 首个内容信号前的结构帧通常只有 1-3 个, 超过固定预算
 // 说明上游在持续发送无内容事件(心跳/keepalive/空 ping), 本轮尚未写给客户端, 可安全换目标重试。
+// 失败返回的错误携带 streamWindowError 诊断载体, 保留脱敏且限量的事件类型、输出项类型/数量与用量。
 func readStreamWindow(ctx context.Context, format llm.APIFormat, inbound transformer.Inbound, events streams.Stream[*httpclient.StreamEvent]) ([]*httpclient.StreamEvent, bool, bool, error) {
 	var window []*httpclient.StreamEvent
 	var windowedBytes int
@@ -1335,15 +1338,15 @@ func readStreamWindow(ctx context.Context, format llm.APIFormat, inbound transfo
 		}
 		windowedBytes += len(event.Data)
 		if len(window)+1 > streamWindowMaxEvents || windowedBytes > streamWindowMaxBytes {
-			return nil, false, false, fmt.Errorf("%w: windowed %d events / %d bytes", errStreamWindowBudgetExceeded, len(window)+1, windowedBytes)
+			return nil, false, false, wrapStreamWindowError(fmt.Errorf("%w: windowed %d events / %d bytes", errStreamWindowBudgetExceeded, len(window)+1, windowedBytes), window, event)
 		}
 		// 单次解码取得全部判定(终止/错误/异常终止原因/内容信号), 窗口期避免同一事件反复解析。
 		verdict := analyzeStreamEvent(format, event)
 		if verdict.inspectErr != nil {
-			return nil, false, false, fmt.Errorf("%w: %s", verdict.inspectErr, errBodySnippet(event.Data))
+			return nil, false, false, wrapStreamWindowError(fmt.Errorf("%w: %s", verdict.inspectErr, errBodySnippet(event.Data)), window, event)
 		}
 		if verdict.abnormalErr != nil {
-			return nil, false, false, fmt.Errorf("%w: %s", verdict.abnormalErr, errBodySnippet(event.Data))
+			return nil, false, false, wrapStreamWindowError(fmt.Errorf("%w: %s", verdict.abnormalErr, errBodySnippet(event.Data)), window, event)
 		}
 		window = append(window, event)
 		if verdict.hasContent {
@@ -1353,21 +1356,24 @@ func readStreamWindow(ctx context.Context, format llm.APIFormat, inbound transfo
 			sawFinishSeen = true
 		}
 		if verdict.terminal {
-			// 先检查上游是否明确上报了 0 输出用量(errZeroOutput), 该错误比 early_eof 更具体,
+			// 先检查上游是否明确上报了 0 输出用量(errZeroOutput), 该错误比空完成更具体,
 			// 需在合成终止事件拦截之前返回以保留正确的错误分类。
 			if uerr := rejectZeroOutput(ctx, format, inbound, window); uerr != nil {
-				return nil, false, false, uerr
+				return nil, false, false, wrapStreamWindowError(uerr, window, nil)
 			}
 			// 终止事件前未出现任何内容信号且未出现白名单内的非空终止原因:
 			// 上游返回了空流(0 字节 SSE), 转换 pipeline 的 outbound transformer 会
 			// 追加合成终止事件(如 [DONE]/DoneResponse), 使空流看起来像正常结束。
-			// rejectZeroOutput 此时因 usage 为 nil 已放行, 需在此拦截按 early_eof 处理
-			// 以触发重试或失败, 而不是把空响应当成功交付给客户端。
+			// rejectZeroOutput 此时因 usage 为 nil 已放行, 需在此拦截并触发重试或失败,
+			// 而不是把空响应当成功交付给客户端。
 			// 豁免: 上游已发白名单内的非空终止原因(finish_reason/stop_reason)时, 即使无内容
 			// 也视为合法的空完成(模型主动停止), 不拦截以免对合法空响应误判失败。
 			if !sawContent && !sawFinishSeen {
+				if format == llm.APIFormatOpenAIResponse {
+					return nil, false, false, wrapStreamWindowError(fmt.Errorf("%w: terminal event without preceding content, %d windowed event(s)", errEmptyCompletion, len(window)), window, nil)
+				}
 				tail := errBodySnippet(event.Data)
-				return nil, false, false, fmt.Errorf("%w: terminal event without preceding content or finish signal, %d windowed event(s), tail: %s", errStreamEarlyEof, len(window), tail)
+				return nil, false, false, wrapStreamWindowError(fmt.Errorf("%w: terminal event without preceding content or finish signal, %d windowed event(s), tail: %s", errStreamEarlyEof, len(window), tail), window, nil)
 			}
 			return window, true, true, nil
 		}
@@ -1376,7 +1382,7 @@ func readStreamWindow(ctx context.Context, format llm.APIFormat, inbound transfo
 		}
 	}
 	if err := events.Err(); err != nil {
-		return nil, false, false, err
+		return nil, false, false, wrapStreamWindowError(err, window, nil)
 	}
 	// 走到这里说明流已耗尽且从未出现内容信号与协议终止事件: 提前 EOF, 整轮判失败。
 	// 该形态下不存在"聚合出合法空终止终态"的交付口径, 直接以哨兵错误换目标或免费重试。
@@ -1384,7 +1390,103 @@ func readStreamWindow(ctx context.Context, format llm.APIFormat, inbound transfo
 	if len(window) > 0 {
 		tail = errBodySnippet(window[len(window)-1].Data)
 	}
-	return nil, false, false, fmt.Errorf("%w: upstream closed the stream after %d windowed event(s), tail: %s", errStreamEarlyEof, len(window), tail)
+	return nil, false, false, wrapStreamWindowError(fmt.Errorf("%w: upstream closed the stream after %d windowed event(s), tail: %s", errStreamEarlyEof, len(window), tail), window, nil)
+}
+
+const (
+	streamDiagnosticEventTypeLimit  = 64
+	streamDiagnosticOutputTypeLimit = 32
+	streamDiagnosticLabelLimit      = 64
+	streamDiagnosticRawLabelLimit   = 96
+)
+
+type streamWindowError struct {
+	err         error
+	Diagnostics StreamDiagnostics
+}
+
+func (e *streamWindowError) Error() string { return e.err.Error() }
+
+func (e *streamWindowError) Unwrap() error { return e.err }
+
+func streamDiagnosticLabel(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	raw = truncateUTF8Bytes(raw, streamDiagnosticRawLabelLimit)
+	raw = op.RedactSensitiveText(raw)
+	return truncateUTF8Bytes(raw, streamDiagnosticLabelLimit)
+}
+
+func collectStreamDiagnostics(window []*httpclient.StreamEvent, current *httpclient.StreamEvent) StreamDiagnostics {
+	var diagnostics StreamDiagnostics
+	outputTypes := make(map[string]struct{})
+	addOutputType := func(raw string) {
+		label := streamDiagnosticLabel(raw)
+		if label == "" {
+			return
+		}
+		if _, seen := outputTypes[label]; seen {
+			return
+		}
+		if len(diagnostics.OutputItemTypes) >= streamDiagnosticOutputTypeLimit {
+			diagnostics.OutputItemTypesTruncated = true
+			return
+		}
+		outputTypes[label] = struct{}{}
+		diagnostics.OutputItemTypes = append(diagnostics.OutputItemTypes, label)
+	}
+	consume := func(event *httpclient.StreamEvent) {
+		if event == nil || len(event.Data) == 0 {
+			return
+		}
+		eventType := gjson.GetBytes(event.Data, "type").String()
+		if eventType == "" {
+			eventType = event.Type
+		}
+		label := streamDiagnosticLabel(eventType)
+		if label == "" {
+			label = "<empty>"
+		}
+		if len(diagnostics.EventTypes) < streamDiagnosticEventTypeLimit {
+			diagnostics.EventTypes = append(diagnostics.EventTypes, label)
+		} else {
+			diagnostics.EventTypesTruncated = true
+			diagnostics.EventTypes[streamDiagnosticEventTypeLimit-1] = label
+		}
+		switch eventType {
+		case "response.output_item.added", "response.output_item.done", "output_item.added", "output_item.done":
+			addOutputType(gjson.GetBytes(event.Data, "item.type").String())
+		case "response.completed":
+			if output := gjson.GetBytes(event.Data, "response.output"); output.IsArray() {
+				items := output.Array()
+				diagnostics.OutputCount = len(items)
+				for _, item := range items {
+					addOutputType(item.Get("type").String())
+				}
+			}
+		}
+		if usage := gjson.GetBytes(event.Data, "response.usage"); usage.Exists() && usage.IsObject() {
+			diagnostics.Usage = &StreamUsageDiagnostics{
+				InputTokens:  usage.Get("input_tokens").Int(),
+				OutputTokens: usage.Get("output_tokens").Int(),
+				TotalTokens:  usage.Get("total_tokens").Int(),
+			}
+		}
+	}
+	for _, event := range window {
+		consume(event)
+	}
+	consume(current)
+	return diagnostics
+}
+
+func wrapStreamWindowError(err error, window []*httpclient.StreamEvent, current *httpclient.StreamEvent) error {
+	if err == nil {
+		return nil
+	}
+	return &streamWindowError{err: err, Diagnostics: collectStreamDiagnostics(window, current)}
 }
 
 // errBodySnippetLimit 错误文本中允许嵌入的上游报文片段上限(字节):

@@ -527,6 +527,7 @@ export type AttemptOutcome = "success" | "failed" | "canceled";
 
 export type ErrClass =
   | "zero_output"
+  | "empty_completion"
   | "early_eof"
   | "timeout"
   | "client_cancel"
@@ -537,6 +538,21 @@ export type ErrClass =
   | "upstream_error"
   | "client_rejected"
   | "rounds_exhausted";
+
+export interface StreamUsageDiagnostics {
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+}
+
+export interface StreamDiagnostics {
+  event_types?: string[];
+  event_types_truncated?: boolean;
+  output_item_types?: string[];
+  output_item_types_truncated?: boolean;
+  output_count: number;
+  usage?: StreamUsageDiagnostics;
+}
 
 export interface AttemptRecord {
   seq: number;
@@ -562,6 +578,8 @@ export interface AttemptRecord {
   density_source?: "default" | "learned";
   /** 密度已观测样本数，default 时为 0/缺省。 */
   density_samples?: number;
+  /** 流式窗口失败时保留的脱敏结构摘要。 */
+  stream_diagnostics?: StreamDiagnostics;
 }
 
 export interface RequestState {

@@ -36,6 +36,9 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+// 同成员连续空完成上限。
+const emptyCompletionMaxConsecutive = 2
+
 // Forward 按客户端协议承载一个请求的完整转发过程: 解析请求, 定位分组, 循环选目标请求上游, 直至提交响应或请求结束。
 func Forward(format llm.APIFormat) gin.HandlerFunc {
 	var inbound transformer.Inbound
@@ -173,6 +176,7 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 		startedAt := time.Now()                        // 请求进入转发循环的时刻, 用于整体安全截止时间判定。
 		relayConfig := model.DefaultGroupRelayConfig() // 最近一次成功读取的分组 Relay 配置, 分组暂不可得时以默认值兜底。
 		earlyEofRetried := make(map[int]bool)          // 已享受过提前 EOF 免费重试的成员 ID: 每个成员每请求仅免记账重试一次。
+		emptyCompletionStreak := make(map[int]int)     // 各成员本请求连续空完成次数。
 		sanitizeRetried := make(map[int]bool)          // 已享受过 400 清洗重试的成员 ID: 每个成员每请求仅一次。
 		opencodeAccountRetries := make(map[int]int)    // 各成员本请求已换号次数。
 		allCooldownClears := 0                         // 全冷却自动清除并重试的累计次数, 用于线性退避间隔计算。
@@ -192,7 +196,7 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 			}
 			request.markFailed(detail, "", nil)
 			recordErrorLog(request)
-			if _, upstream := UpstreamStatusCode(detail); upstream {
+			if _, upstream := UpstreamStatusCode(detail); upstream || errors.Is(detail, errEmptyCompletion) {
 				detail = errNoAvailableChannels
 			}
 			rejectRequest(c, inbound, detail)
@@ -753,6 +757,11 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 				brief := ""
 				if outcome == AttemptFailed {
 					brief = err.Error()
+					if errors.Is(err, errEmptyCompletion) {
+						emptyCompletionStreak[item.ID]++
+					} else {
+						delete(emptyCompletionStreak, item.ID)
+					}
 				}
 				// 直连免费档 429 停用至 UTC 零点。
 				// 定时任务恢复; 优先于 Key 轮换。
@@ -784,6 +793,9 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 					request.releaseRoundLifecycle()
 					releaseRefChainHops(hops)
 					continue
+				}
+				if outcome == AttemptFailed {
+					request.attachRoundDiagnostics(err)
 				}
 				request.finishRound(outcome, classifyRound(err, ctx, roundCtx), brief)
 				// 先按上游返回时的原始上下文状态分类，再释放本轮生命周期。
@@ -901,7 +913,17 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 				releaseRefChainHops(hops[:len(hops)-1])
 				// 失败计数的唯一入口: 每次错误只累计一次, 业务/基础设施类型及成员切换互不串线。
 				// 达到各自阈值或候选确认失败时立即重新选路, 否则等待后重试当前成员。
-				if recordRouteFailureIfReal(group, item.ID, failureCounts, err) {
+				routeFailureRecorded := recordRouteFailureIfReal(group, item.ID, failureCounts, err)
+				if errors.Is(err, errEmptyCompletion) && emptyCompletionStreak[item.ID] >= emptyCompletionMaxConsecutive {
+					clearSessionStickyByItem(group.ID, item.ID)
+					rejections[item.ID] = err
+					if rejectIfExhausted(hops[0].group) {
+						return
+					}
+					exclude = item.ID
+					continue
+				}
+				if routeFailureRecorded {
 					// 粘合成员已进入冷却, 清除指向它的全部会话粘合; 本请求重扫时不再复用该成员。
 					clearSessionStickyByItem(group.ID, item.ID)
 					exclude = item.ID

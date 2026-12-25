@@ -100,6 +100,7 @@ const STATE_LABEL: Record<string, string> = {
 
 const ERR_CLASS_OPTIONS = [
   "zero_output",
+  "empty_completion",
   "early_eof",
   "timeout",
   "client_cancel",
@@ -1435,6 +1436,13 @@ function AttemptLine({ a }: { a: AttemptRecord }) {
         : inProgress
           ? "进行中"
           : "已取消";
+  const streamDiagnostics = a.stream_diagnostics;
+  const streamEventTypes = streamDiagnostics?.event_types ?? [];
+  const streamEventTrail =
+    streamDiagnostics?.event_types_truncated && streamEventTypes.length > 1
+      ? `${streamEventTypes.slice(0, -1).join(" → ")} → … → ${streamEventTypes[streamEventTypes.length - 1]}`
+      : streamEventTypes.join(" → ");
+  const streamOutputTypes = streamDiagnostics?.output_item_types ?? [];
 
   // 成功尝试：三行布局（渠道+模型+密钥 / 代理 / 首字+耗时）。
   if (a.outcome === "success") {
@@ -1553,6 +1561,28 @@ function AttemptLine({ a }: { a: AttemptRecord }) {
           >
             {a.err_brief}
           </p>
+        </div>
+      )}
+      {streamDiagnostics && (
+        <div
+          data-testid="attempt-stream-diagnostics"
+          className="flex flex-col gap-0.5 pl-5 text-[10px] leading-relaxed text-ink-muted"
+        >
+          {(streamEventTypes.length > 0 || streamDiagnostics.event_types_truncated) && (
+            <span className="mono break-words">
+              流事件 {streamEventTrail || "无"}
+            </span>
+          )}
+          <span className="break-words">
+            输出项类型{" "}
+            {streamOutputTypes.length > 0 ? streamOutputTypes.join("、") : "无"}
+            {streamDiagnostics.output_item_types_truncated ? "（类型已截断）" : ""}
+            {" · "}完成快照输出 {streamDiagnostics.output_count} 项
+            {" · "}
+            {streamDiagnostics.usage
+              ? `用量 输入 ${formatNumber(streamDiagnostics.usage.input_tokens)} / 输出 ${formatNumber(streamDiagnostics.usage.output_tokens)} / 合计 ${formatNumber(streamDiagnostics.usage.total_tokens)}`
+              : "用量未上报"}
+          </span>
         </div>
       )}
       {(a.estimated_tokens != null || a.density != null) && (

@@ -51,6 +51,8 @@
 
 `state.go` 的 RequestState 记录每轮 startRound / finishRound（含渠道 / Key / 代理 / 协议标签与每次尝试轨迹），`OpenRouteStream` 以 SSE 向管理台推送路由状态快照与增量；失败正文截到 64 KiB，API Key 只存尾 4 位。终态请求体与响应体常驻内存的是 64 KiB 预览；**会话留档（`data/conversations/*.jsonl`，0600）存全量终态报文**：请求侧为脱敏后的占位符版，响应侧为还原占位符→原文后的版本（已拍板：预期行为，不修，见 [mask.md](mask.md) 已知边界）。
 
+流式窗口失败的尝试在 `AttemptRecord.stream_diagnostics` 保留结构诊断：事件类型按顺序最多 64 个（超出时保留前 63 个并以最新事件占第 64 位，同时置 `event_types_truncated`）、输出项类型去重最多 32 个、`response.completed` 快照的输出数量，以及上游上报的用量。每个类型标签脱敏并限制在 64 字节内，诊断只保存类型标签与数字，不保存原始正文；管理台时间线单独展示，不受 `err_brief` 截断影响。
+
 ### 渠道诊断测试
 
 单模型、逐密钥、分组成员和模型评估共用 `test.go` 的发送入口。模拟下游协议取已保存渠道的生效协议：Chat → `/v1/chat/completions`，Responses → `/v1/responses`，Anthropic → `/v1/messages`；OpenCode 的模型协议覆盖和完全透传优先级与真实转发一致。固定回复（custom）渠道使用网关支持的 Chat 入站，再经现有转换器适配上游。
@@ -63,7 +65,8 @@
 
 - **模型名即分组名**：客户端不需要知道后端有几条渠道，分组本身就是对外暴露的模型；跨供应商故障转移对客户端完全透明。
 - **非阻塞半开探测**：恢复探测绝不阻塞业务请求；探测胜出只是"候选"，业务二次确认才真正恢复——防止一个抖动渠道在探测成功瞬间被打回 OPEN 的同时又被放进流量。
-- Responses 流中的空消息、空增量和仅含工具名的开始事件缓存在首个有效输出之前。此时收到失败事件仍可切换渠道。完整工具调用可直接触发提交。仅收到 `response.completed` 时，`response.output` 必须含有效输出才能交付。完成事件带有 `response.error` 对象时按失败处理，即使它也带有正文。若聚合正文缺少有效输出，网关从已处理的完成事件补回 `output`，保留已有聚合结果和用量。
+- Responses 流中的空消息、空增量和仅含工具名的开始事件缓存在首个有效输出之前。此时收到失败事件仍可切换渠道。完整工具调用可直接触发提交。输出也可能只在完成事件中交付：`output_text.done`、`reasoning_text.done`、`reasoning_summary_text.done`、`refusal.done`、`function_call_arguments.done`、`custom_tool_call_input.done` 的文本、拒答或工具载荷非空，以及 `content_part.added` / `content_part.done` / `reasoning_summary_part.added` / `reasoning_summary_part.done` 的 `part` 文本或拒答非空时，同样作为内容信号提交；空字段不提交。仅收到 `response.completed` 时，`response.output` 必须含有效输出才能交付。完成事件带有 `response.error` 对象时按失败处理，即使它也带有正文。若聚合正文缺少有效输出，网关从已处理的完成事件补回 `output`，保留已有聚合结果和用量。
+- Responses 正常终止但窗口内没有任何可识别输出时，归 `errEmptyCompletion` 与 `empty_completion`，不按提前 EOF 免费重试；没有终止事件的真实流耗尽，以及 Chat / Anthropic 的合成空终止，仍归 `early_eof`。空完成按业务失败计账：同一请求中，同一成员首次空完成仍遵循现有重试规则，连续第二次空完成后只在本请求余下部分被拒绝，不因冷却清除或重试配置被复用；其他候选照常尝试。该上限是请求内局部状态，不新增配置项，也不改变全局默认值。
 - Chat 流的 `delta.content` 支持字符串和文本块数组，两种格式的非空文本都算作回答。流式日志与免费档折叠成 JSON 的响应共用聚合逻辑，按顺序拼接文本块，保留下发的原始事件。上游已发合法终止原因且流正常读完时，网关只补缺失的 Chat `[DONE]` 或 Anthropic `message_stop`。写入报错或字节数不足时保留已聚合用量，按下游写失败处理，不累计成员失败。
 - **提交后失败静默截断**：流已提交给客户端后失败，不补发协议内错误帧。实测 Codex / opencode 等 Agent CLI 对「200 + 流内错误帧」只做异常展示不重试，而对「SSE 流缺终止事件」会整体自动重试——静默截断恰好命中客户端重试路径；服务端仍按失败记账、落错误日志、累计成员连击。
 - **panic 兜底幂等**：转发循环内 recover 后幂等归还探测占用与半开标记（`releaseRefChainProbeHolds` 对无持有的跳为无操作），防止半开泄漏把整组钉死到重启。

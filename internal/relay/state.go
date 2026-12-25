@@ -40,6 +40,7 @@ type ErrClass string
 const (
 	ErrClassZeroOutput      ErrClass = "zero_output"      // 上游明确上报输出 token 为 0, 本轮判无效。
 	ErrClassNoAnswer        ErrClass = "no_answer"        // 上游按 stop 正常收尾但整轮只有推理内容、没有最终回答(思考耗尽输出预算)。
+	ErrClassEmptyCompletion ErrClass = "empty_completion" // 上游正常完成但未携带可识别输出。
 	ErrClassEarlyEof        ErrClass = "early_eof"        // 上游流在产出任何内容与终止事件之前提前关闭(提前 EOF)。
 	ErrClassStreamIdle      ErrClass = "stream_idle"      // 流式转发期相邻事件间隔超过配置的空闲超时。
 	ErrClassStreamBudget    ErrClass = "stream_budget"    // 流式累计事件数/字节数超过配置或安全预算。
@@ -131,6 +132,23 @@ type RequestState struct {
 	tokenDensity op.TokenDensitySnapshot
 }
 
+// StreamUsageDiagnostics 失败窗口内上游终帧上报的用量。
+type StreamUsageDiagnostics struct {
+	InputTokens  int64 `json:"input_tokens"`
+	OutputTokens int64 `json:"output_tokens"`
+	TotalTokens  int64 `json:"total_tokens"`
+}
+
+// StreamDiagnostics 窗口失败时保留的上游结构摘要。
+type StreamDiagnostics struct {
+	EventTypes               []string                `json:"event_types,omitempty"`
+	EventTypesTruncated      bool                    `json:"event_types_truncated,omitempty"`
+	OutputItemTypes          []string                `json:"output_item_types,omitempty"`
+	OutputItemTypesTruncated bool                    `json:"output_item_types_truncated,omitempty"`
+	OutputCount              int                     `json:"output_count"`
+	Usage                    *StreamUsageDiagnostics `json:"usage,omitempty"`
+}
+
 // AttemptRecord 一轮上游尝试的轨迹记录, 面板据此渲染请求的时间线。
 type AttemptRecord struct {
 	Seq             int            `json:"seq"`                        // 轮次序号, 与 Round 一致。
@@ -150,6 +168,8 @@ type AttemptRecord struct {
 	Density         float64        `json:"density,omitempty"`          // 本轮生效的 token 密度。
 	DensitySource   string         `json:"density_source,omitempty"`   // 密度来源: default(未观测)/learned(真实流量)。
 	DensitySamples  int64          `json:"density_samples,omitempty"`  // 密度已观测样本数, default 时为 0。
+
+	StreamDiagnostics *StreamDiagnostics `json:"stream_diagnostics,omitempty"` // 窗口失败时的脱敏结构摘要。
 }
 
 const streamBuffer = 16 // 单个状态流连接的非阻塞消息缓冲容量。
@@ -469,6 +489,20 @@ func (r *RequestState) setRelayMode(mode string) {
 	publishRequestLocked(r)
 }
 
+// 将窗口诊断附加到当前轮次。
+func (r *RequestState) attachRoundDiagnostics(err error) {
+	var windowErr *streamWindowError
+	if !errors.As(err, &windowErr) {
+		return
+	}
+	diagnostics := windowErr.Diagnostics
+	mu.Lock()
+	defer mu.Unlock()
+	if n := len(r.Attempts); n > 0 && r.Attempts[n-1].Seq == r.Round {
+		r.Attempts[n-1].StreamDiagnostics = &diagnostics
+	}
+}
+
 // finishRound 记录本轮上游结果, errText 非空表示本轮失败或取消的原因; 空串表示已取得可提交响应。
 // 该调用只把本轮写入终态轨迹, 不会撤销本轮的 cancel 函数或上游响应流: 首事件到达后仍可能因客户端断开
 // 或管理端中止需要立即触发中止, 真正的资源释放统一由 releaseRoundLifecycle 在本轮真正终结时调用。
@@ -779,6 +813,9 @@ func ClassifyError(err error) ErrClass {
 	if errors.Is(err, errNoAnswerStop) {
 		return ErrClassNoAnswer
 	}
+	if errors.Is(err, errEmptyCompletion) {
+		return ErrClassEmptyCompletion
+	}
 	if errors.Is(err, errStreamEarlyEof) {
 		return ErrClassEarlyEof
 	}
@@ -825,6 +862,9 @@ func classifyRound(err error, parentCtx, roundCtx context.Context) ErrClass {
 		}
 		if errors.Is(err, errNoAnswerStop) {
 			return ErrClassNoAnswer
+		}
+		if errors.Is(err, errEmptyCompletion) {
+			return ErrClassEmptyCompletion
 		}
 		if errors.Is(err, errChannelConcurrencyFull) {
 			return ErrClassChannelBusy

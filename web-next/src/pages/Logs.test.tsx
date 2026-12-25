@@ -636,6 +636,49 @@ describe("<LogsPage /> 追踪 Sheet 诊断区块与时间线", () => {
     expect(timeline.getByText("上游超时")).toBeTruthy();
   });
 
+  it("时间线：失败尝试展示空完成结构诊断与截断标记", async () => {
+    const dialog = await openTrace({
+      ...makeLog(3),
+      attempts: [
+        {
+          seq: 1,
+          channel_id: 1,
+          channel_name: "openai-prod",
+          member_id: 1,
+          model: "gpt-4o",
+          latency_ms: 1200,
+          outcome: "failed",
+          err_class: "empty_completion",
+          err_brief: "upstream completed the response without any output",
+          stream_diagnostics: {
+            event_types: [
+              "response.created",
+              "response.output_item.added",
+              "response.output_text.done",
+              "response.completed",
+            ],
+            event_types_truncated: true,
+            output_item_types: ["message", "function_call"],
+            output_item_types_truncated: true,
+            output_count: 2,
+            usage: { input_tokens: 12, output_tokens: 34, total_tokens: 46 },
+          },
+        },
+      ],
+    });
+    const diagnostic = within(dialog).getByTestId("attempt-stream-diagnostics");
+    expect(
+      within(diagnostic).getByText(
+        /流事件 response\.created → response\.output_item\.added → response\.output_text\.done → … → response\.completed/,
+      ),
+    ).toBeTruthy();
+    expect(
+      within(diagnostic).getByText(
+        /输出项类型 message、function_call（类型已截断） · 完成快照输出 2 项 · 用量 输入 12 \/ 输出 34 \/ 合计 46/,
+      ),
+    ).toBeTruthy();
+  });
+
   it("失败终态在详情直出最后一次失败详情（err_class + err_brief）", async () => {
     const dialog = await openTrace({
       ...makeLog(3),

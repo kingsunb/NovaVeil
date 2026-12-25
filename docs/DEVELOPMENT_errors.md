@@ -53,6 +53,7 @@
 | 下游提示 | 触发条件 |
 |---|---|
 | `upstream reported zero output tokens: output tokens reported as 0` | 上游上报输出 0，且终止原因不在合法空输出白名单 |
+| `upstream completed the response without any output: terminal event without preceding content, N windowed event(s)` | Responses 正常终止（如 `response.completed`）但窗口内没有任何可识别输出，归 `empty_completion`；上游明确上报输出为 0 时仍优先归 `zero_output` |
 | `upstream finished with reasoning only and no answer content: finish_reason stop with reasoning_content only` | 只有推理内容、没有正文就停止 |
 | `upstream stream closed before the terminal event` | 已产生内容，但在协议终止事件之前断流 |
 | `upstream stream ended before any content or terminal event` | 未产生任何内容或终止事件就断流 |
@@ -71,3 +72,5 @@
 ## 观测
 
 失败请求会写入错误日志：`ErrClass`（错误分类）、`ErrBrief` 与 `ErrDetail`（提示文本）、请求体与脱敏命中明细。同类错误只保留最近 3 条，避免同一问题刷屏挤掉其他类型。
+
+流式窗口失败的尝试还在 `AttemptRecord.stream_diagnostics` 记录脱敏结构摘要：按序最多 64 个事件类型（超限时保留前 63 个和最新末项，并标记截断）、去重后最多 32 个输出项类型、完成快照的输出数量，以及上游上报的用量。`ErrBrief` 仍按既有长度截断，管理台时间线则从该结构化字段单独展示完整的事件链与输出摘要，不依赖错误摘要里的原始载荷尾片。该字段只在窗口失败时附加，不采集成功流。

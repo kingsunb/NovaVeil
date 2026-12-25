@@ -118,9 +118,8 @@ func TestReadStreamWindowTerminalWithoutContent(t *testing.T) {
 	}
 
 	// --- OpenAI Response 格式: response.completed-only 流(无内容增量) ---
-	// outbound transformer 对 0 字节上游会合成 response.completed, 成为流中唯一事件。
-	// Response 格式的 analyzeStreamEvent 不对 response.completed 设置 finishSeen,
-	// 故 !sawContent && !sawFinishSeen 命中, 返回 errStreamEarlyEof。
+	// 正常完成事件没有携带任何可识别输出时属于协议层空完成,
+	// 返回 errEmptyCompletion, 不再归类为传输提前 EOF。
 	completedOnly := &fakeStream{events: []*httpclient.StreamEvent{
 		sseEvent(`{"type":"response.completed","response":{"status":"completed"}}`),
 	}}
@@ -130,8 +129,8 @@ func TestReadStreamWindowTerminalWithoutContent(t *testing.T) {
 		responses.NewInboundTransformer(),
 		completedOnly,
 	)
-	if !errors.Is(err, errStreamEarlyEof) {
-		t.Fatalf("response.completed-only 流(Response)应返回 errStreamEarlyEof, 得到: %v (window=%v, ended=%v, terminated=%v)", err, window, ended, terminated)
+	if !errors.Is(err, errEmptyCompletion) || errors.Is(err, errStreamEarlyEof) {
+		t.Fatalf("response.completed-only 流(Response)应返回 errEmptyCompletion, 得到: %v (window=%v, ended=%v, terminated=%v)", err, window, ended, terminated)
 	}
 	if window != nil || ended || terminated {
 		t.Fatal("错误路径下不得交付窗口事件且 ended/terminated 必须为 false")
