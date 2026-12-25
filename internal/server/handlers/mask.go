@@ -114,7 +114,7 @@ func testMask(c *gin.Context) {
 	terms := make([]mask.CustomTerm, 0, len(cfg.CustomTerms))
 	for _, t := range cfg.CustomTerms {
 		if v := strings.TrimSpace(t.Value); v != "" {
-			terms = append(terms, mask.CustomTerm{Value: v, Category: t.Category})
+			terms = append(terms, mask.CustomTerm{Value: v, Category: t.Category, MatchMode: t.MatchMode})
 		}
 	}
 

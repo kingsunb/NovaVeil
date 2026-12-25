@@ -11,10 +11,11 @@ import (
 // Rule 一条脱敏正则规则。Group 为捕获组号: 0 表示整匹配替换;
 // 1 表示只替换第 1 个捕获组(如 CONNSTR 只脱密码组、SECRET 只脱值组), 保留其余文本。
 type Rule struct {
-	Label       string         // 规则类型标签, 如 "PHONE"
-	Pattern     *regexp.Regexp // 编译后的正则
-	Group       int            // 捕获组号
-	Description string         // 规则说明
+	Label         string         // 规则类型标签, 如 "PHONE"
+	Pattern       *regexp.Regexp // 编译后的正则
+	Group         int            // 捕获组号
+	Description   string         // 规则说明
+	TermSubstring bool           // TERM 为包含匹配时不享整词优先, 避免截断更长凭据
 }
 
 // Validator 可选校验函数, 对正则命中的原文做真实性校验以防误报。

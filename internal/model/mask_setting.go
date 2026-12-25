@@ -28,9 +28,16 @@ type MaskConfig struct {
 // 命名为 MaskConfigTerm 而非 CustomTerm, 与脱敏引擎层(internal/relay/mask)的
 // CustomTerm 保持分离: 模型层只描述配置形态, 引擎层描述运行期匹配对象, 两层各自演化不耦合。
 type MaskConfigTerm struct {
-	Value    string `json:"value"`    // 敏感词原文, 非空且不超过 MaxMaskCustomTermValueLen 字节。
-	Category string `json:"category"` // 分类, 如 "人名"/"项目代号", 仅供管理台分组展示, 不参与匹配。
+	Value     string `json:"value"`                // 敏感词原文, 非空且不超过 MaxMaskCustomTermValueLen 字节。
+	Category  string `json:"category"`             // 分类, 如 "人名"/"项目代号", 仅供管理台分组展示, 不参与匹配。
+	MatchMode string `json:"match_mode,omitempty"` // 匹配方式: ""/"word" 整词(默认, 区分大小写), "substring" 包含(忽略大小写)。
 }
+
+// MaskTermMatchModeWord 整词匹配(默认, 保持原有行为)。
+const MaskTermMatchModeWord = "word"
+
+// MaskTermMatchModeSubstring 包含匹配(忽略大小写)。
+const MaskTermMatchModeSubstring = "substring"
 
 // DefaultMaskConfig 返回出厂全关的脱敏配置: 总开关关、无规则启用、无自定义词。
 // 设置项缺失时亦返回此值, 保证「键缺失=关」的默认关闭语义(对齐 SettingKeyConversationLog)。
@@ -63,6 +70,11 @@ func (c *MaskConfig) Validate() error {
 			return fmt.Errorf("自定义敏感词重复: %s", value)
 		}
 		seen[value] = true
+		switch term.MatchMode {
+		case "", MaskTermMatchModeWord, MaskTermMatchModeSubstring:
+		default:
+			return fmt.Errorf("自定义敏感词匹配方式无效: %s", term.MatchMode)
+		}
 	}
 	return nil
 }
