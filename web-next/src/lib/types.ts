@@ -783,10 +783,12 @@ export interface Settings {
 /**
  * 脱敏自定义敏感词配置项，与后端 model.MaskConfigTerm 对齐。
  * Value 为敏感词原文，Category 仅供管理台分组展示，不参与匹配。
+ * MatchMode 为空或 "word" 为整词匹配（默认），"substring" 为包含匹配（忽略大小写）。
  */
 export interface MaskConfigTerm {
   value: string;
   category: string;
+  match_mode?: "word" | "substring";
 }
 
 /**

@@ -23,6 +23,7 @@ import {
 } from "@/components/ui/card";
 import { Field } from "@/components/ui/field";
 import { Input, Textarea } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
 import { Pill } from "@/components/ui/pill";
 import { Switch } from "@/components/ui/switch";
 import { TableSkeleton } from "@/components/ui/skeleton";
@@ -250,7 +251,7 @@ export default function MaskPage() {
               <div>
                 <CardTitle>自定义拦截词</CardTitle>
                 <CardDescription>
-                  按词精确匹配并替换为占位符；分类仅用于管理台分组展示，不参与匹配
+                  整词匹配（默认，区分大小写）或包含匹配（忽略大小写）；分类仅用于管理台分组展示，不参与匹配
                 </CardDescription>
               </div>
               <Button
@@ -280,6 +281,7 @@ export default function MaskPage() {
                     <thead>
                       <tr className="border-b border-border text-left text-xs text-ink-muted">
                         <th scope="col" className="px-4 py-2.5 font-medium">敏感词</th>
+                        <th scope="col" className="px-4 py-2.5 font-medium">匹配方式</th>
                         <th scope="col" className="px-4 py-2.5 font-medium">分类</th>
                         <th scope="col" className="px-4 py-2.5 font-medium">操作</th>
                       </tr>
@@ -291,6 +293,9 @@ export default function MaskPage() {
                           className="border-b border-border/60 transition-colors last:border-b-0 hover:bg-surface-subtle/60"
                         >
                           <td className="mono px-4 py-2.5 text-ink">{t.value}</td>
+                          <td className="px-4 py-2.5 text-ink-muted">
+                            {t.match_mode === "substring" ? "包含" : "整词"}
+                          </td>
                           <td className="px-4 py-2.5 text-ink-muted">
                             {t.category || "—"}
                           </td>
@@ -492,12 +497,14 @@ function AddTermDialog({
 }) {
   const [value, setValue] = useState("");
   const [category, setCategory] = useState("");
+  const [matchMode, setMatchMode] = useState<"word" | "substring">("word");
   const [touched, setTouched] = useState(false);
 
   // 重开时清空草稿与错误态。
   useEffect(() => {
     setValue("");
     setCategory("");
+    setMatchMode("word");
     setTouched(false);
   }, [open]);
 
@@ -517,7 +524,7 @@ function AddTermDialog({
         <DialogHeader>
           <DialogTitle>新增自定义拦截词</DialogTitle>
           <DialogDescription>
-            按词精确匹配并替换为占位符；分类仅用于管理台分组展示，不参与匹配
+            整词匹配（默认）或包含匹配（忽略大小写）；分类仅用于管理台分组展示，不参与匹配
           </DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-3">
@@ -529,6 +536,16 @@ function AddTermDialog({
               invalid={touched && !!valueError}
               placeholder="例如：张三"
             />
+          </Field>
+          <Field label="匹配方式" hint="整词：需独立成词；包含：任意位置出现即命中">
+            <Select
+              aria-label="匹配方式"
+              value={matchMode}
+              onChange={(e) => setMatchMode(e.target.value as "word" | "substring")}
+            >
+              <option value="word">整词（默认）</option>
+              <option value="substring">包含</option>
+            </Select>
           </Field>
           <Field label="分类" hint="可选；仅用于管理台分组展示，不参与匹配">
             <Input
@@ -550,7 +567,7 @@ function AddTermDialog({
             loading={pending}
             disabled={!!valueError}
             onClick={() =>
-              onSubmit({ value: value.trim(), category: category.trim() })
+              onSubmit({ value: value.trim(), category: category.trim(), match_mode: matchMode })
             }
           >
             添加

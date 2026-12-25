@@ -30,10 +30,12 @@ func (e *Engine) DeleteSession(sessionKey string) {
 // SessionStore 返回引擎内置会话映射表, 供外部按需回收。
 func (e *Engine) SessionStore() *SessionStore { return e.store }
 
-// CustomTerm 自定义敏感词(人名、项目代号、内部术语), 整词匹配, 规则标签用 TERM。
+// CustomTerm 自定义敏感词(人名、项目代号、内部术语), 规则标签用 TERM。
+// MatchMode 为空或 "word" 时按整词匹配(默认, 区分大小写); "substring" 时按包含匹配并忽略大小写。
 type CustomTerm struct {
-	Value    string
-	Category string // 分类元信息, 不参与占位符标签
+	Value     string
+	Category  string // 分类元信息, 不参与占位符标签
+	MatchMode string // 匹配方式: ""/"word" 整词(默认), "substring" 包含
 }
 
 // Match 一次命中的记录, 供审计与调试。
@@ -54,7 +56,7 @@ type MaskResult struct {
 //
 // JSON 对象/数组/字符串仅扫描解码后的字符串值, 键名与非文本字段不变。
 // 其他输入按纯文本处理。所有规则在原文收集候选, 重叠区间整体覆盖后一次替换。
-// 同区间自定义词优先, 不以短词截断完整凭据; 已有占位符始终保留。
+// 整词自定义词优先; 包含匹配词同起点按长匹配优先, 不以短词截断完整凭据; 已有占位符始终保留。
 //
 // Fail-closed: 任何 panic(如 crypto/rand 故障)转为 error, 调用方据此 rejectRequest, 绝不放行明文。
 func (e *Engine) Apply(body string, sessionKey string, enabledRules map[string]bool, terms []CustomTerm) (result MaskResult, err error) {
@@ -78,7 +80,11 @@ func (e *Engine) Apply(body string, sessionKey string, enabledRules map[string]b
 		table := customTermTable(terms)
 		for _, term := range terms {
 			if term.Value != "" {
-				rules = append(rules, Rule{Label: "TERM", Pattern: table[term.Value]})
+				rules = append(rules, Rule{
+					Label:         "TERM",
+					Pattern:       table[customTermKey(term)],
+					TermSubstring: customTermSubstring(term),
+				})
 			}
 		}
 	}
@@ -123,8 +129,8 @@ func init() {
 	customTermRegexCache.Store(&map[string]*regexp.Regexp{})
 }
 
-// customTermTable 返回覆盖全部词项的编译整表。
-// 词集增减均整表重建, 废弃词不残留; 并发重建各自等价。
+// customTermTable 返回覆盖全部词项的编译整表, 键为匹配方式+原文。
+// 词集或匹配方式变化均整表重建, 废弃词不残留; 并发重建各自等价。
 func customTermTable(terms []CustomTerm) map[string]*regexp.Regexp {
 	current := customTermRegexCache.Load()
 	if current == nil {
@@ -138,15 +144,28 @@ func customTermTable(terms []CustomTerm) map[string]*regexp.Regexp {
 		if t.Value == "" {
 			continue
 		}
-		// 复用旧表已编译项, 仅补编译新词。
-		if rx, ok := (*current)[t.Value]; ok {
-			next[t.Value] = rx
+		key := customTermKey(t)
+		// 复用旧表已编译项, 仅补编译新词或改了匹配方式的词。
+		if rx, ok := (*current)[key]; ok {
+			next[key] = rx
 		} else {
-			next[t.Value] = compileCustomTerm(t.Value)
+			next[key] = compileCustomTerm(t.Value, customTermSubstring(t))
 		}
 	}
 	customTermRegexCache.CompareAndSwap(current, &next)
 	return next
+}
+
+// customTermSubstring 判断自定义词是否为包含匹配。
+func customTermSubstring(t CustomTerm) bool { return t.MatchMode == "substring" }
+
+// customTermKey 生成缓存键, 保证同词不同匹配方式各自编译。
+func customTermKey(t CustomTerm) string {
+	mode := "word"
+	if customTermSubstring(t) {
+		mode = "substring"
+	}
+	return mode + "\x00" + t.Value
 }
 
 // customTermTableHits 判断缓存表与当前词集是否恰好一致:
@@ -158,15 +177,14 @@ func customTermTableHits(current *map[string]*regexp.Regexp, terms []CustomTerm)
 			continue
 		}
 		count++
-		if _, ok := (*current)[term.Value]; !ok {
+		if _, ok := (*current)[customTermKey(term)]; !ok {
 			return false
 		}
 	}
 	return len(*current) == count
 }
 
-// isASCIIWord 判断字符串是否全为 ASCII 词字符([A-Za-z0-9_]), 用于决定是否加 \b 词边界。
-// 中文等非 ASCII 词不适用 \b(中文与中文间不存在词边界), 故只对纯 ASCII 词加边界。
+// isASCIIWord 判断字符串是否全为 ASCII 词字符([A-Za-z0-9_]).
 func isASCIIWord(s string) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -177,15 +195,17 @@ func isASCIIWord(s string) bool {
 	return true
 }
 
-// compileCustomTerm 编译单个词的整词匹配正则。
-// 纯 ASCII 词加 \b 边界, 否则字面匹配。
-func compileCustomTerm(value string) *regexp.Regexp {
+// compileCustomTerm 编译自定义词正则。
+// 整词: 纯 ASCII 词加 \b 边界并区分大小写; 包含: 任意位置命中且忽略大小写。
+func compileCustomTerm(value string, substring bool) *regexp.Regexp {
 	escaped := regexp.QuoteMeta(value)
-	pat := escaped
-	if isASCIIWord(value) {
-		pat = `\b` + escaped + `\b`
+	if substring {
+		return regexp.MustCompile(`(?i)` + escaped)
 	}
-	return regexp.MustCompile(pat)
+	if isASCIIWord(value) {
+		return regexp.MustCompile(`\b` + escaped + `\b`)
+	}
+	return regexp.MustCompile(escaped)
 }
 
 // ---- 特征预检（未含必含特征则跳过该规则正则，避免全量扫描）----
@@ -423,7 +443,7 @@ func applyRuleSub(segment string, rule Rule, replMap map[string]string) string {
 // 与旧 applyRule(逐规则两遍收集/替换)的区别: 跨规则统一收集候选, 重叠区间按优先级
 // 选一组不重叠的, 一次替换完成, 避免短词截断完整凭据。优先级(排序键):
 //  1. origStart 升序(先出现的先选);
-//  2. 自定义词(TERM)优先——rules 中 TERM 已排在正则前, 同起点 TERM 先选;
+//  2. 整词自定义词(TERM)优先; 包含匹配的自定义词与内置规则同权、不优先;
 //  3. origEnd 降序(同起点长匹配优先, 不以短匹配截断完整凭据, 如 CONNSTR 完整密码整体覆盖 API_KEY 前缀命中);
 //  4. ruleIdx 升序(同起点同长度时按 rules 顺序)。
 //
@@ -465,7 +485,7 @@ func maskCandidates(context, text string, rules []Rule, mapping *Mapping, matche
 				cands = append(cands, cand{
 					origStart: sr[0] + os,
 					origEnd:   sr[0] + oe,
-					isTerm:    rule.Label == "TERM",
+					isTerm:    rule.Label == "TERM" && !rule.TermSubstring,
 					ruleIdx:   i,
 					orig:      orig,
 					rule:      rule,
@@ -476,7 +496,7 @@ func maskCandidates(context, text string, rules []Rule, mapping *Mapping, matche
 	if len(cands) == 0 {
 		return text
 	}
-	// 排序: origStart 升序 → TERM 优先 → origEnd 降序(同起点长匹配优先) → ruleIdx 升序。
+	// 排序: origStart 升序 → 整词 TERM 优先 → origEnd 降序(同起点长匹配优先) → ruleIdx 升序。
 	sort.SliceStable(cands, func(i, j int) bool {
 		a, b := cands[i], cands[j]
 		if a.origStart != b.origStart {

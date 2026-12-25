@@ -18,21 +18,58 @@ func enable(labels ...string) map[string]bool {
 	return m
 }
 
-func TestEngine_CustomTermsWholeWord(t *testing.T) {
+func TestEngine_CustomTermsWholeWordDefault(t *testing.T) {
 	e := NewEngine(NewSessionStore())
 	res, err := e.Apply("the cat sat on the category", "s1", enable(), []CustomTerm{{Value: "cat"}})
 	require.NoError(t, err)
 	assert.Contains(t, res.Masked, "{{REDACTED_CUSTOM_SENSITIVE_TEXT_", "cat 应被整词替换")
-	assert.Contains(t, res.Masked, "category", "category 不应被替换(词边界)")
+	assert.Contains(t, res.Masked, "category", "默认整词不拆 category")
 	assert.NotContains(t, res.Masked, " cat ")
 	// 还原往返。
 	restored := RestoreString(res.Masked, res.Mapping)
 	assert.Equal(t, "the cat sat on the category", restored)
 }
 
+func TestEngine_CustomTermsSubstringMode(t *testing.T) {
+	e := NewEngine(NewSessionStore())
+	res, err := e.Apply("the cat sat on the category", "s1", enable(), []CustomTerm{{Value: "cat", MatchMode: "substring"}})
+	require.NoError(t, err)
+	assert.Contains(t, res.Masked, "{{REDACTED_CUSTOM_SENSITIVE_TEXT_")
+	assert.NotContains(t, res.Masked, " cat ")
+	assert.Contains(t, res.Masked, "egory", "包含匹配应命中 category 内的 cat")
+	assert.Equal(t, "the cat sat on the category", RestoreString(res.Masked, res.Mapping))
+}
+
+func TestEngine_CustomTermsSubstringIgnoreCase(t *testing.T) {
+	e := NewEngine(NewSessionStore())
+	res, err := e.Apply("visit GitHub1222 and github.com", "s1", enable(), []CustomTerm{{Value: "github", MatchMode: "substring"}})
+	require.NoError(t, err)
+	assert.NotContains(t, res.Masked, "GitHub")
+	assert.NotContains(t, res.Masked, "github")
+	assert.Contains(t, res.Masked, "{{REDACTED_CUSTOM_SENSITIVE_TEXT_")
+	assert.Equal(t, "visit GitHub1222 and github.com", RestoreString(res.Masked, res.Mapping))
+}
+
+func TestEngine_WholeWordTermStaysCaseSensitive(t *testing.T) {
+	e := NewEngine(NewSessionStore())
+	res, err := e.Apply("visit GitHub and github", "s1", enable(), []CustomTerm{{Value: "github"}})
+	require.NoError(t, err)
+	assert.Contains(t, res.Masked, "GitHub", "整词默认区分大小写, GitHub 不应命中")
+	assert.NotContains(t, res.Masked, "github")
+}
+
+func TestEngine_SubstringTermDoesNotTruncateCredential(t *testing.T) {
+	e := NewEngine(NewSessionStore())
+	credential := "ghp_" + strings.Repeat("a", 30)
+	res, err := e.Apply("token "+credential, "s1", enable("API_KEY"), []CustomTerm{{Value: "gh", MatchMode: "substring"}})
+	require.NoError(t, err)
+	assert.Contains(t, res.Masked, "{{REDACTED_API_KEY_")
+	assert.NotContains(t, res.Masked, "p_"+strings.Repeat("a", 30), "短包含词不得截断更长凭据")
+}
+
 func TestEngine_CustomTermsChineseNoBoundary(t *testing.T) {
 	e := NewEngine(NewSessionStore())
-	// 中文词无 \\b 边界, 字面匹配。
+	// 中文词按字面包含匹配。
 	res, err := e.Apply("我叫张三, 张三丰是另一个人", "s1", enable(), []CustomTerm{{Value: "张三"}})
 	require.NoError(t, err)
 	assert.Contains(t, res.Masked, "{{REDACTED_CUSTOM_SENSITIVE_TEXT_")
@@ -298,22 +335,31 @@ func TestEngine_JSONStringValuesMasked(t *testing.T) {
 // 废弃词的正则不残留, 新词可用, 未变更词复用同一编译结果。
 func TestCustomTermTableDropsRemovedTerms(t *testing.T) {
 	first := customTermTable([]CustomTerm{{Value: "cat"}, {Value: "张三"}})
-	require.Contains(t, first, "cat")
-	require.Contains(t, first, "张三")
+	catKey := customTermKey(CustomTerm{Value: "cat"})
+	zhangKey := customTermKey(CustomTerm{Value: "张三"})
+	require.Contains(t, first, catKey)
+	require.Contains(t, first, zhangKey)
 
 	second := customTermTable([]CustomTerm{{Value: "dog"}, {Value: "张三"}})
-	assert.NotContains(t, second, "cat", "废弃词应从新表移除")
-	assert.Contains(t, second, "dog")
-	assert.Contains(t, second, "张三")
-	assert.Same(t, first["张三"], second["张三"], "未变更词应复用编译结果")
+	assert.NotContains(t, second, catKey, "废弃词应从新表移除")
+	assert.Contains(t, second, customTermKey(CustomTerm{Value: "dog"}))
+	assert.Contains(t, second, zhangKey)
+	assert.Same(t, first[zhangKey], second[zhangKey], "未变更词应复用编译结果")
 
 	current := *customTermRegexCache.Load()
-	assert.NotContains(t, current, "cat", "全局缓存应随重建废弃旧词")
-	assert.Contains(t, current, "dog")
+	assert.NotContains(t, current, catKey, "全局缓存应随重建废弃旧词")
+	assert.Contains(t, current, customTermKey(CustomTerm{Value: "dog"}))
 
 	// 词集未变时返回同一张表, 不重复编译。
 	again := customTermTable([]CustomTerm{{Value: "dog"}, {Value: "张三"}})
-	assert.Same(t, second["dog"], again["dog"])
+	dogKey := customTermKey(CustomTerm{Value: "dog"})
+	assert.Same(t, second[dogKey], again[dogKey])
+
+	// 同一词改匹配方式必须重新编译, 不能复用整词正则。
+	subKey := customTermKey(CustomTerm{Value: "cat", MatchMode: "substring"})
+	sub := customTermTable([]CustomTerm{{Value: "cat", MatchMode: "substring"}})
+	assert.Contains(t, sub, subKey)
+	assert.NotSame(t, first[catKey], sub[subKey])
 }
 
 // TestEngine_IP_ExtraOctetNotMasked 五段点分串不得被截成合法 IPv4 脱敏。
