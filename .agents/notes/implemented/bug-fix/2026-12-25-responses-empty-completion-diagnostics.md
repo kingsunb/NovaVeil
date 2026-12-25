@@ -35,7 +35,7 @@ Responses 上游可能在 `output_text.done`、推理或工具参数的完成事
 预读窗口的失败错误由 `streamWindowError` 包装，携带 `StreamDiagnostics`；主循环在统一失败收尾时通过 `attachRoundDiagnostics` 将它写入当前 `AttemptRecord.stream_diagnostics`。诊断只来自已有的窗口事件和当前失败帧，只在窗口失败路径采集，成功流不增加解析或存储。字段只保存脱敏后的结构标签和数字：
 
 - `event_types`：按序最多 64 个事件类型；超出后置 `event_types_truncated`，前 63 个保留，最后一位持续替换为最新事件，确保终帧或错误帧仍可见；
-- `output_item_types`：输出项类型去重后最多 32 个，超限置 `output_item_types_truncated`；`response.completed` 的 `response.output` 还会给出 `output_count`；
+- `output_item_types`：任意事件携带的 `item.type` 以及 `response.completed` 的 `response.output` 项类型，去重后最多 32 个，超限置 `output_item_types_truncated`；`response.completed` 的 `response.output` 还会给出 `output_count`；
 - `usage`：上游事件带 `response.usage` 时记录 `input_tokens`、`output_tokens`、`total_tokens`，未上报则缺省。
 
 每个标签先按 UTF-8 边界截到 96 字节，经 `op.RedactSensitiveText` 复用错误日志脱敏规则，再限到 64 字节；空事件名记为 `<empty>`。诊断不保存正文、原始事件、拒绝消息内容或工具参数，也不改动 `err_brief` 的截断规则。管理台时间线在失败尝试摘要之外独立展示事件链、输出项类型、完成快照输出数量和用量；错误筛选、前端类型联合与尝试记录同步加入 `empty_completion` 和 `stream_diagnostics`。

@@ -1467,6 +1467,10 @@ func collectStreamDiagnostics(window []*httpclient.StreamEvent, current *httpcli
 				}
 			}
 		}
+		// 任意事件携带的 item.type 都纳入诊断, 不只限官方 output_item 事件。
+		if itemType := gjson.GetBytes(event.Data, "item.type").String(); itemType != "" {
+			addOutputType(itemType)
+		}
 		if usage := gjson.GetBytes(event.Data, "response.usage"); usage.Exists() && usage.IsObject() {
 			diagnostics.Usage = &StreamUsageDiagnostics{
 				InputTokens:  usage.Get("input_tokens").Int(),
