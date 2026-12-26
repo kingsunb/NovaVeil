@@ -26,6 +26,18 @@ export const zhCN = {
   settings: {
     conversationLoadFailed: "部分留存设置未能读取，请刷新后再修改。",
   },
+  logs: {
+    copy: "复制",
+    download: "下载",
+    copied: "已复制日志",
+    copyFailed: "复制失败，请改用下载",
+    copyTrace: "复制请求日志",
+    downloadTrace: "下载请求日志",
+    copyError: "复制错误日志",
+    downloadError: "下载错误日志",
+    traceFileName: (id: number) => `novaveil-request-${id}.json`,
+    errorFileName: (id: number) => `novaveil-error-${id}.json`,
+  },
   codexVersion: {
     title: "Codex 版本检测",
     description:

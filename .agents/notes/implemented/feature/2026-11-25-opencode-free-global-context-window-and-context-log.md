@@ -28,7 +28,7 @@ Status: implemented
 
 每次尝试（`AttemptRecord`）新增 `estimated_tokens`、`effective_window`、`density`、`fixed_tokens`、`density_source`（`default|learned`）与 `density_samples`（learned 时展示已观测样本数）。由 `observeRoundContext(channel, channelModel, body)` 在 `startRound` 前计算并带入 `RoundTarget`；`TokenDensitySnapshot` 增补 `Learned()` 与 `SampleCount()` 判定来源。
 
-前端日志页在详情里增加「上下文预估」行（状态标签 + 生效窗口），并在每次尝试下增加「预估 token / 窗口 / 密度（默认|实测(N 条)）」一行。
+前端日志页在详情里增加「上下文预估」行（状态标签 + 生效窗口），并在每次尝试下增加「预估 token / 窗口 / 密度（默认|实测(N 条)）」一行；固定开销大于 0 时追加显示。失败请求的错误面板与持久化错误日志支持复制或下载完整诊断 JSON，见 [日志错误现场复制与下载](./2026-12-27-log-error-diagnostics-export.md)。
 
 ## 备选方案
 

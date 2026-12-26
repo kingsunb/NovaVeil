@@ -8,6 +8,7 @@ import {
   ArrowUp,
   Brain,
   Clock,
+  Copy,
   Cpu,
   Loader2,
   Pause,
@@ -33,9 +34,17 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { FormattedBody } from "@/components/ui/formatted-body";
 import { MaskMatches } from "@/components/logs/MaskMatches";
-import { cn, formatNumber, formatElapsed, formatElapsedWithFirst, elapsedParts } from "@/lib/utils";
+import {
+  cn,
+  downloadJson,
+  formatNumber,
+  formatElapsed,
+  formatElapsedWithFirst,
+  elapsedParts,
+} from "@/lib/utils";
 import { QueryErrorBanner } from "@/components/ui/query-error";
 import { openSSE } from "@/lib/sse";
+import { zhCN } from "@/locales/zh-CN";
 import {
   formatCountdown,
   remainingSeconds,
@@ -111,6 +120,89 @@ const ERR_CLASS_OPTIONS = [
   "upstream_error",
   "client_rejected",
 ];
+
+const REQUEST_TRACE_SCHEMA = "novaveil.request-trace.v1";
+const ERROR_LOG_SCHEMA = "novaveil.error-log.v1";
+
+function requestTraceDiagnostics(
+  req: RequestState,
+  requestBody: unknown,
+  responseBody: unknown,
+) {
+  return {
+    schema: REQUEST_TRACE_SCHEMA,
+    exported_at: new Date().toISOString(),
+    request: req,
+    request_body: typeof requestBody === "string" ? requestBody : null,
+    response_body: typeof responseBody === "string" ? responseBody : null,
+  };
+}
+
+function errorLogDiagnostics(e: ErrorLog) {
+  return {
+    schema: ERROR_LOG_SCHEMA,
+    exported_at: new Date().toISOString(),
+    error_log: e,
+  };
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  const clipboard =
+    typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+  if (clipboard?.writeText) {
+    try {
+      await clipboard.writeText(text);
+      return true;
+    } catch {
+      // 剪贴板失败时回退 textarea
+    }
+  }
+  try {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand("copy");
+    textarea.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+async function copyLogText(text: string) {
+  const ok = await copyTextToClipboard(text);
+  if (ok) toast.success(zhCN.logs.copied);
+  else toast.error(zhCN.logs.copyFailed);
+}
+
+async function buildTraceDiagnostics(
+  req: RequestState,
+  loadedBody: string,
+  loadedResponse: string,
+  terminal: boolean,
+) {
+  let requestBody = loadedBody;
+  let responseBody = loadedResponse;
+  try {
+    const fetched = await api.getRequestBody(req.id);
+    if (typeof fetched === "string") requestBody = fetched;
+  } catch {
+    // 接口不可用时保留已加载的预览
+  }
+  if (terminal) {
+    try {
+      const fetched = await api.getResponseBody(req.id);
+      if (typeof fetched === "string") responseBody = fetched;
+    } catch {
+      // 接口不可用时保留已加载的预览
+    }
+  }
+  return requestTraceDiagnostics(req, requestBody, responseBody);
+}
 
 export default function LogsPage() {
   const qc = useQueryClient();
@@ -682,9 +774,13 @@ function LiveTable({
 function ErrorRow({ e }: { e: ErrorLog }) {
   const [open, setOpen] = useState(false);
   const hasDetail = !!(e.err_detail || e.request_body || e.mask_matches?.length);
+  const handleCopy = () =>
+    copyLogText(JSON.stringify(errorLogDiagnostics(e), null, 2));
+  const handleDownload = () =>
+    downloadJson(zhCN.logs.errorFileName(e.id), errorLogDiagnostics(e));
   return (
     <div className="px-4 py-2.5">
-      <div className="flex items-center gap-2 text-xs">
+      <div className="flex flex-wrap items-center gap-2 text-xs">
         <Pill tone="danger">{e.err_class}</Pill>
         {e.model && <span className="mono text-ink-muted">{e.model}</span>}
         {e.channel_name && (
@@ -696,6 +792,26 @@ function ErrorRow({ e }: { e: ErrorLog }) {
         <span className="ml-auto text-ink-muted">
           {new Date(e.created_at).toLocaleString("zh-CN")}
         </span>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-6 px-2 text-[11px]"
+          aria-label={zhCN.logs.copyError}
+          onClick={() => void handleCopy()}
+        >
+          <Copy className="h-3 w-3" aria-hidden />
+          {zhCN.logs.copy}
+        </Button>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-6 px-2 text-[11px]"
+          aria-label={zhCN.logs.downloadError}
+          onClick={handleDownload}
+        >
+          <ArrowDownToLine className="h-3 w-3" aria-hidden />
+          {zhCN.logs.download}
+        </Button>
         <Button
           variant="ghost"
           size="sm"
@@ -775,6 +891,7 @@ function TraceSheet({
   const [response, setResponse] = useState<string>("");
   const [bodyLoading, setBodyLoading] = useState(false);
   const [responseLoading, setResponseLoading] = useState(false);
+  const [exporting, setExporting] = useState<"copy" | "download" | null>(null);
   const attempts = req?.attempts ?? [];
 
   // 进行中请求的耗时每 500ms 重渲染（与 ElapsedCell 同款定时器），否则详情底部
@@ -789,6 +906,7 @@ function TraceSheet({
     setBodyLoading(false);
     setResponseLoading(false);
     setStopArmed(false);
+    setExporting(null);
   }, [req?.id]);
 
   useEffect(() => {
@@ -873,8 +991,41 @@ function TraceSheet({
 
   if (!req) return null;
 
+  const currentReq = req;
   const requestFailed = req.status === "failed" || req.status === "canceled";
   const isRunning = req.status === "running" || req.status === "committed";
+
+  async function copyTraceDiagnostics() {
+    if (exporting) return;
+    setExporting("copy");
+    try {
+      const payload = await buildTraceDiagnostics(
+        currentReq,
+        body,
+        response,
+        !isRunning,
+      );
+      await copyLogText(JSON.stringify(payload, null, 2));
+    } finally {
+      setExporting(null);
+    }
+  }
+
+  async function downloadTraceDiagnostics() {
+    if (exporting) return;
+    setExporting("download");
+    try {
+      const payload = await buildTraceDiagnostics(
+        currentReq,
+        body,
+        response,
+        !isRunning,
+      );
+      downloadJson(zhCN.logs.traceFileName(currentReq.id), payload);
+    } finally {
+      setExporting(null);
+    }
+  }
 
   return (
     <Dialog open={!!req} onOpenChange={(o) => !o && onClose()}>
@@ -1010,6 +1161,34 @@ function TraceSheet({
                 <span className="text-sm font-medium text-ink">
                   {requestFailed ? "错误信息" : "响应内容"}
                 </span>
+                {requestFailed && (
+                  <div className="ml-auto flex shrink-0 items-center gap-1">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 px-2 text-[11px]"
+                      aria-label={zhCN.logs.copyTrace}
+                      loading={exporting === "copy"}
+                      disabled={exporting !== null}
+                      onClick={() => void copyTraceDiagnostics()}
+                    >
+                      <Copy className="h-3 w-3" aria-hidden />
+                      {zhCN.logs.copy}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 px-2 text-[11px]"
+                      aria-label={zhCN.logs.downloadTrace}
+                      loading={exporting === "download"}
+                      disabled={exporting !== null}
+                      onClick={() => void downloadTraceDiagnostics()}
+                    >
+                      <ArrowDownToLine className="h-3 w-3" aria-hidden />
+                      {zhCN.logs.download}
+                    </Button>
+                  </div>
+                )}
                 {isRunning && (
                   <div className="ml-auto flex items-center gap-1.5">
                     {req.status === "running" &&
@@ -1499,6 +1678,9 @@ function AttemptLine({ a }: { a: AttemptRecord }) {
               {a.effective_window ? formatNumber(a.effective_window) : "未配置"} · 密度{" "}
               {a.density != null ? a.density.toFixed(3) : "-"}（
               {a.density_source === "learned" ? `实测(${a.density_samples ?? 0} 条)` : "默认"}）
+              {a.fixed_tokens != null && a.fixed_tokens > 0
+                ? ` · 固定 ${formatNumber(Math.round(a.fixed_tokens))}`
+                : ""}
             </span>
           </div>
         )}
@@ -1592,6 +1774,9 @@ function AttemptLine({ a }: { a: AttemptRecord }) {
             {a.effective_window ? formatNumber(a.effective_window) : "未配置"} · 密度{" "}
             {a.density != null ? a.density.toFixed(3) : "-"}（
             {a.density_source === "learned" ? `实测(${a.density_samples ?? 0} 条)` : "默认"}）
+            {a.fixed_tokens != null && a.fixed_tokens > 0
+              ? ` · 固定 ${formatNumber(Math.round(a.fixed_tokens))}`
+              : ""}
           </span>
         </div>
       )}

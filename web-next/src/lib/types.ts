@@ -574,6 +574,8 @@ export interface AttemptRecord {
   effective_window?: number;
   /** 本轮生效的 token 密度。 */
   density?: number;
+  /** 本轮拟合的固定提示开销 token。 */
+  fixed_tokens?: number;
   /** 密度来源：default=未观测（默认 4/7.1），learned=真实流量校准。 */
   density_source?: "default" | "learned";
   /** 密度已观测样本数，default 时为 0/缺省。 */
@@ -612,6 +614,10 @@ export interface RequestState {
     };
   };
   usage_estimated: boolean;
+  /** 终态错误文本（后端保留原始错误，用于日志排查）。 */
+  error?: string;
+  /** 终态错误分类。 */
+  class?: ErrClass;
   /** 入口按默认密度估算的请求 token。 */
   estimated_tokens?: number;
   /** 候选集最大生效窗口 token，0/缺省表示全部未配置。 */
@@ -671,6 +677,8 @@ export interface ErrorLog {
   client_format?: string;
   upstream_type?: string;
   relay_mode?: string;
+  proxy_addr?: string;
+  channel_key_label?: string;
   err_class: string;
   err_brief: string;
   request_body?: string;

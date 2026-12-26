@@ -89,10 +89,14 @@ function jsonOk(data: unknown) {
   });
 }
 
-function setupBasicFetch() {
+function setupBasicFetch(
+  extra?: (url: string) => Response | undefined,
+) {
   vi.stubGlobal(
     "fetch",
     vi.fn((url: string) => {
+      const hit = extra?.(url);
+      if (hit) return Promise.resolve(hit);
       if (url.includes("/log/overview")) return Promise.resolve(jsonOk([]));
       if (url.includes("/log/failures")) return Promise.resolve(jsonOk([]));
       if (url.includes("/log/errors")) return Promise.resolve(jsonOk([]));
@@ -495,8 +499,11 @@ describe("formatElapsedWithFirst", () => {
 
 describe("<LogsPage /> 追踪 Sheet 诊断区块与时间线", () => {
   /** 推送一条实时请求并经行点击打开追踪 Sheet，返回 dialog 元素 */
-  async function openTrace(log: Record<string, unknown>) {
-    setupBasicFetch();
+  async function openTrace(
+    log: Record<string, unknown>,
+    extra?: (url: string) => Response | undefined,
+  ) {
+    setupBasicFetch(extra);
     const sources = setupEventSource();
     const { container } = render(<LogsPage />, { wrapper: Wrapper });
     await waitFor(() => {
@@ -762,5 +769,176 @@ describe("<LogsPage /> 追踪 Sheet 诊断区块与时间线", () => {
         ),
       ).toBe(true);
     });
+  });
+
+  it("失败请求错误面板：复制完整诊断 JSON（含 fixed_tokens 与请求/响应体）", async () => {
+    const writeTextSpy = vi
+      .spyOn(navigator.clipboard, "writeText")
+      .mockResolvedValue(undefined);
+    try {
+      const dialog = await openTrace(
+        {
+          ...makeLog(3),
+          status: "failed",
+          error: "upstream 400 context length exceeded",
+          class: "upstream_4xx",
+          estimated_tokens: 273_100,
+          context_window_max: 210_000,
+          context_skipped: 0,
+          context_fit_state: "disabled",
+          attempts: [
+            {
+              seq: 1,
+              channel_id: 7,
+              channel_name: "OpenCode Free V2",
+              member_id: 11,
+              model: "deepseek-v4.1-flash-free",
+              latency_ms: 6183,
+              outcome: "failed",
+              err_class: "upstream_4xx",
+              err_brief: "status 400 maximum context length",
+              estimated_tokens: 291_708,
+              effective_window: 210_000,
+              density: 1.068,
+              fixed_tokens: 1234,
+              density_source: "learned",
+              density_samples: 40,
+            },
+          ],
+        },
+        (url) => {
+          if (url.includes("/log/3/request-body")) {
+            return jsonOk(
+              '{"model":"deepseek-v4.1-flash-free","messages":[{"role":"user","content":"hi"}]}',
+            );
+          }
+          if (url.includes("/log/3/response-body")) {
+            return jsonOk('{"error":{"message":"maximum context length"}}');
+          }
+          return undefined;
+        },
+      );
+      expect(within(dialog).getByText(/固定 1,234/)).toBeTruthy();
+
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: "复制请求日志" }),
+      );
+      await waitFor(() => expect(writeTextSpy).toHaveBeenCalledTimes(1));
+      const payload = JSON.parse(String(writeTextSpy.mock.calls[0]?.[0]));
+      expect(payload.schema).toBe("novaveil.request-trace.v1");
+      expect(typeof payload.exported_at).toBe("string");
+      expect(payload.request).toMatchObject({
+        id: 3,
+        status: "failed",
+        error: "upstream 400 context length exceeded",
+        class: "upstream_4xx",
+        context_fit_state: "disabled",
+      });
+      expect(payload.request.attempts[0]).toMatchObject({
+        channel_name: "OpenCode Free V2",
+        estimated_tokens: 291_708,
+        effective_window: 210_000,
+        density: 1.068,
+        fixed_tokens: 1234,
+        density_source: "learned",
+        density_samples: 40,
+      });
+      expect(payload.request_body).toContain(
+        '"model":"deepseek-v4.1-flash-free"',
+      );
+      expect(payload.response_body).toContain("maximum context length");
+    } finally {
+      writeTextSpy.mockRestore();
+    }
+  });
+});
+
+describe("<LogsPage /> 持久化错误日志导出", () => {
+  const sampleError = {
+    id: 9,
+    created_at: "2026-12-26T14:54:37.000Z",
+    model: "gpt-4o",
+    channel_name: "OpenCode Free V2 备用1",
+    target_model: "deepseek-v4.1-flash-free",
+    client_ip: "127.0.0.1",
+    err_class: "upstream_4xx",
+    err_brief: "status 400 maximum context length",
+    err_detail: '{"error":{"message":"maximum context length"}}',
+    request_body: '{"model":"gpt-4o","messages":[]}',
+  };
+
+  function setupErrorLogFetch() {
+    setupEventSource();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url.includes("/log/errors")) {
+          return Promise.resolve(jsonOk([sampleError]));
+        }
+        if (url.includes("/log/stop-all-state")) {
+          return Promise.resolve(jsonOk({ is_stopped: false }));
+        }
+        return Promise.resolve(jsonOk([]));
+      }),
+    );
+  }
+
+  async function openErrorTab() {
+    const { container } = render(<LogsPage />, { wrapper: Wrapper });
+    const errTab = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "错误日志",
+    );
+    expect(errTab).toBeTruthy();
+    fireEvent.click(errTab!);
+    return screen.findByRole("button", { name: "复制错误日志" });
+  }
+
+  it("复制错误日志导出完整 JSON", async () => {
+    setupErrorLogFetch();
+    const writeTextSpy = vi
+      .spyOn(navigator.clipboard, "writeText")
+      .mockResolvedValue(undefined);
+    try {
+      const copyBtn = await openErrorTab();
+      fireEvent.click(copyBtn);
+      await waitFor(() => expect(writeTextSpy).toHaveBeenCalledTimes(1));
+      const payload = JSON.parse(String(writeTextSpy.mock.calls[0]?.[0]));
+      expect(payload.schema).toBe("novaveil.error-log.v1");
+      expect(payload.error_log).toMatchObject({
+        id: 9,
+        err_class: "upstream_4xx",
+        err_brief: "status 400 maximum context length",
+        err_detail: '{"error":{"message":"maximum context length"}}',
+        request_body: '{"model":"gpt-4o","messages":[]}',
+      });
+    } finally {
+      writeTextSpy.mockRestore();
+    }
+  });
+
+  it("下载错误日志使用独立 JSON 文件名并触发浏览器下载", async () => {
+    setupErrorLogFetch();
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = () => "blob:mock";
+    URL.revokeObjectURL = () => undefined;
+    const clicked = { count: 0, anchor: null as HTMLAnchorElement | null };
+    const origClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function (this: HTMLAnchorElement) {
+      clicked.count += 1;
+      clicked.anchor = this;
+    };
+    try {
+      await openErrorTab();
+      fireEvent.click(
+        screen.getByRole("button", { name: "下载错误日志" }),
+      );
+      await waitFor(() => expect(clicked.count).toBe(1));
+      expect(clicked.anchor?.download).toBe("novaveil-error-9.json");
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+      HTMLAnchorElement.prototype.click = origClick;
+    }
   });
 });
