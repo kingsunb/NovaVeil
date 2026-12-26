@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
+	"github.com/kingsunb/NovaVeil/internal/helper"
 	"github.com/kingsunb/NovaVeil/internal/model"
 	"github.com/kingsunb/NovaVeil/internal/op"
 	"github.com/kingsunb/NovaVeil/internal/relay"
@@ -23,6 +24,8 @@ const (
 	// TaskOpencodeAccountAutoProbe 是 OpenCode 账号台账的定时体检任务:
 	// 每 24 小时一轮, 是否执行由 opencode_account_auto_probe 设置决定。
 	TaskOpencodeAccountAutoProbe = "opencode_account_auto_probe"
+	// TaskCodexVersionCheck 每 24 小时检测一次官方 Codex 最新版本。
+	TaskCodexVersionCheck = "codex_version_check"
 )
 
 func Init() {
@@ -90,6 +93,15 @@ func Init() {
 		defer cancel()
 		if err := relay.AutoProbeOpencodeAccounts(ctx); err != nil {
 			log.Warnf("opencode account auto probe: %v", err)
+		}
+	})
+
+	// 启动时若距上次检测已满 24 小时也会补检一次, 平时按周期运行。
+	Register(TaskCodexVersionCheck, 24*time.Hour, true, func() {
+		ctx, cancel := context.WithTimeout(LifecycleContext(), 30*time.Second)
+		defer cancel()
+		if err := helper.AutoCheckCodexVersion(ctx); err != nil {
+			log.Warnf("codex version check: %v", err)
 		}
 	})
 

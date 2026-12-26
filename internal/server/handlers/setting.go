@@ -13,6 +13,7 @@ import (
 
 	"github.com/charmbracelet/log"
 	"github.com/gin-gonic/gin"
+	"github.com/kingsunb/NovaVeil/internal/helper"
 	"github.com/kingsunb/NovaVeil/internal/model"
 	"github.com/kingsunb/NovaVeil/internal/op"
 	"github.com/kingsunb/NovaVeil/internal/relay"
@@ -37,6 +38,23 @@ func init() {
 			router.NewRoute("/set", http.MethodPost).
 				Use(middleware.RequireJSON()).
 				Handle(setSetting),
+		).
+		AddRoute(
+			router.NewRoute("/codex-version", http.MethodGet).
+				Handle(getCodexVersionStatus),
+		).
+		AddRoute(
+			router.NewRoute("/codex-version/check", http.MethodPost).
+				Handle(checkCodexVersion),
+		).
+		AddRoute(
+			router.NewRoute("/codex-version/apply", http.MethodPost).
+				Handle(applyCodexVersion),
+		).
+		AddRoute(
+			router.NewRoute("/codex-version/auto-sync", http.MethodPost).
+				Use(middleware.RequireJSON()).
+				Handle(setCodexVersionAutoSync),
 		).
 		AddRoute(
 			router.NewRoute("/token-density/list", http.MethodGet).
@@ -142,6 +160,10 @@ func setSetting(c *gin.Context) {
 		resp.Error(c, http.StatusBadRequest, "请通过 /api/v1/mask/config 携带最新版本保存脱敏配置")
 		return
 	}
+	if setting.Key == model.SettingKeyCodexVersionState {
+		resp.Error(c, http.StatusBadRequest, "请通过 /api/v1/setting/codex-version 接口更新 Codex 版本状态")
+		return
+	}
 	if err := setting.Validate(); err != nil {
 		resp.Error(c, http.StatusBadRequest, err.Error())
 		return
@@ -170,6 +192,53 @@ func setSetting(c *gin.Context) {
 		task.Update(string(setting.Key), time.Duration(hours)*time.Hour)
 	}
 	resp.Success(c, setting)
+}
+
+func getCodexVersionStatus(c *gin.Context) {
+	status, err := op.CodexVersionStatusGet()
+	if err != nil {
+		resp.Error(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	resp.Success(c, status)
+}
+
+func checkCodexVersion(c *gin.Context) {
+	status, err := helper.CheckCodexVersion(c.Request.Context())
+	if err != nil {
+		resp.Error(c, http.StatusBadGateway, err.Error())
+		return
+	}
+	resp.Success(c, status)
+}
+
+func applyCodexVersion(c *gin.Context) {
+	status, err := op.CodexVersionApplyLatest()
+	if err != nil {
+		statusCode := http.StatusInternalServerError
+		if errors.Is(err, op.ErrCodexLatestVersionUnavailable) {
+			statusCode = http.StatusBadRequest
+		}
+		resp.Error(c, statusCode, err.Error())
+		return
+	}
+	resp.Success(c, status)
+}
+
+func setCodexVersionAutoSync(c *gin.Context) {
+	var request struct {
+		Enabled *bool `json:"enabled" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&request); err != nil {
+		resp.Error(c, http.StatusBadRequest, resp.ErrInvalidJSON)
+		return
+	}
+	status, err := op.CodexVersionSetAutoSync(*request.Enabled)
+	if err != nil {
+		resp.Error(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	resp.Success(c, status)
 }
 
 func exportDB(c *gin.Context) {

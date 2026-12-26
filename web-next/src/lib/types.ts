@@ -743,6 +743,18 @@ export interface HeaderTemplate {
 /** header_templates 设置项存储的 JSON 数组元素约束（与后端防呆上限一致）。 */
 export const HEADER_TEMPLATES_SETTING_KEY = "header_templates";
 
+/** Codex 模板版本检测与自动同步状态（对应后端 op.CodexVersionStatus）。 */
+export interface CodexVersionStatus {
+  current_version: string;
+  builtin_version: string;
+  latest_version: string;
+  applied_version: string;
+  checked_at: number;
+  last_error: string;
+  auto_sync: boolean;
+  update_available: boolean;
+}
+
 export interface DBDump {
   version: number;
   exported_at?: string;

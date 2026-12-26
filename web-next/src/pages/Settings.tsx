@@ -80,6 +80,7 @@ type Section =
   | "system"
   | "proxy-pool"
   | "header-templates"
+  | "codex-version"
   | "conversation"
   | "conv-trace"
   | "prompt-environment"
@@ -97,6 +98,7 @@ const SECTIONS: { id: Section; label: string }[] = [
   { id: "system", label: "系统" },
   { id: "proxy-pool", label: "代理池" },
   { id: "header-templates", label: "Header 模板" },
+  { id: "codex-version", label: "Codex 版本" },
   { id: "conversation", label: "对话留存" },
   { id: "conv-trace", label: "转换追踪" },
   { id: "prompt-environment", label: "提示词环境" },
@@ -136,6 +138,7 @@ export default function SettingsPage() {
         {active === "system" && <SystemSection />}
         {active === "proxy-pool" && <ProxyPoolSection />}
         {active === "header-templates" && <HeaderTemplatesSection />}
+        {active === "codex-version" && <CodexVersionSection />}
         {active === "conversation" && <ConversationSection />}
         {active === "conv-trace" && <ConvTraceSection />}
         {active === "prompt-environment" && <PromptEnvironmentSection />}
@@ -632,6 +635,176 @@ function ProxyPoolSection() {
             保存
           </Button>
         </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+// ---------------- Codex 版本检测 ----------------
+
+function formatCodexCheckedAt(ms: number): string {
+  if (!ms) return zhCN.codexVersion.notChecked;
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime())
+    ? zhCN.codexVersion.notChecked
+    : date.toLocaleString("zh-CN", { hour12: false });
+}
+
+function CodexVersionSection() {
+  const qc = useQueryClient();
+  const statusQuery = useQuery({
+    queryKey: ["codex-version", "status"],
+    queryFn: api.getCodexVersionStatus,
+  });
+  const status = statusQuery.data;
+
+  const checkMut = useMutation({
+    mutationFn: api.checkCodexVersion,
+    onSuccess: (next) => {
+      qc.setQueryData(["codex-version", "status"], next);
+      toast.success(zhCN.codexVersion.checkDone);
+    },
+    onError: (e: Error) => {
+      toast.error(e.message || zhCN.codexVersion.checkFailed);
+      qc.invalidateQueries({ queryKey: ["codex-version", "status"] });
+    },
+  });
+  const applyMut = useMutation({
+    mutationFn: api.applyCodexVersion,
+    onSuccess: (next) => {
+      qc.setQueryData(["codex-version", "status"], next);
+      qc.invalidateQueries({ queryKey: ["settings", "list"] });
+      toast.success(zhCN.codexVersion.applied(next.current_version));
+    },
+    onError: (e: Error) => {
+      toast.error(e.message || zhCN.codexVersion.applyFailed);
+      qc.invalidateQueries({ queryKey: ["codex-version", "status"] });
+    },
+  });
+  const autoSyncMut = useMutation({
+    mutationFn: (enabled: boolean) => api.setCodexVersionAutoSync(enabled),
+    onSuccess: (next, enabled) => {
+      qc.setQueryData(["codex-version", "status"], next);
+      qc.invalidateQueries({ queryKey: ["settings", "list"] });
+      toast.success(zhCN.codexVersion.autoSyncSaved(enabled));
+    },
+    onError: (e: Error) => {
+      toast.error(e.message || zhCN.codexVersion.autoSyncSaveFailed);
+      qc.invalidateQueries({ queryKey: ["codex-version", "status"] });
+    },
+  });
+
+  return (
+    <Card>
+      <CardHeader>
+        <div>
+          <CardTitle>{zhCN.codexVersion.title}</CardTitle>
+          <CardDescription>{zhCN.codexVersion.description}</CardDescription>
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {statusQuery.isError ? (
+          <div className="flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+            <span>{zhCN.codexVersion.loadFailed}</span>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => void statusQuery.refetch()}
+            >
+              {zhCN.codexVersion.retry}
+            </Button>
+          </div>
+        ) : !status ? (
+          <p className="text-xs text-ink-muted">{zhCN.codexVersion.loading}</p>
+        ) : (
+          <>
+            <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
+              <div className="rounded-md border border-border bg-surface-subtle/30 px-3 py-2">
+                <p className="text-ink-muted">{zhCN.codexVersion.current}</p>
+                <p className="mono mt-1 text-sm text-ink">
+                  {status.current_version}
+                </p>
+              </div>
+              <div className="rounded-md border border-border bg-surface-subtle/30 px-3 py-2">
+                <p className="text-ink-muted">{zhCN.codexVersion.latest}</p>
+                <p className="mono mt-1 text-sm text-ink">
+                  {status.latest_version || zhCN.codexVersion.notChecked}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-ink-muted">
+              <span>
+                {zhCN.codexVersion.builtin}:{" "}
+                <span className="mono">{status.builtin_version}</span>
+              </span>
+              <span>
+                {zhCN.codexVersion.checkedAt}:{" "}
+                {formatCodexCheckedAt(status.checked_at)}
+              </span>
+            </div>
+            {status.update_available ? (
+              <p className="text-xs text-success">
+                {zhCN.codexVersion.updateAvailable(status.latest_version)}
+              </p>
+            ) : status.latest_version ? (
+              <p className="text-xs text-ink-muted">
+                {zhCN.codexVersion.upToDate}
+              </p>
+            ) : null}
+            {status.last_error ? (
+              <p className="break-words text-xs text-destructive">
+                {status.last_error}
+              </p>
+            ) : null}
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={checkMut.isPending}
+                disabled={checkMut.isPending || applyMut.isPending}
+                onClick={() => checkMut.mutate()}
+              >
+                {zhCN.codexVersion.checkNow}
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                loading={applyMut.isPending}
+                disabled={
+                  !status.update_available ||
+                  checkMut.isPending ||
+                  applyMut.isPending
+                }
+                onClick={() => applyMut.mutate()}
+              >
+                {zhCN.codexVersion.applyLatest}
+              </Button>
+            </div>
+            <div className="flex items-start justify-between gap-4 border-t border-border pt-3">
+              <div>
+                <p className="text-xs font-medium text-ink">
+                  {zhCN.codexVersion.autoSync}
+                </p>
+                <p className="mt-0.5 text-xs text-ink-muted">
+                  {zhCN.codexVersion.autoSyncHint}
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <span className="text-xs text-ink-muted">
+                  {status.auto_sync
+                    ? zhCN.codexVersion.autoSyncOn
+                    : zhCN.codexVersion.autoSyncOff}
+                </span>
+                <Switch
+                  checked={status.auto_sync}
+                  onCheckedChange={(checked) => autoSyncMut.mutate(checked)}
+                  disabled={statusQuery.isLoading || autoSyncMut.isPending}
+                  aria-label={zhCN.codexVersion.autoSyncAria}
+                />
+              </div>
+            </div>
+          </>
+        )}
       </CardContent>
     </Card>
   );

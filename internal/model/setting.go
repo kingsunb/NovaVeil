@@ -22,6 +22,8 @@ const (
 	// #nosec G101 -- 设置键名字符串是配置项名称，不是硬编码凭据。
 	SettingKeyAuthJWTSecret            SettingKey = "auth_jwt_secret"             // JWT 签名密钥(32字节随机数的hex, 64字符). 为空时首次使用自动生成并持久化; 轮换后所有已签发 token 失效. 仅内部管理, 禁止通过设置接口读写
 	SettingKeyHeaderTemplates          SettingKey = "header_templates"            // 渠道自定义请求头模板(JSON 数组), 供渠道表单一键填充
+	SettingKeyCodexVersionAutoSync     SettingKey = "codex_version_auto_sync"     // Codex 模板版本自动同步开关: "1" 开启, "0"(默认) 关闭
+	SettingKeyCodexVersionState        SettingKey = "codex_version_state"         // Codex 模板远程版本检测状态(JSON): 最新版本/已应用版本/检测时间/错误
 	SettingKeyChannelRandomHeaders     SettingKey = "channel_random_headers"      // 按渠道指向头名的随机请求头规则(JSON 数组), 值由系统按会话自动生成并注入
 	SettingKeyUsageRetentionDays       SettingKey = "usage_retention_days"        // 用量分桶保留天数(天); 0=永久保留, 否则必须 >= 365(至少覆盖 1 年)
 	SettingKeyMaskConfig               SettingKey = "mask_config"                 // 脱敏功能配置(JSON): 全局开关/内置规则开关/自定义敏感词, 默认全关
@@ -119,7 +121,7 @@ func DefaultHeaderTemplates() []HeaderTemplate {
 				{HeaderKey: "accept", HeaderValue: "text/event-stream"},
 				{HeaderKey: "content-type", HeaderValue: "application/json"},
 				{HeaderKey: "originator", HeaderValue: "codex-tui"},
-				{HeaderKey: "user-agent", HeaderValue: "codex-tui/0.172.0 (Windows 10.0.26200; x86_64) WindowsTerminal (codex-tui; 0.172.0)"},
+				{HeaderKey: "user-agent", HeaderValue: codexTemplateUserAgent},
 			},
 		},
 	}
@@ -154,6 +156,8 @@ func DefaultSettings() []Setting {
 		{Key: SettingKeyConversationDirMaxGB, Value: strconv.FormatInt(DefaultConversationDirMaxGB, 10)},  // 目录默认预算 5GB
 		{Key: SettingKeyAuthJWTSecret, Value: ""},                                                         // JWT 签名密钥默认为空, 首次使用时自动生成并持久化
 		{Key: SettingKeyHeaderTemplates, Value: defaultHeaderTemplatesJSON()},                             // 请求头模板默认内置 codex 一项
+		{Key: SettingKeyCodexVersionAutoSync, Value: "0"},                                                 // Codex 模板版本自动同步默认关闭
+		{Key: SettingKeyCodexVersionState, Value: defaultCodexVersionStateJSON()},                         // Codex 版本检测状态默认空
 		{Key: SettingKeyChannelRandomHeaders, Value: "[]"},                                                // 随机请求头规则默认为空, 历史渠道转发行零差异
 		{Key: SettingKeyUsageRetentionDays, Value: strconv.Itoa(DefaultUsageRetentionDays)},               // 用量分桶默认永久保留(0)
 		{Key: SettingKeyMaskConfig, Value: defaultMaskConfigJSON()},                                       // 脱敏配置默认全关(全局关/规则全关/无自定义词)
@@ -248,6 +252,17 @@ func (s *Setting) Validate() error {
 		return nil
 	case SettingKeyHeaderTemplates:
 		return validateHeaderTemplates(s.Value)
+	case SettingKeyCodexVersionAutoSync:
+		if _, err := strconv.ParseBool(s.Value); err != nil {
+			return fmt.Errorf("codex_version_auto_sync must be a boolean")
+		}
+		return nil
+	case SettingKeyCodexVersionState:
+		var state CodexVersionState
+		if err := json.Unmarshal([]byte(s.Value), &state); err != nil {
+			return fmt.Errorf("codex_version_state 必须是合法的 JSON: %w", err)
+		}
+		return state.Validate()
 	case SettingKeyChannelRandomHeaders:
 		return validateChannelRandomHeaders(s.Value)
 	case SettingKeyUsageRetentionDays:

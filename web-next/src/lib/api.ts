@@ -9,6 +9,7 @@ import type {
   ChannelUpdateRequest,
   ChannelImportResult,
   ClientStats,
+  CodexVersionStatus,
   DBDump,
   BuildInfo,
   GroupClearCooldownResult,
@@ -1252,6 +1253,16 @@ export const api = {
     http<SettingItem>("/setting/set", {
       method: "POST",
       body: JSON.stringify({ key, value }),
+    }),
+  getCodexVersionStatus: () => http<CodexVersionStatus>("/setting/codex-version"),
+  checkCodexVersion: () =>
+    http<CodexVersionStatus>("/setting/codex-version/check", { method: "POST" }),
+  applyCodexVersion: () =>
+    http<CodexVersionStatus>("/setting/codex-version/apply", { method: "POST" }),
+  setCodexVersionAutoSync: (enabled: boolean) =>
+    http<CodexVersionStatus>("/setting/codex-version/auto-sync", {
+      method: "POST",
+      body: { enabled },
     }),
   listTokenDensities: () =>
     http<TokenDensityRecord[]>("/setting/token-density/list"),

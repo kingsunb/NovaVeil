@@ -56,11 +56,22 @@ var settingCache = cache.New[model.SettingKey, string](16)
 var settingWriteMu sync.Mutex
 
 func SettingList(ctx context.Context) ([]model.Setting, error) {
+	version, err := effectiveCodexVersion()
+	if err != nil {
+		return nil, err
+	}
 	settings := make([]model.Setting, 0, settingCache.Len())
 	for key, value := range settingCache.GetAll() {
 		// JWT 密钥仅内部使用, 不对外暴露
 		if key == model.SettingKeyAuthJWTSecret {
 			continue
+		}
+		if key == model.SettingKeyHeaderTemplates {
+			rendered, renderErr := model.RenderHeaderTemplates(value, version)
+			if renderErr != nil {
+				return nil, renderErr
+			}
+			value = rendered
 		}
 		settings = append(settings, model.Setting{
 			Key:   key,
@@ -75,12 +86,12 @@ func SettingGetString(key model.SettingKey) (string, error) {
 		return "", fmt.Errorf("setting is managed internally and cannot be read")
 	}
 	if value, ok := settingCache.Get(key); ok {
-		return value, nil
+		return settingReadValue(key, value)
 	}
 	settingWriteMu.Lock()
 	defer settingWriteMu.Unlock()
 	if value, ok := settingCache.Get(key); ok {
-		return value, nil
+		return settingReadValue(key, value)
 	}
 	// cache miss: 兜底查 DB 并回填 cache, 避免运维手工新增 key 但 cache 未
 	// 重建时 (例如没重启) 误返「setting not found」, 导致 RetentionField 等
@@ -89,7 +100,7 @@ func SettingGetString(key model.SettingKey) (string, error) {
 		return "", err
 	} else if value != "" {
 		settingCache.Set(key, value)
-		return value, nil
+		return settingReadValue(key, value)
 	}
 	return "", errSettingNotFound
 }
@@ -131,6 +142,13 @@ func loadSettingFromDB(key model.SettingKey) (string, error) {
 }
 
 func SettingSetString(key model.SettingKey, value string) error {
+	if key == model.SettingKeyHeaderTemplates {
+		normalized, err := model.NormalizeHeaderTemplates(value)
+		if err != nil {
+			return fmt.Errorf("规范化请求头模板失败: %w", err)
+		}
+		value = normalized
+	}
 	settingWriteMu.Lock()
 	defer settingWriteMu.Unlock()
 	valueCache, ok := settingCache.Get(key)
@@ -261,6 +279,26 @@ func settingRefreshCache(ctx context.Context) error {
 		plain, err := openSettingValue(setting.Key, setting.Value)
 		if err != nil {
 			return err
+		}
+		if setting.Key == model.SettingKeyHeaderTemplates {
+			normalized, normalizeErr := model.NormalizeHeaderTemplates(plain)
+			if normalizeErr != nil {
+				return fmt.Errorf("规范化请求头模板失败: %w", normalizeErr)
+			}
+			if normalized != plain {
+				sealed, sealErr := sealSettingValue(setting.Key, normalized)
+				if sealErr != nil {
+					return sealErr
+				}
+				result := db.Model(&model.Setting{Key: setting.Key}).Update("Value", sealed)
+				if result.Error != nil {
+					return fmt.Errorf("保存规范化请求头模板失败: %w", result.Error)
+				}
+				if result.RowsAffected == 0 {
+					return fmt.Errorf("保存规范化请求头模板失败: 设置项不存在")
+				}
+				plain = normalized
+			}
 		}
 		if setting.Key == model.SettingKeyAuthJWTSecret {
 			authJWTSecretPublishLocked(plain)

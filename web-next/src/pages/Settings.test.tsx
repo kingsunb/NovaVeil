@@ -615,3 +615,67 @@ describe("<SettingsPage /> 开关可访问名", () => {
     ).toBeInTheDocument();
   });
 });
+
+describe("<SettingsPage /> Codex 版本检测", () => {
+  it("展示版本状态并支持应用最新版本、立即检测与自动同步开关", async () => {
+    const user = userEvent.setup();
+    const posts: string[] = [];
+    let status = {
+      current_version: "0.180.0",
+      builtin_version: "0.180.0",
+      latest_version: "0.181.0",
+      applied_version: "",
+      checked_at: 1_800_000_000_000,
+      last_error: "",
+      auto_sync: false,
+      update_available: true,
+    };
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      const path = String(url);
+      if (path.endsWith("/setting/codex-version/apply") && init?.method === "POST") {
+        posts.push("apply");
+        status = {
+          ...status,
+          current_version: "0.181.0",
+          applied_version: "0.181.0",
+          update_available: false,
+        };
+        return Promise.resolve(jsonOk(status));
+      }
+      if (path.endsWith("/setting/codex-version/check") && init?.method === "POST") {
+        posts.push("check");
+        return Promise.resolve(jsonOk(status));
+      }
+      if (path.endsWith("/setting/codex-version/auto-sync") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { enabled: boolean };
+        posts.push(`auto-sync:${body.enabled}`);
+        status = { ...status, auto_sync: body.enabled };
+        return Promise.resolve(jsonOk(status));
+      }
+      if (path.endsWith("/setting/codex-version")) {
+        return Promise.resolve(jsonOk(status));
+      }
+      return Promise.resolve(jsonOk(null));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<SettingsPage />, { wrapper: Wrapper });
+
+    await user.click(screen.getByRole("button", { name: "Codex 版本" }));
+    expect(await screen.findByText("发现新版本 0.181.0")).toBeInTheDocument();
+    const applyButton = screen.getByRole("button", { name: "应用最新版本" });
+    expect(applyButton).toBeEnabled();
+
+    await user.click(applyButton);
+    await waitFor(() => expect(posts).toContain("apply"));
+    await waitFor(() => expect(applyButton).toBeDisabled());
+
+    await user.click(screen.getByRole("button", { name: "立即检测" }));
+    await waitFor(() => expect(posts).toContain("check"));
+
+    const toggle = screen.getByRole("switch", { name: "自动同步 Codex 模板版本" });
+    expect(toggle).not.toBeChecked();
+    await user.click(toggle);
+    await waitFor(() => expect(posts).toContain("auto-sync:true"));
+    await waitFor(() => expect(toggle).toBeChecked());
+  });
+});

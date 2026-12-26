@@ -710,7 +710,17 @@ func planImport(dump, existing *model.DBDump, existingAPIKeys *apiKeySnapshot) (
 		}
 	}
 	settingsFiltered := filterSecretSettings(dump.Settings)
-	for _, s := range settingsFiltered {
+	for i := range settingsFiltered {
+		s := &settingsFiltered[i]
+		if s.Key == model.SettingKeyHeaderTemplates {
+			normalized, err := model.NormalizeHeaderTemplates(s.Value)
+			if err != nil {
+				preview.SettingsIssues = append(preview.SettingsIssues,
+					fmt.Sprintf("设置 %q 校验失败: %v", s.Key, err))
+				continue
+			}
+			s.Value = normalized
+		}
 		if err := s.Validate(); err != nil {
 			preview.SettingsIssues = append(preview.SettingsIssues,
 				fmt.Sprintf("设置 %q 校验失败: %v", s.Key, err))
