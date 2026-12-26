@@ -8,6 +8,7 @@ package relay
 import (
 	"slices"
 
+	"github.com/kingsunb/NovaVeil/internal/op"
 	"github.com/looplj/axonhub/llm"
 	"github.com/tidwall/gjson"
 )
@@ -32,7 +33,7 @@ const suspiciousZeroEstimateSlack = 8192
 //
 // 返回值为深拷贝, 不改动调用方传入的原对象; 不修复时原样透传入参指针。
 // 请求体参数为 string: 热路径上避免了 string→[]byte 的整包拷贝(gjson.Get 直接按字符串扫描)。
-func sanitizeUsage(usage *llm.Usage, requestBody string, density float64) (*llm.Usage, bool) {
+func sanitizeUsage(usage *llm.Usage, requestBody string, density op.TokenDensitySnapshot) (*llm.Usage, bool) {
 	if usage != nil && usage.PromptTokens > 0 {
 		return usage, false
 	}
@@ -62,10 +63,7 @@ func sanitizeUsage(usage *llm.Usage, requestBody string, density float64) (*llm.
 	fixed.PromptModalityTokenDetails = slices.Clone(fixed.PromptModalityTokenDetails)
 	fixed.CompletionModalityTokenDetails = slices.Clone(fixed.CompletionModalityTokenDetails)
 
-	if density <= 0 {
-		density = defaultTokenDensity
-	}
-	estimated := int64(scaleBaseTokens(estimateRequestTokensText(requestBody), density))
+	estimated := int64(density.EstimateTokens(estimateRequestTokensText(requestBody)))
 	estimated = max(int64(1), estimated)
 	estimated = min(estimated, int64(len(requestBody))*2+suspiciousZeroEstimateSlack)
 	fixed.PromptTokens = estimated

@@ -3,6 +3,7 @@
 Status: implemented
 
 > 现行窗口来源、未知窗口与跳过集合见 [上下文过滤跳过集合与同步窗口刷新](../bug-fix/2026-10-22-context-fit-skip-set-and-relay-mode.md)。
+> 估算方式已升级为「固定提示开销 + 正文密度」两段式拟合并加入 10% 窗口安全余量，见 [上下文 token 密度改为两段式拟合与窗口安全余量](./2026-12-26-context-token-density-two-stage-fit.md)；本文的分组开关、窗口来源与跳过不记失败的语义继续有效，估算口径与判定阈值以该文为准。
 
 ## 问题
 

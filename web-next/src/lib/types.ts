@@ -729,6 +729,7 @@ export interface TokenDensityRecord {
   channel_name: string;
   model: string;
   density: number;
+  fixed_tokens?: number;
   sample_count: number;
   updated_at: string;
 }

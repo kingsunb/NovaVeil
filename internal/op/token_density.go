@@ -3,7 +3,6 @@ package op
 import (
 	"context"
 	"errors"
-	"math"
 	"sync"
 	"time"
 
@@ -21,10 +20,10 @@ const DefaultTokenDensity = 4.0 / 7.1
 const TokenDensityMinBase = 2000
 
 const (
-	tokenDensityAlpha            = 0.2
+	tokenDensityDecay            = 0.98
 	tokenDensityBootstrapSamples = 10
 	tokenDensityDailyLimit       = 3
-	tokenDensityTolerance        = 0.03
+	tokenDensitySlopePrior       = TokenDensityMinBase * TokenDensityMinBase
 )
 
 type tokenDensityKey struct {
@@ -41,8 +40,32 @@ type tokenDensityEntry struct {
 
 // TokenDensitySnapshot 绑定观测生命周期。
 type TokenDensitySnapshot struct {
-	Density float64
-	entry   *tokenDensityEntry
+	Density     float64
+	FixedTokens float64
+	entry       *tokenDensityEntry
+}
+
+// EstimateTokens 按当前拟合参数估算请求 token。
+func (s TokenDensitySnapshot) EstimateTokens(base int) int {
+	return EstimateTokensFromFit(base, s.Density, s.FixedTokens)
+}
+
+// EstimateTokensFromFit 按密度与固定开销估算请求 token。
+func EstimateTokensFromFit(base int, density, fixedTokens float64) int {
+	if base <= 0 {
+		return 0
+	}
+	if density <= 0 {
+		density = DefaultTokenDensity
+	}
+	if fixedTokens < 0 {
+		fixedTokens = 0
+	}
+	scaled := int(float64(base)*density + fixedTokens)
+	if scaled < 1 {
+		scaled = 1
+	}
+	return scaled
 }
 
 // Learned 报告密度是否来自真实流量观测。
@@ -76,7 +99,7 @@ func TokenDensitySnapshotGet(ctx context.Context, channelID int, baseURL, modelN
 		if entry.baseURL != baseURL {
 			return fallback, nil
 		}
-		return TokenDensitySnapshot{Density: entry.row.Density, entry: entry}, nil
+		return TokenDensitySnapshot{Density: entry.row.Density, FixedTokens: entry.row.FixedTokens, entry: entry}, nil
 	}
 	var target struct {
 		BaseURL string
@@ -103,9 +126,12 @@ func TokenDensitySnapshotGet(ctx context.Context, channelID int, baseURL, modelN
 		row = model.TokenDensity{ChannelID: channelID, Model: modelName, Density: DefaultTokenDensity}
 	}
 	row.Density = clampTokenDensity(row.Density)
+	if row.FixedTokens < 0 {
+		row.FixedTokens = 0
+	}
 	entry := &tokenDensityEntry{key: key, baseURL: baseURL, row: row}
 	tokenDensityCache[key] = entry
-	return TokenDensitySnapshot{Density: row.Density, entry: entry}, nil
+	return TokenDensitySnapshot{Density: row.Density, FixedTokens: row.FixedTokens, entry: entry}, nil
 }
 
 // TokenDensityObserve 仅写回有效观测。
@@ -123,16 +149,16 @@ func TokenDensityObserve(ctx context.Context, snapshot TokenDensitySnapshot, pro
 	if !accepted {
 		return false, nil
 	}
-	if err := tokenDensitySave(ctx, next.ChannelID, next.Model, next.Density, next.SampleCount, next.DailySamples, next.SampleDay); err != nil {
+	if err := tokenDensitySave(ctx, next); err != nil {
 		return false, err
 	}
 	entry.row = next
 	observed := clampTokenDensity(float64(promptTokens) / float64(baseTokens))
 	if !entry.reported {
 		entry.reported = true
-		log.Infof("token density %d:%s observed=%.4f ewma=%.4f prompt=%d base=%d samples=%d daily=%d", next.ChannelID, next.Model, observed, next.Density, promptTokens, baseTokens, next.SampleCount, next.DailySamples)
+		log.Infof("token density %d:%s observed=%.4f density=%.4f fixed=%.1f prompt=%d base=%d samples=%d daily=%d", next.ChannelID, next.Model, observed, next.Density, next.FixedTokens, promptTokens, baseTokens, next.SampleCount, next.DailySamples)
 	} else {
-		log.Debugf("token density %d:%s observed=%.4f ewma=%.4f prompt=%d base=%d samples=%d daily=%d", next.ChannelID, next.Model, observed, next.Density, promptTokens, baseTokens, next.SampleCount, next.DailySamples)
+		log.Debugf("token density %d:%s observed=%.4f density=%.4f fixed=%.1f prompt=%d base=%d samples=%d daily=%d", next.ChannelID, next.Model, observed, next.Density, next.FixedTokens, promptTokens, baseTokens, next.SampleCount, next.DailySamples)
 	}
 	return true, nil
 }
@@ -149,29 +175,62 @@ func nextTokenDensity(current model.TokenDensity, promptTokens int64, baseTokens
 	if current.SampleCount >= tokenDensityBootstrapSamples && daily >= tokenDensityDailyLimit {
 		return current, false
 	}
-	observed := clampTokenDensity(float64(promptTokens) / float64(baseTokens))
-	next := observed
+	next := current
+	x := float64(baseTokens)
+	y := float64(promptTokens)
+	if current.FitWeight > 0 {
+		next.FitWeight = current.FitWeight * tokenDensityDecay
+		next.FitBase = current.FitBase * tokenDensityDecay
+		next.FitPrompt = current.FitPrompt * tokenDensityDecay
+		next.FitBaseSq = current.FitBaseSq * tokenDensityDecay
+		next.FitBasePrompt = current.FitBasePrompt * tokenDensityDecay
+	} else {
+		next.FitWeight, next.FitBase, next.FitPrompt, next.FitBaseSq, next.FitBasePrompt = 0, 0, 0, 0, 0
+	}
+	next.FitWeight += 1
+	next.FitBase += x
+	next.FitPrompt += y
+	next.FitBaseSq += x * x
+	next.FitBasePrompt += x * y
+	if current.SampleCount == 0 || current.FitWeight <= 0 {
+		next.Density = clampTokenDensity(y / x)
+		next.FixedTokens = 0
+	} else {
+		next.FixedTokens, next.Density = fitTokenDensity(next, current.Density)
+	}
 	samples := current.SampleCount + 1
 	if current.SampleCount < tokenDensityBootstrapSamples {
-		if current.SampleCount > 0 {
-			next = clampTokenDensity(current.Density + tokenDensityAlpha*(observed-current.Density))
-		}
 		if samples == tokenDensityBootstrapSamples {
 			daily = 0
 		} else {
 			daily++
 		}
 	} else {
-		if math.Abs(observed-current.Density) <= current.Density*tokenDensityTolerance {
-			next = current.Density
-		}
 		daily++
 	}
-	current.Density = next
-	current.SampleCount = samples
-	current.DailySamples = daily
-	current.SampleDay = day
-	return current, true
+	next.SampleCount = samples
+	next.DailySamples = daily
+	next.SampleDay = day
+	return next, true
+}
+
+func fitTokenDensity(row model.TokenDensity, previousDensity float64) (fixed, density float64) {
+	if row.FitWeight <= 0 {
+		return row.FixedTokens, clampTokenDensity(previousDensity)
+	}
+	prior := float64(tokenDensitySlopePrior)
+	det := row.FitWeight*(row.FitBaseSq+prior) - row.FitBase*row.FitBase
+	if det <= 0 {
+		return row.FixedTokens, clampTokenDensity(previousDensity)
+	}
+	density = (row.FitWeight*(row.FitBasePrompt+prior*previousDensity) - row.FitBase*row.FitPrompt) / det
+	density = clampTokenDensity(density)
+	fixed = (row.FitPrompt - density*row.FitBase) / row.FitWeight
+	if fixed < 0 {
+		fixed = 0
+		density = clampTokenDensity((row.FitBasePrompt + prior*previousDensity) / (row.FitBaseSq + prior))
+	}
+	return fixed, density
 }
 
 func clampTokenDensity(density float64) float64 {
@@ -204,6 +263,7 @@ type TokenDensityView struct {
 	ChannelName string    `json:"channel_name"`
 	Model       string    `json:"model"`
 	Density     float64   `json:"density"`
+	FixedTokens float64   `json:"fixed_tokens"`
 	SampleCount int64     `json:"sample_count"`
 	UpdatedAt   time.Time `json:"updated_at"`
 }
@@ -230,17 +290,6 @@ func TokenDensityGet(ctx context.Context, channelID int, modelName string) (mode
 func TokenDensitySave(ctx context.Context, channelID int, modelName string, density float64, sampleCount int64, dailySamples int, sampleDay string) error {
 	tokenDensityMu.Lock()
 	defer tokenDensityMu.Unlock()
-	if err := tokenDensitySave(ctx, channelID, modelName, density, sampleCount, dailySamples, sampleDay); err != nil {
-		return err
-	}
-	delete(tokenDensityCache, tokenDensityKey{channelID: channelID, model: modelName})
-	return nil
-}
-
-func tokenDensitySave(ctx context.Context, channelID int, modelName string, density float64, sampleCount int64, dailySamples int, sampleDay string) error {
-	if db.GetDB() == nil {
-		return nil
-	}
 	row := model.TokenDensity{
 		ChannelID:    channelID,
 		Model:        modelName,
@@ -248,16 +297,47 @@ func tokenDensitySave(ctx context.Context, channelID int, modelName string, dens
 		SampleCount:  sampleCount,
 		DailySamples: dailySamples,
 		SampleDay:    sampleDay,
-		UpdatedAt:    time.Now(),
+	}
+	if err := tokenDensitySave(ctx, row); err != nil {
+		return err
+	}
+	delete(tokenDensityCache, tokenDensityKey{channelID: channelID, model: modelName})
+	return nil
+}
+
+func tokenDensitySave(ctx context.Context, next model.TokenDensity) error {
+	if db.GetDB() == nil {
+		return nil
+	}
+	row := model.TokenDensity{
+		ChannelID:     next.ChannelID,
+		Model:         next.Model,
+		Density:       next.Density,
+		FixedTokens:   next.FixedTokens,
+		SampleCount:   next.SampleCount,
+		DailySamples:  next.DailySamples,
+		SampleDay:     next.SampleDay,
+		FitWeight:     next.FitWeight,
+		FitBase:       next.FitBase,
+		FitPrompt:     next.FitPrompt,
+		FitBaseSq:     next.FitBaseSq,
+		FitBasePrompt: next.FitBasePrompt,
+		UpdatedAt:     time.Now(),
 	}
 	return db.GetDB().WithContext(ctx).Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "channel_id"}, {Name: "model"}},
 		DoUpdates: clause.Assignments(map[string]any{
-			"density":       density,
-			"sample_count":  sampleCount,
-			"daily_samples": dailySamples,
-			"sample_day":    sampleDay,
-			"updated_at":    row.UpdatedAt,
+			"density":         row.Density,
+			"fixed_tokens":    row.FixedTokens,
+			"sample_count":    row.SampleCount,
+			"daily_samples":   row.DailySamples,
+			"sample_day":      row.SampleDay,
+			"fit_weight":      row.FitWeight,
+			"fit_base":        row.FitBase,
+			"fit_prompt":      row.FitPrompt,
+			"fit_base_sq":     row.FitBaseSq,
+			"fit_base_prompt": row.FitBasePrompt,
+			"updated_at":      row.UpdatedAt,
 		}),
 	}).Create(&row).Error
 }
@@ -270,7 +350,7 @@ func TokenDensityList(ctx context.Context) ([]TokenDensityView, error) {
 	rows := make([]TokenDensityView, 0)
 	err := db.GetDB().WithContext(ctx).
 		Table("token_densities").
-		Select("token_densities.channel_id, channels.name AS channel_name, token_densities.model, token_densities.density, token_densities.sample_count, token_densities.updated_at").
+		Select("token_densities.channel_id, channels.name AS channel_name, token_densities.model, token_densities.density, token_densities.fixed_tokens, token_densities.sample_count, token_densities.updated_at").
 		Joins("LEFT JOIN channels ON channels.id = token_densities.channel_id").
 		Order("token_densities.channel_id, token_densities.model").
 		Scan(&rows).Error

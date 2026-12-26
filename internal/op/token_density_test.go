@@ -27,7 +27,7 @@ func TestTokenDensitySaveGetDelete(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("get density: found=%v err=%v", found, err)
 	}
-	if row.Density != 0.87 || row.SampleCount != 3 || row.DailySamples != 2 || row.SampleDay != "2026-11-19" {
+	if row.Density != 0.87 || row.FixedTokens != 0 || row.SampleCount != 3 || row.DailySamples != 2 || row.SampleDay != "2026-11-19" {
 		t.Fatalf("density row = %+v", row)
 	}
 
@@ -35,7 +35,7 @@ func TestTokenDensitySaveGetDelete(t *testing.T) {
 		t.Fatalf("update density: %v", err)
 	}
 	row, found, err = TokenDensityGet(ctx, channelID, modelName)
-	if err != nil || !found || row.Density != 0.9 || row.SampleCount != 4 || row.DailySamples != 3 || row.SampleDay != "2026-11-20" {
+	if err != nil || !found || row.Density != 0.9 || row.FixedTokens != 0 || row.SampleCount != 4 || row.DailySamples != 3 || row.SampleDay != "2026-11-20" {
 		t.Fatalf("updated density row = %+v, found=%v err=%v", row, found, err)
 	}
 
@@ -254,5 +254,38 @@ func TestTokenDensityFailedObservationDoesNotConsumeSample(t *testing.T) {
 	row, found, err := TokenDensityGet(context.Background(), channel.ID, "density-model")
 	if err != nil || !found || row.SampleCount != 1 || row.Density != 1 {
 		t.Fatalf("失败写入污染了采样状态: row=%+v found=%v err=%v", row, found, err)
+	}
+}
+
+func TestTokenDensityObserveLearnsFixedOverhead(t *testing.T) {
+	ctx := context.Background()
+	channel := createTokenDensityChannel(t)
+	observations := [][2]int64{
+		{12000, 2000},
+		{30000, 20000},
+		{110000, 100000},
+		{70000, 60000},
+	}
+	for _, observation := range observations {
+		snapshot := requireTokenDensitySnapshot(t, channel, "density-model")
+		if accepted, err := TokenDensityObserve(ctx, snapshot, observation[0], int(observation[1])); err != nil || !accepted {
+			t.Fatalf("观测应被接受: accepted=%v err=%v", accepted, err)
+		}
+	}
+	row, found, err := TokenDensityGet(ctx, channel.ID, "density-model")
+	if err != nil || !found || row.SampleCount != int64(len(observations)) {
+		t.Fatalf("观测未持久化: row=%+v found=%v err=%v", row, found, err)
+	}
+	if row.FixedTokens < 5000 || row.FixedTokens > 15000 {
+		t.Fatalf("固定开销应接近 10000, got %.1f", row.FixedTokens)
+	}
+	if row.Density < 0.8 || row.Density > 1.2 {
+		t.Fatalf("正文密度应接近 1, got %.4f", row.Density)
+	}
+	snapshot := requireTokenDensitySnapshot(t, channel, "density-model")
+	got := snapshot.EstimateTokens(193790)
+	want := 203790
+	if diff := got - want; diff < -10000 || diff > 10000 {
+		t.Fatalf("大请求估算偏差过大: got %d, want ~%d", got, want)
 	}
 }

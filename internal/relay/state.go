@@ -166,6 +166,7 @@ type AttemptRecord struct {
 	EstimatedTokens int            `json:"estimated_tokens,omitempty"` // 本轮按该成员密度估算的请求 token。
 	EffectiveWindow int            `json:"effective_window,omitempty"` // 本轮该成员生效的上下文窗口, 0 表示未配置。
 	Density         float64        `json:"density,omitempty"`          // 本轮生效的 token 密度。
+	FixedTokens     float64        `json:"fixed_tokens,omitempty"`     // 本轮拟合的固定提示开销 token。
 	DensitySource   string         `json:"density_source,omitempty"`   // 密度来源: default(未观测)/learned(真实流量)。
 	DensitySamples  int64          `json:"density_samples,omitempty"`  // 密度已观测样本数, default 时为 0。
 
@@ -382,6 +383,7 @@ type RoundTarget struct {
 	EstimatedTokens int     // 本轮按密度估算的请求 token。
 	EffectiveWindow int     // 本轮生效的上下文窗口, 0 表示未配置。
 	Density         float64 // 本轮生效的 token 密度。
+	FixedTokens     float64 // 本轮拟合的固定提示开销 token。
 	DensitySource   string  // 密度来源: default/learned。
 	DensitySamples  int64   // 密度已观测样本数。
 }
@@ -456,6 +458,7 @@ func (r *RequestState) startRound(cancel context.CancelFunc, target RoundTarget)
 		EstimatedTokens: target.EstimatedTokens,
 		EffectiveWindow: target.EffectiveWindow,
 		Density:         target.Density,
+		FixedTokens:     target.FixedTokens,
 		DensitySource:   target.DensitySource,
 		DensitySamples:  target.DensitySamples,
 	})
@@ -709,7 +712,7 @@ func (r *RequestState) markCanceled(err error, responseBody string, usage *llm.U
 // 阶段间窗口内面板可经由 RequestBody/ResponseBody 拉取完整报文。
 // 与零输出重试(errZeroOutput)的整轮无效判定互不干扰: 那是轮次级判定, 这里是请求级定稿。
 func (r *RequestState) finish(body, responseBody string, status Status, class ErrClass, errText string, usage *llm.Usage) {
-	density := modelTokenDensity(r.TargetChannelID, r.TargetBaseURL, r.TargetModel)
+	density := requestTokenDensitySnapshot(r.TargetChannelID, r.TargetBaseURL, r.TargetModel)
 	usage, estimated := sanitizeUsage(usage, body, density)
 	if status == StatusSuccess && !estimated && !r.AccountProbe && usage != nil && usage.PromptTokens > 0 {
 		observeTokenDensity(r.tokenDensity, usage.PromptTokens, body)

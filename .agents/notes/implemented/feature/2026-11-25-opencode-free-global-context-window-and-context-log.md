@@ -2,7 +2,7 @@
 
 Status: implemented
 
-> 估算口径与密度校准见 [上下文 token 密度改由真实流量校准、落库并删除探测页](2026-11-19-context-token-density-from-upstream-usage.md)。本文只记录窗口取值来源与日志展示。
+> 估算口径与密度校准见 [上下文 token 密度改为两段式拟合与窗口安全余量](./2026-12-26-context-token-density-two-stage-fit.md)（历史真实流量采样来源见 [上下文 token 密度改由真实流量校准、落库并删除探测页](./2026-11-19-context-token-density-from-upstream-usage.md)）。本文只记录窗口取值来源与日志展示。
 > 全局窗口设置项已下线（窗口只保留渠道手动值），见 [移除 OpenCode 免费档全局上下文窗口设置项](2026-11-26-remove-opencode-free-global-context-window.md)；本文的请求级/尝试级日志可见性部分继续有效。
 
 ## 问题
@@ -26,7 +26,7 @@ Status: implemented
 
 请求状态新增请求级字段：`estimated_tokens`、`context_window_max`、`context_skipped`、`context_fit_state`（`disabled|unconfigured|skipped|fits`）。入口按默认密度估算 `estimatedTokens`；开启过滤时扫描后写入实际 `maxWindow` 与跳过成员数，关闭时写 `disabled`。
 
-每次尝试（`AttemptRecord`）新增 `estimated_tokens`、`effective_window`、`density`、`density_source`（`default|learned`）与 `density_samples`（learned 时展示已观测样本数）。由 `observeRoundContext(channel, channelModel, body)` 在 `startRound` 前计算并带入 `RoundTarget`；`TokenDensitySnapshot` 增补 `Learned()` 与 `SampleCount()` 判定来源。
+每次尝试（`AttemptRecord`）新增 `estimated_tokens`、`effective_window`、`density`、`fixed_tokens`、`density_source`（`default|learned`）与 `density_samples`（learned 时展示已观测样本数）。由 `observeRoundContext(channel, channelModel, body)` 在 `startRound` 前计算并带入 `RoundTarget`；`TokenDensitySnapshot` 增补 `Learned()` 与 `SampleCount()` 判定来源。
 
 前端日志页在详情里增加「上下文预估」行（状态标签 + 生效窗口），并在每次尝试下增加「预估 token / 窗口 / 密度（默认|实测(N 条)）」一行。
 

@@ -171,6 +171,9 @@ func mediaPayloadLen(v gjson.Result) int {
 
 const defaultTokenDensity = op.DefaultTokenDensity
 
+// 安全余量：估算超窗一成仍交上游判定。
+const contextFitSafetyMargin = 0.10
+
 func requestTokenDensitySnapshot(channelID int, baseURL, modelName string) op.TokenDensitySnapshot {
 	snapshot, err := op.TokenDensitySnapshotGet(context.Background(), channelID, baseURL, modelName)
 	if err != nil {
@@ -179,8 +182,8 @@ func requestTokenDensitySnapshot(channelID int, baseURL, modelName string) op.To
 	return snapshot
 }
 
-func modelTokenDensity(channelID int, baseURL, modelName string) float64 {
-	return requestTokenDensitySnapshot(channelID, baseURL, modelName).Density
+func defaultTokenDensitySnapshot() op.TokenDensitySnapshot {
+	return op.TokenDensitySnapshot{Density: defaultTokenDensity}
 }
 
 func observeTokenDensity(snapshot op.TokenDensitySnapshot, promptTokens int64, body string) {
@@ -194,26 +197,27 @@ func estimateModelTokens(body []byte, channelID int, baseURL, modelName string) 
 	return estimateModelTokensFromBase(estimateRequestTokens(body), channelID, baseURL, modelName)
 }
 
-// estimateModelTokensFromBase 按密度换算基准估算。
+// estimateModelTokensFromBase 按密度与固定开销换算基准估算。
 func estimateModelTokensFromBase(base int, channelID int, baseURL, modelName string) int {
-	return scaleBaseTokens(base, modelTokenDensity(channelID, baseURL, modelName))
+	return requestTokenDensitySnapshot(channelID, baseURL, modelName).EstimateTokens(base)
 }
 
 // scaleBaseTokens 按密度比换算基准估算, 夹取到至少 1。
 func scaleBaseTokens(base int, density float64) int {
-	if base <= 0 {
-		return 0
-	}
-	scaled := int(float64(base) * density)
-	if scaled < 1 {
-		scaled = 1
-	}
-	return scaled
+	return op.EstimateTokensFromFit(base, density, 0)
 }
 
 // estimateDefaultTokens 按未实测默认口径换算, 供拒绝消息与过滤同尺。
 func estimateDefaultTokens(base int) int {
-	return scaleBaseTokens(base, defaultTokenDensity)
+	return op.EstimateTokensFromFit(base, defaultTokenDensity, 0)
+}
+
+// contextWindowFitsEstimate 估算超出窗口安全余量才判装不下。
+func contextWindowFitsEstimate(estimated, contextWindow int) bool {
+	if contextWindow <= 0 {
+		return true
+	}
+	return float64(estimated) <= float64(contextWindow)*(1+contextFitSafetyMargin)
 }
 
 // contextFitsWindow 报告请求能否装进窗口; 窗口未知视为放行, 交上游判定。
@@ -221,7 +225,7 @@ func contextFitsWindow(body []byte, contextWindow int, channelID int, baseURL, m
 	if contextWindow <= 0 {
 		return true
 	}
-	return estimateModelTokens(body, channelID, baseURL, modelName) <= contextWindow
+	return contextWindowFitsEstimate(estimateModelTokens(body, channelID, baseURL, modelName), contextWindow)
 }
 
 // roundContextObservation 汇总一轮尝试的上下文可视信息。
@@ -229,6 +233,7 @@ type roundContextObservation struct {
 	EstimatedTokens int
 	EffectiveWindow int
 	Density         float64
+	FixedTokens     float64
 	DensitySource   string
 	DensitySamples  int64
 }
@@ -240,9 +245,10 @@ func observeRoundContext(channel model.Channel, channelModel *model.ChannelModel
 		return obs
 	}
 	snapshot := requestTokenDensitySnapshot(channel.ID, channel.BaseURL, channelModel.Name)
-	obs.EstimatedTokens = scaleBaseTokens(estimateRequestTokens(body), snapshot.Density)
+	obs.EstimatedTokens = snapshot.EstimateTokens(estimateRequestTokens(body))
 	obs.EffectiveWindow = effectiveContextWindow(channel, channelModel)
 	obs.Density = snapshot.Density
+	obs.FixedTokens = snapshot.FixedTokens
 	obs.DensitySource = "default"
 	obs.DensitySamples = snapshot.SampleCount()
 	if snapshot.Learned() {
@@ -325,12 +331,12 @@ func (s *contextFitScan) scanGroup(group model.Group, refDepth int, visiting map
 			continue
 		}
 		window := effectiveContextWindow(channel, item.ChannelModel)
+		estimated := estimateModelTokensFromBase(s.baseTokens, channel.ID, channel.BaseURL, item.ChannelModel.Name)
 		if window > s.maxWindow {
 			s.maxWindow = window
-			s.maxWindowTokens = estimateModelTokensFromBase(s.baseTokens, channel.ID, channel.BaseURL, item.ChannelModel.Name)
+			s.maxWindowTokens = estimated
 		}
-		if window <= 0 ||
-			estimateModelTokensFromBase(s.baseTokens, channel.ID, channel.BaseURL, item.ChannelModel.Name) <= window {
+		if contextWindowFitsEstimate(estimated, window) {
 			s.fitting++
 			continue
 		}

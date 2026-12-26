@@ -531,6 +531,7 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 					EstimatedTokens: obs.EstimatedTokens,
 					EffectiveWindow: obs.EffectiveWindow,
 					Density:         obs.Density,
+					FixedTokens:     obs.FixedTokens,
 					DensitySource:   obs.DensitySource,
 					DensitySamples:  obs.DensitySamples,
 				})
@@ -633,6 +634,7 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 				EstimatedTokens: obs.EstimatedTokens,
 				EffectiveWindow: obs.EffectiveWindow,
 				Density:         obs.Density,
+				FixedTokens:     obs.FixedTokens,
 				DensitySource:   obs.DensitySource,
 				DensitySamples:  obs.DensitySamples,
 			})

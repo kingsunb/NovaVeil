@@ -155,7 +155,7 @@ func finishTestRequest(request *RequestState, responseBody string, usage *llm.Us
 	request.cancel = nil
 	request.responseBody = truncatePreview(responseBody)
 	// 失败/无 usage 的测试请求也按请求体估算输入量, 避免日志里恒为 0/0。
-	density := modelTokenDensity(request.TargetChannelID, request.TargetBaseURL, request.TargetModel)
+	density := requestTokenDensitySnapshot(request.TargetChannelID, request.TargetBaseURL, request.TargetModel)
 	sanitized, estimated := sanitizeUsage(usage, request.body, density)
 	if sanitized != nil {
 		request.Usage = *sanitized

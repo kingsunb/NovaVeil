@@ -105,8 +105,9 @@ func TestContextFitsWindow(t *testing.T) {
 		want   bool
 	}{
 		{name: "窗口未知视为放行", window: 0, want: true},
-		{name: "正边界", window: 1000, want: true},
-		{name: "超出一个 token", window: 999, want: false},
+		{name: "窗口等于估算", window: 1000, want: true},
+		{name: "安全余量内放行", window: 910, want: true},
+		{name: "超出安全余量跳过", window: 909, want: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -114,6 +115,25 @@ func TestContextFitsWindow(t *testing.T) {
 				t.Fatalf("contextFitsWindow(window=%d) = %v, want %v", tc.window, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestContextWindowFitsEstimateSafetyMargin(t *testing.T) {
+	cases := []struct {
+		name     string
+		estimate int
+		window   int
+		want     bool
+	}{
+		{"未知窗口放行", 500_000, 0, true},
+		{"窗口内放行", 205_740, 210_000, true},
+		{"超窗一成内放行", 231_000, 210_000, true},
+		{"超窗一成跳过", 231_001, 210_000, false},
+	}
+	for _, tc := range cases {
+		if got := contextWindowFitsEstimate(tc.estimate, tc.window); got != tc.want {
+			t.Fatalf("%s: contextWindowFitsEstimate(%d, %d) = %v, want %v", tc.name, tc.estimate, tc.window, got, tc.want)
+		}
 	}
 }
 
@@ -179,6 +199,9 @@ func TestObserveRoundContext(t *testing.T) {
 	}
 	if obs.DensitySource != "default" {
 		t.Fatalf("未观测密度来源应为 default, got %q", obs.DensitySource)
+	}
+	if obs.FixedTokens != 0 {
+		t.Fatalf("未观测固定开销应为 0, got %v", obs.FixedTokens)
 	}
 }
 

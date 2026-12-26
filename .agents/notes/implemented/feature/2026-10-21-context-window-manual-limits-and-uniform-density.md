@@ -2,7 +2,7 @@
 
 Status: implemented
 
-> 密度来源已由探测改为真实流量校准，见 [上下文 token 密度改由真实流量校准](2026-11-19-context-token-density-from-upstream-usage.md)；本文关于手动窗口、默认密度锚定与十进制单位的结论继续有效，探测页与探测写入密度的步骤已被取代。
+> 密度来源已由探测改为真实流量校准，见 [上下文 token 密度改由真实流量校准](2026-11-19-context-token-density-from-upstream-usage.md)；现行拟合与估算已改为「固定提示开销 + 正文密度」两段式回归与 10% 窗口安全余量，见 [上下文 token 密度改为两段式拟合与窗口安全余量](./2026-12-26-context-token-density-two-stage-fit.md)。本文关于手动窗口、默认密度锚定与十进制单位的结论继续有效，探测页与探测写入密度的步骤、单比例 EWMA 采样规则已被取代。
 >
 > 现行窗口来源与未知窗口处理见 [上下文过滤跳过集合与同步窗口刷新](../bug-fix/2026-10-22-context-fit-skip-set-and-relay-mode.md)。
 

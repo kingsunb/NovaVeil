@@ -2,7 +2,8 @@
 
 Status: implemented
 
-> 缓存写入顺序与失效契约见 [会话与密度缓存生命周期及 sidecar 诊断边界](../bug-fix/2026-11-20-session-density-cache-lifecycle-and-sidecar-diagnostics.md)；本文的真实流量采样与估算规则继续有效。
+> 缓存写入顺序与失效契约见 [会话与密度缓存生命周期及 sidecar 诊断边界](../bug-fix/2026-11-20-session-density-cache-lifecycle-and-sidecar-diagnostics.md)。
+> 密度拟合与窗口判定已升级为「固定提示开销 + 正文密度」两段式回归与 10% 安全余量，旧的单比例 EWMA 与 `3%` 容差不再生效，见 [上下文 token 密度改为两段式拟合与窗口安全余量](./2026-12-26-context-token-density-two-stage-fit.md)；本文的真实流量采样来源、密度落库与生命周期、三个出口及删除探测页的决定继续有效。
 > 媒体载荷（图片/音频/视频的 base64/URL）不再计入字符基准、每个媒体按约 1000 token 计，见 [上下文预估剔除媒体载荷](../bug-fix/2026-11-26-context-estimate-media-payload.md)。
 
 ## 问题

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kingsunb/NovaVeil/internal/op"
 	"github.com/looplj/axonhub/llm"
 )
 
@@ -21,7 +22,7 @@ const paddedNoMessagesBody = `{"stream":false,"temperature":0.7,"metadata":{"cli
 const paddedEmptyTextBody = `{"model":"m","messages":[{"role":"user","content":""}],"metadata":{"client":"probe","padding":"bbbbbbbbbbbbbbbbbb"}}`
 
 func expectedSanitizedPrompt(body string) int64 {
-	return int64(scaleBaseTokens(estimateRequestTokensText(body), defaultTokenDensity))
+	return int64(defaultTokenDensitySnapshot().EstimateTokens(estimateRequestTokensText(body)))
 }
 
 // TestSanitizeUsageRules 表驱动覆盖 sanitizeUsage 的全部判定分支:
@@ -55,7 +56,7 @@ func TestSanitizeUsageRules(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, estimated := sanitizeUsage(tc.usage, tc.body, 0)
+			got, estimated := sanitizeUsage(tc.usage, tc.body, defaultTokenDensitySnapshot())
 			if !tc.repaired {
 				if estimated {
 					t.Fatalf("%s 不应打标, 实际已打标", tc.name)
@@ -95,7 +96,7 @@ func TestSanitizeUsageRules(t *testing.T) {
 // TestSanitizeUsageHugeBodyNotClamped 构造超大请求体验证估算不被上界夹击。
 func TestSanitizeUsageHugeBodyNotClamped(t *testing.T) {
 	huge := `{"messages":[{"role":"user","content":"` + strings.Repeat("字", 1<<20) + `"]}]}`
-	got, estimated := sanitizeUsage(&llm.Usage{}, huge, 0)
+	got, estimated := sanitizeUsage(&llm.Usage{}, huge, defaultTokenDensitySnapshot())
 	if !estimated {
 		t.Fatal("超大非平凡零输入请求应打标")
 	}
@@ -106,7 +107,7 @@ func TestSanitizeUsageHugeBodyNotClamped(t *testing.T) {
 
 // TestSanitizeUsageUsesGivenDensity 验证估算随模型观测密度变化。
 func TestSanitizeUsageUsesGivenDensity(t *testing.T) {
-	got, estimated := sanitizeUsage(&llm.Usage{}, nonTrivialSanitizeBody, 1)
+	got, estimated := sanitizeUsage(&llm.Usage{}, nonTrivialSanitizeBody, op.TokenDensitySnapshot{Density: 1})
 	if !estimated {
 		t.Fatal("非平凡零输入应打标")
 	}
@@ -115,11 +116,24 @@ func TestSanitizeUsageUsesGivenDensity(t *testing.T) {
 	}
 }
 
+// TestSanitizeUsageUsesFixedTokens 验证日志兜底与路由共用固定开销。
+func TestSanitizeUsageUsesFixedTokens(t *testing.T) {
+	snapshot := op.TokenDensitySnapshot{Density: 0.5, FixedTokens: 1000}
+	got, estimated := sanitizeUsage(&llm.Usage{}, nonTrivialSanitizeBody, snapshot)
+	if !estimated {
+		t.Fatal("非平凡零输入应打标")
+	}
+	want := int64(snapshot.EstimateTokens(estimateRequestTokensText(nonTrivialSanitizeBody)))
+	if got.PromptTokens != want {
+		t.Fatalf("固定开销应计入估算: got %d, want %d", got.PromptTokens, want)
+	}
+}
+
 // TestSanitizeUsageDeepCopy 验证修复结果为深拷贝: 原对象与其指针字段完全不受影响。
 func TestSanitizeUsageDeepCopy(t *testing.T) {
 	details := &llm.PromptTokensDetails{AudioTokens: 2}
 	original := &llm.Usage{PromptTokensDetails: details}
-	fixed, estimated := sanitizeUsage(original, nonTrivialSanitizeBody, 0)
+	fixed, estimated := sanitizeUsage(original, nonTrivialSanitizeBody, defaultTokenDensitySnapshot())
 	if !estimated {
 		t.Fatal("非平凡零输入应打标")
 	}

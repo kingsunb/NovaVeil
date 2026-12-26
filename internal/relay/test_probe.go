@@ -210,7 +210,7 @@ func parseProbeUsage(body []byte, requestBody []byte) (*llm.Usage, bool) {
 	if found != nil {
 		return found, true
 	}
-	estimated, _ := sanitizeUsage(&llm.Usage{}, string(requestBody), defaultTokenDensity)
+	estimated, _ := sanitizeUsage(&llm.Usage{}, string(requestBody), defaultTokenDensitySnapshot())
 	return estimated, false
 }
 
