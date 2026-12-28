@@ -663,6 +663,7 @@ function CodexVersionSection() {
     onSuccess: (next) => {
       qc.setQueryData(["codex-version", "status"], next);
       qc.invalidateQueries({ queryKey: ["settings", "list"] });
+      qc.removeQueries({ queryKey: ["settings", "list"], type: "inactive" });
       toast.success(zhCN.codexVersion.checkDone);
     },
     onError: (e: Error) => {
@@ -675,6 +676,7 @@ function CodexVersionSection() {
     onSuccess: (next) => {
       qc.setQueryData(["codex-version", "status"], next);
       qc.invalidateQueries({ queryKey: ["settings", "list"] });
+      qc.removeQueries({ queryKey: ["settings", "list"], type: "inactive" });
       toast.success(zhCN.codexVersion.applied(next.current_version));
     },
     onError: (e: Error) => {
@@ -687,6 +689,7 @@ function CodexVersionSection() {
     onSuccess: (next, enabled) => {
       qc.setQueryData(["codex-version", "status"], next);
       qc.invalidateQueries({ queryKey: ["settings", "list"] });
+      qc.removeQueries({ queryKey: ["settings", "list"], type: "inactive" });
       toast.success(zhCN.codexVersion.autoSyncSaved(enabled));
     },
     onError: (e: Error) => {

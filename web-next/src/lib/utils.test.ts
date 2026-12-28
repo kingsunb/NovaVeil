@@ -157,11 +157,11 @@ describe("downloadJson", () => {
     URL.revokeObjectURL = revokeSpy;
     // jsdom 不支持 anchor.click() 触发导航（会打 stderr 噪音并告警），
     // 这里替换 click：仍记录触发次数，便于断言「确实点了下载」
-    let clickedAnchor: HTMLAnchorElement | null = null;
+    const clickedAnchors: HTMLAnchorElement[] = [];
     let connectedDuringClick = false;
     let parentDuringClick: Node | null = null;
     const clickSpy = vi.fn(function (this: HTMLAnchorElement) {
-      clickedAnchor = this;
+      clickedAnchors.push(this);
       connectedDuringClick = this.isConnected;
       parentDuringClick = this.parentElement;
     });
@@ -172,8 +172,9 @@ describe("downloadJson", () => {
       expect(clickSpy).toHaveBeenCalledOnce();
       expect(connectedDuringClick).toBe(true);
       expect(parentDuringClick).toBe(document.body);
-      expect(clickedAnchor?.download).toBe("x.json");
-      expect(clickedAnchor?.isConnected).toBe(false);
+      expect(clickedAnchors).toHaveLength(1);
+      expect(clickedAnchors[0]?.download).toBe("x.json");
+      expect(clickedAnchors[0]?.isConnected).toBe(false);
       expect(revokeSpy).not.toHaveBeenCalled();
       vi.advanceTimersByTime(999);
       expect(revokeSpy).not.toHaveBeenCalled();
