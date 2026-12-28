@@ -440,8 +440,8 @@ func TestOcProbeRawRequestMatchesRealClient(t *testing.T) {
 	assertClientFormBody(t, raw.Body, "probe-free-model", "Probe Free Model")
 
 	// 非免费模型回退极小请求, 模型级输出上限在免费档透传。
-	channel := model.Channel{Type: model.ChannelProviderOpenAI, BaseURL: "http://opencode.test/inference", Models: []model.ChannelModel{{Name: "paid-model", MaxOutput: 12345}}}
-	raw, err := ocProbeRawRequest(llm.APIFormatOpenAIChatCompletion, channel, "paid-model", "", strings.Repeat("ab", 20), defaultTestMessage, 12345)
+	channel = model.Channel{Type: model.ChannelProviderOpenAI, BaseURL: "http://opencode.test/inference", Models: []model.ChannelModel{{Name: "paid-model", MaxOutput: 12345}}}
+	raw, err = ocProbeRawRequest(llm.APIFormatOpenAIChatCompletion, channel, "paid-model", "", strings.Repeat("ab", 20), defaultTestMessage, 12345)
 	if err != nil {
 		t.Fatalf("付费模型构造失败: %v", err)
 	}

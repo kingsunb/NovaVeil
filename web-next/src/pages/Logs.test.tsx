@@ -1101,8 +1101,8 @@ describe("<LogsPage /> 追踪 Sheet 诊断区块与时间线", () => {
       );
       await waitFor(() => expect(oldBodyCalls).toBe(2));
 
-      const closeButton = within(oldDialog).getByRole("button", {
-        name: "关闭",
+      const closeButton = within(oldDialog).getByText("关闭", {
+        selector: "button",
       });
       fireEvent.click(closeButton);
       await waitFor(() =>
@@ -1213,7 +1213,7 @@ describe("<LogsPage /> 追踪 Sheet 诊断区块与时间线", () => {
       await waitFor(() => expect(writeTextSpy).toHaveBeenCalledTimes(1));
 
       fireEvent.click(
-        within(oldDialog).getByRole("button", { name: "关闭" }),
+        within(oldDialog).getByText("关闭", { selector: "button" }),
       );
       await waitFor(() =>
         expect(screen.queryByRole("dialog")).toBeNull(),
