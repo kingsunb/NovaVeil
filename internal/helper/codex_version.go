@@ -3,6 +3,7 @@ package helper
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,8 +21,14 @@ const (
 	codexVersionGitHubURL     = "https://api.github.com/repos/openai/codex/releases/latest"
 	codexVersionCheckInterval = 24 * time.Hour
 	codexVersionFetchTimeout  = 20 * time.Second
-	codexVersionMaxBodyBytes  = 64 << 10
+	codexVersionMaxBodyBytes  = 4 << 20
 )
+
+// CodexVersionPollInterval 是检测到期轮询周期。
+const CodexVersionPollInterval = time.Hour
+
+// CodexVersionCheckTimeout 是一次检测的总超时。
+const CodexVersionCheckTimeout = 2*codexVersionFetchTimeout + 5*time.Second
 
 var (
 	codexVersionNpmEndpoint    = codexVersionNpmURL
@@ -107,16 +114,27 @@ func fetchCodexVersionFromGitHub(ctx context.Context, httpClient *http.Client, e
 }
 
 func fetchLatestCodexVersionWithClient(ctx context.Context, httpClient *http.Client, npmEndpoint, githubEndpoint string) (string, error) {
-	npmVersion, npmErr := fetchCodexVersionFromNpm(ctx, httpClient, npmEndpoint)
+	return fetchLatestCodexVersionWithTimeout(ctx, httpClient, npmEndpoint, githubEndpoint, codexVersionFetchTimeout)
+}
+
+func fetchLatestCodexVersionWithTimeout(ctx context.Context, httpClient *http.Client, npmEndpoint, githubEndpoint string, timeout time.Duration) (string, error) {
+	npmCtx, cancelNpm := context.WithTimeout(ctx, timeout)
+	npmVersion, npmErr := fetchCodexVersionFromNpm(npmCtx, httpClient, npmEndpoint)
+	cancelNpm()
 	if npmErr == nil {
 		return npmVersion, nil
 	}
 	if ctx.Err() != nil {
 		return "", fmt.Errorf("检测上游 Codex 版本失败: %w", ctx.Err())
 	}
-	githubVersion, githubErr := fetchCodexVersionFromGitHub(ctx, httpClient, githubEndpoint)
+	githubCtx, cancelGitHub := context.WithTimeout(ctx, timeout)
+	githubVersion, githubErr := fetchCodexVersionFromGitHub(githubCtx, httpClient, githubEndpoint)
+	cancelGitHub()
 	if githubErr == nil {
 		return githubVersion, nil
+	}
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("检测上游 Codex 版本失败: %w", ctx.Err())
 	}
 	return "", fmt.Errorf("检测上游 Codex 版本失败: npm(%v); GitHub(%v)", npmErr, githubErr)
 }
@@ -144,11 +162,14 @@ func CheckCodexVersion(ctx context.Context) (op.CodexVersionStatus, error) {
 }
 
 func checkCodexVersionLocked(ctx context.Context) (op.CodexVersionStatus, error) {
-	fetchCtx, cancel := context.WithTimeout(ctx, codexVersionFetchTimeout)
+	fetchCtx, cancel := context.WithTimeout(ctx, CodexVersionCheckTimeout)
 	defer cancel()
 	latest, err := fetchLatestCodexVersion(fetchCtx)
 	now := time.Now()
 	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return op.CodexVersionStatus{}, err
+		}
 		if recordErr := op.CodexVersionRecordCheckFailure(err.Error(), now); recordErr != nil {
 			return op.CodexVersionStatus{}, fmt.Errorf("%v; 记录检测失败状态出错: %w", err, recordErr)
 		}

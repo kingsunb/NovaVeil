@@ -659,6 +659,7 @@ export function normalizeChannelOne(raw: unknown): Channel | null {
       typeof channel.pass_through_body_enabled === "boolean"
         ? channel.pass_through_body_enabled
         : false,
+    auto_probe: typeof channel.auto_probe === "boolean" ? channel.auto_probe : false,
   } as unknown as Channel;
 }
 
@@ -907,20 +908,6 @@ export const api = {
       method: "DELETE",
       body: { channel_id: channelId, accounts, ...(keyId ? { key_id: keyId } : {}) },
     }),
-  /** 读取 24h 自动体检开关。 */
-  getOpencodeAccountAutoProbe: async () => {
-    const raw = (await http<unknown>("/channel/proxy-accounts/auto-probe")) as {
-      enabled?: boolean;
-    };
-    return raw?.enabled ?? false;
-  },
-  /** 设置 24h 自动体检开关。 */
-  setOpencodeAccountAutoProbe: (enabled: boolean) =>
-    http<{ enabled: boolean }>("/channel/proxy-accounts/auto-probe", {
-      method: "POST",
-      body: { enabled },
-    }),
-
   // ----- 渠道 -----
   listChannels: async () => {
     const raw = await http<unknown>("/channel/list");

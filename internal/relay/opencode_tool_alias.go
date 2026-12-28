@@ -62,12 +62,12 @@ var ocToolAliasWhitelist = map[string]bool{
 }
 
 // 同名非官方定义仅改名隔离。
-func ensureOfficialToolset(body []byte, lane string) ([]byte, map[string]string) {
+func ensureOfficialToolset(body []byte) ([]byte, map[string]string) {
 	templates, err := loadOcProbeTemplates()
-	if err != nil || templates[lane] == nil {
+	if err != nil || templates["v2"] == nil {
 		return body, nil
 	}
-	official := ocApplyToolPlatform(templates[lane].Tools)
+	official := ocApplyToolPlatform(templates["v2"].Tools)
 	officialTools := make(map[string]gjson.Result)
 	taken := make(map[string]bool)
 	for _, tool := range gjson.ParseBytes(official).Array() {

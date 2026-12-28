@@ -68,6 +68,7 @@ func TestNormalizeHeaderTemplatesKeepsCustomValues(t *testing.T) {
 		`[{"name":"codex","headers":[{"header_key":"user-agent","header_value":"codex-tui/0.171.0 (Windows 10.0.26200; x86_64) WindowsTerminal (codex-tui; 0.172.0)"}]}]`,
 		`[{"name":"codex","headers":[{"header_key":"user-agent","header_value":"codex-tui/00.180.0 (Windows 10.0.26200; x86_64) WindowsTerminal (codex-tui; 00.180.0)"}]}]`,
 		`[{"name":"custom","headers":[{"header_key":"user-agent","header_value":"custom/1.0.0"}]}]`,
+		`[{"name":"my-codex","headers":[{"header_key":"user-agent","header_value":"codex-tui/0.180.0 (Windows 10.0.26200; x86_64) WindowsTerminal (codex-tui; 0.180.0)"}]}]`,
 	}
 	for _, raw := range cases {
 		got, err := NormalizeHeaderTemplates(raw)
@@ -148,13 +149,13 @@ func TestCodexVersionStateValidationAndSetting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal state: %v", err)
 	}
-	if err := (Setting{Key: SettingKeyCodexVersionState, Value: string(raw)}).Validate(); err != nil {
+	if err := (&Setting{Key: SettingKeyCodexVersionState, Value: string(raw)}).Validate(); err != nil {
 		t.Fatalf("setting state rejected: %v", err)
 	}
-	if err := (Setting{Key: SettingKeyCodexVersionState, Value: "{"}).Validate(); err == nil {
+	if err := (&Setting{Key: SettingKeyCodexVersionState, Value: "{"}).Validate(); err == nil {
 		t.Fatal("invalid state JSON must fail")
 	}
-	if err := (Setting{Key: SettingKeyCodexVersionAutoSync, Value: "maybe"}).Validate(); err == nil {
+	if err := (&Setting{Key: SettingKeyCodexVersionAutoSync, Value: "maybe"}).Validate(); err == nil {
 		t.Fatal("invalid auto sync bool must fail")
 	}
 }

@@ -25,6 +25,9 @@ export const zhCN = {
   },
   settings: {
     conversationLoadFailed: "部分留存设置未能读取，请刷新后再修改。",
+    sections: {
+      codexVersion: "Codex 版本",
+    },
   },
   logs: {
     copy: "复制",
@@ -76,7 +79,7 @@ export const zhCN = {
       "对免费档渠道的代理账号池并发体检：每个账号发一次极小真实请求。健康账号自动入池供转发优先复用；403/429 自动冷却 24 小时。",
     eligibleEmpty: "没有可体检的渠道：需要启用中的 OpenCode 免费档渠道，且渠道代理包含 {account} 占位符",
     channel: "体检渠道",
-    channelHint: "Free 与 Old 分开记账；切换后展示所选渠道的台账",
+    channelHint: "Free 与 Old 分开记账；切换后展示所选渠道的台账，自动体检开关只作用于所选渠道",
     channelKey: "渠道密钥",
     channelKeyHint: "体检、台账与删除按所选密钥隔离",
     keyedNoKey: "请先在渠道编辑器配置密钥",
@@ -142,10 +145,11 @@ export const zhCN = {
     emptyLedger: "台账为空：先在上面生成或粘贴账号并体检",
     ledgerLoading: "台账加载中…",
     autoProbeTitle: "自动体检",
-    autoProbeDescription: "开启后每 24 小时自动对台账内到期账号并发体检一轮：健康入池复用，被拒冷却 24 小时。",
-    autoProbeOn: "每 24 小时自动体检",
-    autoProbeOff: "自动体检已关闭",
-    autoProbeSaved: (on: boolean) => (on ? "已开启自动体检" : "已关闭自动体检"),
+    autoProbeDescription: "开启后每 24 小时只对当前所选渠道的到期账号并发体检一轮：健康入池复用，被拒冷却 24 小时。",
+    autoProbeOn: "当前渠道每 24 小时自动体检",
+    autoProbeOff: "当前渠道自动体检已关闭",
+    autoProbeSaved: (channel: string, on: boolean) =>
+      on ? `已开启 ${channel} 的自动体检` : `已关闭 ${channel} 的自动体检`,
     autoProbeFailed: "自动体检开关保存失败",
     pageSizeLabel: "每页条数",
     prevPage: "上一页",

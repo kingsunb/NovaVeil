@@ -479,7 +479,7 @@ func TestOpencodeV2FamilyBaseURLBoundaries(t *testing.T) {
 		{"尾斜杠", "http://127.0.0.1:9977/inference/", true, "openai", "http://127.0.0.1:9977/inference/openai"},
 		{"anthropic family", "https://opencode.ai/inference", true, "anthropic", "https://opencode.ai/inference/anthropic"},
 		{"已有 family", "https://opencode.ai/inference/openai/v1", true, "openai", "https://opencode.ai/inference/openai/v1"},
-		{"v1 档", "https://opencode.ai/zen", true, "openai", "https://opencode.ai/zen"},
+		{"旧 zen 路径不补", "https://opencode.ai/zen", true, "openai", "https://opencode.ai/zen"},
 		{"go 档", "https://opencode.ai/zen/v1", true, "openai", "https://opencode.ai/zen/v1"},
 		{"非 inference 自定义路径", "https://example.com/inference/custom", true, "openai", "https://example.com/inference/custom"},
 		{"非兼容渠道", "https://example.com/inference", false, "openai", "https://example.com/inference"},

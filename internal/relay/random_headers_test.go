@@ -562,32 +562,6 @@ func TestOpencodeSessionEmptyKeyMintsOncePerCaller(t *testing.T) {
 	}
 }
 
-// TestInjectOpencodeCorrelationHeadersV1Lane 锁定 v1 档头集合。
-// 1.19.5 实抓只发 x-opencode-session-id, 不发 affinity 与 X-Session-Id。
-func TestInjectOpencodeCorrelationHeadersV1Lane(t *testing.T) {
-	channel := model.Channel{
-		ID:            1001,
-		OpencodeCompat: true,
-		BaseURL:        "https://opencode.ai/inference",
-		OpencodeLane:   "v1",
-	}
-	req := newRandomHeaderRequest()
-	applyResolvedOpencodeSession(channel, validSesA, req)
-	mustInjectOpencodeCorrelationHeaders(t, channel, req)
-
-	if got := req.Headers.Get(opencodeSessionIDHeader); got != validSesA {
-		t.Fatalf("x-opencode-session-id = %q, 期望 %q", got, validSesA)
-	}
-	for _, header := range []string{opencodeAffinityHeader, opencodeUpstreamSessID} {
-		if got := req.Headers.Get(header); got != "" {
-			t.Fatalf("v1 档不应注入 %s, 实际 %q", header, got)
-		}
-	}
-	if got := req.Headers.Get(opencodeProjectHeader); got != "global" {
-		t.Fatalf("x-opencode-project = %q, 期望 global", got)
-	}
-}
-
 // TestInjectOpencodeCorrelationHeaders 验证 OpencodeCompat 渠道在会话号确定后补关联头:
 // x-session-affinity / x-opencode-session-id / X-Session-Id 三者镜像最终会话号,
 // 无合法项目信号时 x-opencode-project 回退 global; 非 OpencodeCompat 渠道完全不注入。
@@ -614,7 +588,7 @@ func TestInjectOpencodeCorrelationHeaders(t *testing.T) {
 		t.Fatalf("x-opencode-project = %q, 期望按渠道派生 %q", project, want)
 	}
 
-	// 无合法项目信号时跨请求稳定回退 global。
+	// 无合法项目信号时按渠道稳定派生。
 	req2 := newRandomHeaderRequest()
 	applyResolvedOpencodeSession(channel, validSesA, req2)
 	mustInjectOpencodeCorrelationHeaders(t, channel, req2)
@@ -679,7 +653,7 @@ func TestInjectOpencodeCorrelationHeadersV2Child(t *testing.T) {
 
 func TestInjectOpencodeCorrelationHeadersV2Parent(t *testing.T) {
 	channel := model.Channel{ID: 1002, OpencodeCompat: true, BaseURL: "https://opencode.ai/inference"}
-	parent := opencodeid.SessionIDFromSignal("parent-signal", false)
+	parent := opencodeid.SessionIDFromSignal("parent-signal")
 
 	for attempt := 0; attempt < 2; attempt++ {
 		req := newRandomHeaderRequest()
@@ -720,69 +694,26 @@ func TestInjectOpencodeCorrelationHeadersV2Parent(t *testing.T) {
 	}
 }
 
-func TestInjectOpencodeCorrelationHeadersV1Unchanged(t *testing.T) {
-	channel := model.Channel{ID: 1003, OpencodeCompat: true, BaseURL: "https://opencode.ai/zen"}
-	parent := opencodeid.SessionIDFromSignal("parent-signal", true)
-	req := newRandomHeaderRequest()
-	req.Headers.Set(opencodeSessionHeader, validSesA)
-	req.Headers.Set(opencodeSessionIDHeader, validSesB)
-	req.Headers.Set(opencodeParentHeader, "parent-signal")
-
-	mustInjectOpencodeCorrelationHeaders(t, channel, req)
-
-	if got := req.Headers.Get(opencodeSessionHeader); got != validSesA {
-		t.Fatalf("v1 x-opencode-session = %q, 期望 %q", got, validSesA)
-	}
-	if got := req.Headers.Get(opencodeSessionIDHeader); got != validSesA {
-		t.Fatalf("v1 x-opencode-session-id = %q, 期望 root %q", got, validSesA)
-	}
-	// 1.19.5 实抓: v1 档不发 affinity 与 X-Session-Id
-	for _, h := range []string{opencodeAffinityHeader, opencodeUpstreamSessID} {
-		if got := req.Headers.Get(h); got != "" {
-			t.Fatalf("v1 %s = %q, 期望空", h, got)
-		}
-	}
-	if got := req.Headers.Get(opencodeParentHeader); got != parent {
-		t.Fatalf("v1 x-parent-session-id = %q, 期望 %q", got, parent)
-	}
-	if got := req.Headers.Get(opencodeParentSessionHeader); got != parent {
-		t.Fatalf("v1 x-opencode-parent-session-id = %q, 期望 %q", got, parent)
-	}
-}
-
-func TestInjectOpencodeCorrelationHeadersProjectBothLanes(t *testing.T) {
+func TestInjectOpencodeCorrelationHeadersProject(t *testing.T) {
 	commit := "0123456789abcdef0123456789abcdef01234567"
-	cases := []struct {
-		lane    string
-		baseURL string
-		v1      bool
-	}{
-		{lane: "v1", baseURL: "https://opencode.ai/zen", v1: true},
-		{lane: "v2", baseURL: "https://opencode.ai/inference", v1: false},
+	channel := model.Channel{ID: 1004, OpencodeCompat: true, BaseURL: "https://opencode.ai/inference", OpencodeLane: "v2"}
+	// 合法 40-hex 原样保留。
+	req := newRandomHeaderRequest()
+	req.Headers.Set(opencodeProjectHeader, commit)
+	mustInjectOpencodeCorrelationHeaders(t, channel, req)
+	if got := req.Headers.Get(opencodeProjectHeader); got != commit {
+		t.Fatalf("合法项目号 = %q, 期望原样 %q", got, commit)
 	}
-	for _, tc := range cases {
-		channel := model.Channel{ID: 1004, OpencodeCompat: true, BaseURL: tc.baseURL, OpencodeLane: tc.lane}
-		// 合法 40-hex 原样保留。
+	// 缺失、global 与非法值都按渠道稳定派生。
+	want := opencodeid.DerivedProjectID(channel.ID)
+	for _, project := range []string{"", "prj_abc", "global", strings.ToUpper(commit)} {
 		req := newRandomHeaderRequest()
-		req.Headers.Set(opencodeProjectHeader, commit)
+		if project != "" {
+			req.Headers.Set(opencodeProjectHeader, project)
+		}
 		mustInjectOpencodeCorrelationHeaders(t, channel, req)
-		if got := req.Headers.Get(opencodeProjectHeader); got != commit {
-			t.Fatalf("%s 合法项目号 = %q, 期望原样 %q", tc.lane, got, commit)
-		}
-		// 非法值: v1 回退 global, v2 按渠道稳定派生。
-		want := "global"
-		if !tc.v1 {
-			want = opencodeid.DerivedProjectID(channel.ID)
-		}
-		for _, project := range []string{"", "prj_abc", "global", strings.ToUpper(commit)} {
-			req := newRandomHeaderRequest()
-			if project != "" {
-				req.Headers.Set(opencodeProjectHeader, project)
-			}
-			mustInjectOpencodeCorrelationHeaders(t, channel, req)
-			if got := req.Headers.Get(opencodeProjectHeader); got != want {
-				t.Fatalf("%s 项目号 %q = %q, 期望 %q", tc.lane, project, got, want)
-			}
+		if got := req.Headers.Get(opencodeProjectHeader); got != want {
+			t.Fatalf("项目号 %q = %q, 期望 %q", project, got, want)
 		}
 	}
 }
@@ -812,12 +743,11 @@ func TestInjectOpencodeTraceHeadersV2FreeLane(t *testing.T) {
 	}
 }
 
-func TestInjectOpencodeTraceHeadersSkipNonV2Free(t *testing.T) {
+func TestInjectOpencodeTraceHeadersSkipNonFree(t *testing.T) {
 	cases := []struct {
 		name    string
 		channel model.Channel
 	}{
-		{"v1", model.Channel{ID: 1006, OpencodeCompat: true, BaseURL: "https://opencode.ai/zen"}},
 		{"go", model.Channel{ID: 1007, OpencodeCompat: true, BaseURL: "https://opencode.ai/zen/v1"}},
 		{"非兼容渠道", model.Channel{ID: 1008, BaseURL: "https://opencode.ai/inference"}},
 	}

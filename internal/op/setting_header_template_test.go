@@ -174,6 +174,29 @@ func TestCodexVersionApplyLatestRequiresDetectedVersion(t *testing.T) {
 	require.ErrorIs(t, err, ErrCodexLatestVersionUnavailable)
 }
 
+func TestCodexVersionSetAutoSyncRollsBackStateOnWriteFailure(t *testing.T) {
+	resetCodexVersionSettingsForTest(t)
+	_, err := CodexVersionRecordCheckSuccess("0.181.0", time.UnixMilli(1_800_000_000_000))
+	require.NoError(t, err)
+	before, err := loadSettingFromDB(model.SettingKeyCodexVersionState)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = db.GetDB().Create(&model.Setting{Key: model.SettingKeyCodexVersionAutoSync, Value: "0"}).Error
+	})
+	require.NoError(t, db.GetDB().Where("key = ?", model.SettingKeyCodexVersionAutoSync).Delete(&model.Setting{}).Error)
+
+	_, err = CodexVersionSetAutoSync(true)
+	require.Error(t, err)
+	after, err := loadSettingFromDB(model.SettingKeyCodexVersionState)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	status, err := CodexVersionStatusGet()
+	require.NoError(t, err)
+	require.False(t, status.AutoSync)
+	require.Equal(t, model.CodexTemplateVersion, status.CurrentVersion)
+	require.Equal(t, "0.181.0", status.LatestVersion)
+}
+
 func TestImportNormalizesLegacyCodexTemplate(t *testing.T) {
 	ctx := context.Background()
 	preserveSettingsForTest(t, model.SettingKeyHeaderTemplates)

@@ -173,6 +173,68 @@ func SettingSetString(key model.SettingKey, value string) error {
 	return nil
 }
 
+func settingSetMany(updates ...model.Setting) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	settingWriteMu.Lock()
+	defer settingWriteMu.Unlock()
+	type pendingSetting struct {
+		key    model.SettingKey
+		plain  string
+		stored string
+	}
+	pending := make([]pendingSetting, 0, len(updates))
+	seen := make(map[model.SettingKey]struct{}, len(updates))
+	for i := range updates {
+		update := updates[i]
+		if err := update.Validate(); err != nil {
+			return fmt.Errorf("校验设置 %s 失败: %w", update.Key, err)
+		}
+		if _, exists := seen[update.Key]; exists {
+			return fmt.Errorf("设置项重复: %s", update.Key)
+		}
+		seen[update.Key] = struct{}{}
+		cached, ok := settingCache.Get(update.Key)
+		if !ok {
+			return fmt.Errorf("设置项不存在")
+		}
+		if cached == update.Value {
+			continue
+		}
+		stored, err := sealSettingValue(update.Key, update.Value)
+		if err != nil {
+			return err
+		}
+		pending = append(pending, pendingSetting{key: update.Key, plain: update.Value, stored: stored})
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	database := db.GetDB()
+	if database == nil {
+		return fmt.Errorf("保存设置失败: 数据库未初始化")
+	}
+	if err := database.Transaction(func(tx *gorm.DB) error {
+		for _, item := range pending {
+			result := tx.Model(&model.Setting{Key: item.key}).Update("Value", item.stored)
+			if result.Error != nil {
+				return fmt.Errorf("保存设置 %s 失败: %w", item.key, result.Error)
+			}
+			if result.RowsAffected == 0 {
+				return fmt.Errorf("保存设置 %s 失败: 设置项不存在", item.key)
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, item := range pending {
+		publishSetting(item.key, item.plain)
+	}
+	return nil
+}
+
 func publishSetting(key model.SettingKey, value string) {
 	settingCache.Set(key, value)
 	switch key {

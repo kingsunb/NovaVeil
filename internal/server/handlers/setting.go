@@ -164,6 +164,10 @@ func setSetting(c *gin.Context) {
 		resp.Error(c, http.StatusBadRequest, "请通过 /api/v1/setting/codex-version 接口更新 Codex 版本状态")
 		return
 	}
+	if setting.Key == model.SettingKeyCodexVersionAutoSync {
+		resp.Error(c, http.StatusBadRequest, "请通过 /api/v1/setting/codex-version/auto-sync 接口更新 Codex 自动同步开关")
+		return
+	}
 	if err := setting.Validate(); err != nil {
 		resp.Error(c, http.StatusBadRequest, err.Error())
 		return
@@ -206,7 +210,7 @@ func getCodexVersionStatus(c *gin.Context) {
 func checkCodexVersion(c *gin.Context) {
 	status, err := helper.CheckCodexVersion(c.Request.Context())
 	if err != nil {
-		resp.Error(c, http.StatusBadGateway, err.Error())
+		resp.ErrorExposed(c, http.StatusBadGateway, err.Error())
 		return
 	}
 	resp.Success(c, status)

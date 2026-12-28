@@ -22,9 +22,9 @@ const (
 	// TaskChannelAutoEnable 恢复已到期的 429 自动停用渠道。
 	TaskChannelAutoEnable = "channel_auto_enable"
 	// TaskOpencodeAccountAutoProbe 是 OpenCode 账号台账的定时体检任务:
-	// 每 24 小时一轮, 是否执行由 opencode_account_auto_probe 设置决定。
+	// 每 24 小时一轮, 只体检开启 auto_probe 的渠道。
 	TaskOpencodeAccountAutoProbe = "opencode_account_auto_probe"
-	// TaskCodexVersionCheck 每 24 小时检测一次官方 Codex 最新版本。
+	// TaskCodexVersionCheck 每小时检查是否满 24 小时到期。
 	TaskCodexVersionCheck = "codex_version_check"
 )
 
@@ -87,7 +87,7 @@ func Init() {
 		}
 	})
 
-	// OpenCode 账号台账每 24 小时自动体检一次; 开关关闭或台账为空时空转返回。
+	// OpenCode 账号台账每 24 小时按渠道 auto_probe 自动体检。
 	Register(TaskOpencodeAccountAutoProbe, 24*time.Hour, false, func() {
 		ctx, cancel := context.WithTimeout(LifecycleContext(), 30*time.Minute)
 		defer cancel()
@@ -96,9 +96,9 @@ func Init() {
 		}
 	})
 
-	// 启动时若距上次检测已满 24 小时也会补检一次, 平时按周期运行。
-	Register(TaskCodexVersionCheck, 24*time.Hour, true, func() {
-		ctx, cancel := context.WithTimeout(LifecycleContext(), 30*time.Second)
+	// 每小时检查是否到期，启动时补检。
+	Register(TaskCodexVersionCheck, helper.CodexVersionPollInterval, true, func() {
+		ctx, cancel := context.WithTimeout(LifecycleContext(), helper.CodexVersionCheckTimeout)
 		defer cancel()
 		if err := helper.AutoCheckCodexVersion(ctx); err != nil {
 			log.Warnf("codex version check: %v", err)

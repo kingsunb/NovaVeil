@@ -10,8 +10,9 @@ Status: implemented
 
 - 失败/取消请求的「错误信息」面板标题栏增加「复制」「下载」按钮；持久化错误日志的每条记录也提供同样的「复制」「下载」按钮，无需先展开详情。
 - 导出为带 schema 标识的格式化 JSON：请求现场为 `novaveil.request-trace.v1`（`schema`、`exported_at`、`request`、`request_body`、`response_body`），错误日志为 `novaveil.error-log.v1`（`schema`、`exported_at`、`error_log`）。
-- 导出时重新调用 `getRequestBody` / `getResponseBody` 获取已加载的最新预览，接口失败则保留当前页面已加载内容；持久化错误日志直接导出当前记录。
-- 复制优先走 `navigator.clipboard.writeText`，不可用时回退到隐藏 `textarea` 与 `document.execCommand("copy")`；下载复用 `downloadJson`，文件名分别为 `novaveil-request-<id>.json` 与 `novaveil-error-<id>.json`。
+- 复制直接使用当前页面已加载的真实请求/响应预览，并在点击时同步进入写剪贴板调用，不先异步刷新，避免浏览器丢失用户激活；下载仍异步调用 `getRequestBody` / `getResponseBody` 刷新最新预览。刷新只在返回非空真实字符串时覆盖已加载内容，接口失败或返回空串时保留已有真实预览；失败占位与真实正文状态分离，空串、尚未加载或失败占位导出为 `null`。持久化错误日志直接导出当前记录。
+- 复制优先走 `navigator.clipboard.writeText`，不可用时回退到隐藏 `textarea` 与 `document.execCommand("copy")`；回退元素挂载到当前对话框，无对话框时挂到 `body`，并在 `finally` 中移除且恢复原来的焦点。下载复用 `downloadJson`，文件名分别为 `novaveil-request-<id>.json` 与 `novaveil-error-<id>.json`。
+- 实时追踪的复制与下载使用递增 token 作用域；切换请求或组件卸载后旧操作结果失效，不再下载、弹出复制提示或清掉新导出的忙碌状态。
 - 尝试时间线在 `fixed_tokens > 0` 时追加显示固定提示开销，前端类型补齐后端已输出的 `fixed_tokens`、终态 `error`/`class` 与错误日志代理字段。
 - 导出只发生在管理员浏览器本地，不新增后端接口；请求/响应体现有截断与脱敏边界不变，导出内容包含管理员在页面上已可见的请求与响应正文。
 
@@ -25,10 +26,10 @@ Status: implemented
 ## 后果
 
 - **收益**：失败现场可一键复制或保存为结构化 JSON，包含排查上下文预估与上游 400 所需的完整尝试链、`fixed_tokens`、错误文本及请求/响应预览，便于直接交给维护者或自动化分析。
-- **代价与已知上限**：导出文件/剪贴板包含请求与响应正文，离开浏览器后的保管责任由管理员承担；请求结束后页面只保留 `64KB` 预览，因此超大上下文请求的正文不是全量；剪贴板权限不可用且回退复制失败时会提示改用下载。
+- **代价与已知上限**：导出文件/剪贴板包含请求与响应正文，离开浏览器后的保管责任由管理员承担；请求结束后页面只保留 `64KB` 预览，因此超大上下文请求的正文不是全量；请求体或响应体加载中时导出按钮禁用，加载失败时当前预览导出为 `null`，需要刷新最新内容时使用下载；剪贴板权限不可用且回退复制失败时会提示改用下载。
 - 相关字段来源见 [上下文窗口与上下文预估日志可见性](./2026-11-25-opencode-free-global-context-window-and-context-log.md)，估算口径见 [上下文 token 密度改为两段式拟合与窗口安全余量](./2026-12-26-context-token-density-two-stage-fit.md)。
 
 ## 验证
 
-- `cd web-next && pnpm typecheck && pnpm test -- src/pages/Logs.test.tsx && pnpm lint`
+- `cd web-next && pnpm typecheck && pnpm test -- src/pages/Logs.test.tsx src/lib/utils.test.ts && pnpm lint`
 - `pnpm verify-notes`

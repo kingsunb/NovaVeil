@@ -19,8 +19,8 @@ func TestSessionIDFromSignalStaysInWindow(t *testing.T) {
 	currentEra := now / era
 	oldest := now - 31*sessionDayMillis - 24*3600*1000
 	for _, signal := range []string{"conv-a", "conv-b", "x"} {
-		first := SessionIDFromSignal(signal, false)
-		if again := SessionIDFromSignal(signal, false); again != first {
+		first := SessionIDFromSignal(signal)
+		if again := SessionIDFromSignal(signal); again != first {
 			t.Fatalf("同一信号应恒定派生: %s vs %s", first, again)
 		}
 		m := pattern.FindStringSubmatch(first)
@@ -45,7 +45,7 @@ func TestSessionIDFromSignalStaysInWindow(t *testing.T) {
 		}
 	}
 	official := GenerateSessionID()
-	if SessionIDFromSignal(official, false) != official {
+	if SessionIDFromSignal(official) != official {
 		t.Fatal("官方号应原样保留")
 	}
 }
@@ -54,8 +54,8 @@ func TestSessionIDFromSignalStaysInWindow(t *testing.T) {
 // 换盐(模拟重启)后同一信号派生新号, 且形态仍匹配官方 pattern。
 func TestSessionIDFromSignalSaltedPerProcess(t *testing.T) {
 	pattern := regexp.MustCompile(`^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$`)
-	first := SessionIDFromSignal("conv-salt", false)
-	if again := SessionIDFromSignal("conv-salt", false); again != first {
+	first := SessionIDFromSignal("conv-salt")
+	if again := SessionIDFromSignal("conv-salt"); again != first {
 		t.Fatalf("同进程内应恒定派生: %s vs %s", first, again)
 	}
 	t.Cleanup(func() {
@@ -67,14 +67,14 @@ func TestSessionIDFromSignalSaltedPerProcess(t *testing.T) {
 	for i := range processSaltBuf {
 		processSaltBuf[i] = byte(i + 1)
 	}
-	rebooted := SessionIDFromSignal("conv-salt", false)
+	rebooted := SessionIDFromSignal("conv-salt")
 	if rebooted == first {
 		t.Fatal("换盐后同一信号应派生新号")
 	}
 	if !pattern.MatchString(rebooted) {
 		t.Fatalf("换盐后派生号形态异常: %q", rebooted)
 	}
-	if again := SessionIDFromSignal("conv-salt", false); again != rebooted {
+	if again := SessionIDFromSignal("conv-salt"); again != rebooted {
 		t.Fatalf("换盐后进程内应恒定派生: %s vs %s", rebooted, again)
 	}
 }
@@ -85,10 +85,10 @@ func TestDeriveSessionIDForAccount(t *testing.T) {
 	headers := http.Header{}
 	headers.Set("x-opencode-session", "conv-a")
 	body := []byte(`{}`)
-	base := DeriveSessionID(headers, body, "scope", false)
-	a1 := DeriveSessionIDForAccount(headers, body, "scope", false, "acct-a")
-	a1b := DeriveSessionIDForAccount(headers, body, "scope", false, "acct-a")
-	a2 := DeriveSessionIDForAccount(headers, body, "scope", false, "acct-b")
+	base := DeriveSessionID(headers, body, "scope")
+	a1 := DeriveSessionIDForAccount(headers, body, "scope", "acct-a")
+	a1b := DeriveSessionIDForAccount(headers, body, "scope", "acct-a")
+	a2 := DeriveSessionIDForAccount(headers, body, "scope", "acct-b")
 	if a1 != a1b {
 		t.Fatalf("同账号应恒定派生: %s vs %s", a1, a1b)
 	}
@@ -106,10 +106,10 @@ func TestDeriveSessionIDForAccount(t *testing.T) {
 	}
 	// 换号重试复用同一信号: 同账号恒定、换账号必换。
 	pinned := "conv-pinned"
-	empty := SessionIDForAccount("scope", pinned, false, "")
-	p1 := SessionIDForAccount("scope", pinned, false, "acct-a")
-	p1b := SessionIDForAccount("scope", pinned, false, "acct-a")
-	p2 := SessionIDForAccount("scope", pinned, false, "acct-b")
+	empty := SessionIDForAccount("scope", pinned, "")
+	p1 := SessionIDForAccount("scope", pinned, "acct-a")
+	p1b := SessionIDForAccount("scope", pinned, "acct-a")
+	p2 := SessionIDForAccount("scope", pinned, "acct-b")
 	if p1 != p1b {
 		t.Fatalf("钉住信号同账号应恒定: %s vs %s", p1, p1b)
 	}
@@ -120,10 +120,10 @@ func TestDeriveSessionIDForAccount(t *testing.T) {
 	if !IsOfficialSessionID(official) {
 		t.Fatalf("GenerateSessionID 应产出官方形态: %s", official)
 	}
-	if got := SessionIDForAccount("scope", official, false, ""); got != official {
+	if got := SessionIDForAccount("scope", official, ""); got != official {
 		t.Fatalf("无账号时官方号应原样保留, 得到 %s", got)
 	}
-	if got := SessionIDForAccount("scope", official, false, "acct-a"); got == official {
+	if got := SessionIDForAccount("scope", official, "acct-a"); got == official {
 		t.Fatal("带账号时官方号不得原样透传")
 	}
 }
@@ -135,7 +135,7 @@ func TestSessionIDFromSignalOfficialShape(t *testing.T) {
 	shape := regexp.MustCompile(`^[0-9a-f]{9}f[c-f][0-9a-f]`)
 	now := uint64(time.Now().UnixMilli())
 	for _, signal := range []string{"shape-a", "shape-b", "shape-c"} {
-		id := SessionIDFromSignal(signal, false)
+		id := SessionIDFromSignal(signal)
 		if !shape.MatchString(id[4:16]) {
 			t.Fatalf("派生号不满足官方 descending 形态: %q", id)
 		}

@@ -216,13 +216,29 @@ func CodexVersionSetAutoSync(enabled bool) (CodexVersionStatus, error) {
 	if enabled {
 		value = "1"
 	}
-	if err := SettingSetString(model.SettingKeyCodexVersionAutoSync, value); err != nil {
-		return CodexVersionStatus{}, fmt.Errorf("保存 Codex 自动同步开关失败: %w", err)
-	}
+	updates := make([]model.Setting, 0, 2)
 	if enabled {
-		if _, err := codexVersionApplyLatestLocked(); err != nil && !errors.Is(err, ErrCodexLatestVersionUnavailable) {
+		state, err := codexVersionState()
+		if err != nil {
 			return CodexVersionStatus{}, err
 		}
+		if state.LatestVersion != "" {
+			if cmp, ok := model.CompareSemVer(state.LatestVersion, model.EffectiveCodexVersion(state)); ok && cmp > 0 {
+				state.AppliedVersion = state.LatestVersion
+				if err := state.Validate(); err != nil {
+					return CodexVersionStatus{}, fmt.Errorf("校验 Codex 版本状态失败: %w", err)
+				}
+				raw, err := json.Marshal(state)
+				if err != nil {
+					return CodexVersionStatus{}, fmt.Errorf("序列化 Codex 版本状态失败: %w", err)
+				}
+				updates = append(updates, model.Setting{Key: model.SettingKeyCodexVersionState, Value: string(raw)})
+			}
+		}
+	}
+	updates = append(updates, model.Setting{Key: model.SettingKeyCodexVersionAutoSync, Value: value})
+	if err := settingSetMany(updates...); err != nil {
+		return CodexVersionStatus{}, fmt.Errorf("保存 Codex 自动同步设置失败: %w", err)
 	}
 	return codexVersionStatusGetLocked()
 }

@@ -32,7 +32,7 @@ import { Pill } from "@/components/ui/pill";
 import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { SegmentedControl } from "@/components/ui/segmented-control";
-import { cn, downloadText, validateDBDumpImport } from "@/lib/utils";
+import { cn, downloadText, formatNumber, validateDBDumpImport } from "@/lib/utils";
 
 const DEFAULT_RETENTION_DAYS = 3;
 const DEFAULT_RETENTION_MAX_COUNT = 50;
@@ -98,7 +98,7 @@ const SECTIONS: { id: Section; label: string }[] = [
   { id: "system", label: "系统" },
   { id: "proxy-pool", label: "代理池" },
   { id: "header-templates", label: "Header 模板" },
-  { id: "codex-version", label: "Codex 版本" },
+  { id: "codex-version", label: zhCN.settings.sections.codexVersion },
   { id: "conversation", label: "对话留存" },
   { id: "conv-trace", label: "转换追踪" },
   { id: "prompt-environment", label: "提示词环境" },
@@ -662,6 +662,7 @@ function CodexVersionSection() {
     mutationFn: api.checkCodexVersion,
     onSuccess: (next) => {
       qc.setQueryData(["codex-version", "status"], next);
+      qc.invalidateQueries({ queryKey: ["settings", "list"] });
       toast.success(zhCN.codexVersion.checkDone);
     },
     onError: (e: Error) => {
@@ -693,6 +694,8 @@ function CodexVersionSection() {
       qc.invalidateQueries({ queryKey: ["codex-version", "status"] });
     },
   });
+  const codexBusy =
+    checkMut.isPending || applyMut.isPending || autoSyncMut.isPending;
 
   return (
     <Card>
@@ -761,7 +764,7 @@ function CodexVersionSection() {
                 variant="secondary"
                 size="sm"
                 loading={checkMut.isPending}
-                disabled={checkMut.isPending || applyMut.isPending}
+                disabled={codexBusy}
                 onClick={() => checkMut.mutate()}
               >
                 {zhCN.codexVersion.checkNow}
@@ -770,11 +773,7 @@ function CodexVersionSection() {
                 variant="primary"
                 size="sm"
                 loading={applyMut.isPending}
-                disabled={
-                  !status.update_available ||
-                  checkMut.isPending ||
-                  applyMut.isPending
-                }
+                disabled={!status.update_available || codexBusy}
                 onClick={() => applyMut.mutate()}
               >
                 {zhCN.codexVersion.applyLatest}
@@ -798,7 +797,7 @@ function CodexVersionSection() {
                 <Switch
                   checked={status.auto_sync}
                   onCheckedChange={(checked) => autoSyncMut.mutate(checked)}
-                  disabled={statusQuery.isLoading || autoSyncMut.isPending}
+                  disabled={statusQuery.isLoading || codexBusy}
                   aria-label={zhCN.codexVersion.autoSyncAria}
                 />
               </div>
@@ -1807,7 +1806,7 @@ function ContextDensitySection() {
       <CardContent className="space-y-3">
         <div className="flex items-center justify-between gap-3">
           <p className="text-xs text-ink-muted">
-            密度 = 上游 prompt token / 本地基准估算；前 10 条确定，之后每天前 3 条验证
+            prompt token ≈ 基准估算 × 正文密度 + 固定开销；最多 24 条样本做重复中位数稳健回归，至少 4 条后启用拟合；前 10 条成功请求为校准期，之后每天最多 3 条验证；冷启动密度 4/7.1、固定开销 0
           </p>
           <ConfirmButton
             tone="destructive"
@@ -1840,6 +1839,9 @@ function ContextDensitySection() {
                       密度
                     </th>
                     <th scope="col" className="px-3 py-1.5 text-right font-medium">
+                      固定开销
+                    </th>
+                    <th scope="col" className="px-3 py-1.5 text-right font-medium">
                       样本数
                     </th>
                     <th scope="col" className="px-3 py-1.5 font-medium">
@@ -1862,6 +1864,9 @@ function ContextDensitySection() {
                       <td className="mono px-3 py-1.5 text-ink">{row.model}</td>
                       <td className="num px-3 py-1.5 text-right text-ink">
                         {row.density.toFixed(4)}
+                      </td>
+                      <td className="num px-3 py-1.5 text-right text-ink-muted">
+                        {formatNumber(Math.round(row.fixed_tokens ?? 0))}
                       </td>
                       <td className="num px-3 py-1.5 text-right text-ink-muted">
                         {row.sample_count}

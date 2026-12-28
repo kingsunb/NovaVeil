@@ -18,11 +18,9 @@ func TestProjectIDForLane(t *testing.T) {
 		{strings.ToUpper(commit), "global"},
 		{"global ", "global"},
 	}
-	for _, v1 := range []bool{true, false} {
-		for _, tc := range cases {
-			if got := ProjectIDForLane(tc.signal, v1); got != tc.want {
-				t.Fatalf("ProjectIDForLane(%q, v1=%v) = %q, 期望 %q", tc.signal, v1, got, tc.want)
-			}
+	for _, tc := range cases {
+		if got := ProjectIDForLane(tc.signal); got != tc.want {
+			t.Fatalf("ProjectIDForLane(%q) = %q, 期望 %q", tc.signal, got, tc.want)
 		}
 	}
 }

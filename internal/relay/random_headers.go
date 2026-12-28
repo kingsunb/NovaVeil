@@ -24,7 +24,7 @@ const opencodeSessionHeader = "x-opencode-session"
 // opencode 关联头名。opencode v2 官方客户端(packages/core/src/session/model-request.ts:282-292)
 // 在每个 model 请求上注入: x-opencode-session-id(= session.id)、x-session-affinity(= affinity)、
 // X-Session-Id(= affinity, 大写 X)、x-opencode-project(= projectID)、x-opencode-session(= affinity)、
-// x-opencode-client(= app.name)。x-opencode-request(msg_ 形态)仅 v1 发送(1.19.5 实抓)。
+// x-opencode-client(= app.name)。x-opencode-request 已不再由 v2 发送。
 // 对顶层会话, affinity == session.id, 故 x-opencode-session-id / x-session-affinity / X-Session-Id
 // 三者同值, 均镜像 x-opencode-session。
 const (
@@ -247,10 +247,9 @@ func applyResolvedOpencodeSession(channel model.Channel, session string, request
 // injectOpencodeCorrelationHeaders 在 OpencodeCompat 渠道上补充 opencode 关联头。
 // 调用方应在 x-opencode-session 最终写入之后调用(applyChannelConfig 里紧跟
 // applyResolvedOpencodeSession), 这样关联头镜像的是最终会话号而非占位值。
-// v1 档只镜像 x-opencode-session-id(1.19.5 实抓不发 affinity/X-Session-Id);
-// v2 档保留客户端 child session, root 会话用于 x-opencode-session/affinity/X-Session-Id。
-// 非空父会话规范化为官方会话号并写双 parent 头; v2 同时把 root 切到父会话。
-// v2 免费档补 b3/traceparent。
+// 保留客户端 child session, root 会话用于 x-opencode-session/affinity/X-Session-Id。
+// 非空父会话规范化为官方会话号并写双 parent 头, 同时把 root 切到父会话。
+// 免费档补 b3/traceparent。
 func injectOpencodeCorrelationHeaders(channel model.Channel, request *httpclient.Request) error {
 	if !channel.OpencodeCompat || request == nil {
 		return nil
@@ -258,7 +257,6 @@ func injectOpencodeCorrelationHeaders(channel model.Channel, request *httpclient
 	if request.Headers == nil {
 		request.Headers = make(http.Header)
 	}
-	v1 := isOpencodeV1Lane(channel)
 	session := request.Headers.Get(opencodeSessionHeader)
 	childSession := request.Headers.Get(opencodeSessionIDHeader)
 	childFallback := session
@@ -268,42 +266,36 @@ func injectOpencodeCorrelationHeaders(channel model.Channel, request *httpclient
 		parent = gjson.GetBytes(request.Body, "metadata.parent_session_id").String()
 	}
 	if parent != "" {
-		parent = opencodeid.SessionIDFromSignal(parent, v1)
+		parent = opencodeid.SessionIDFromSignal(parent)
 		request.Headers.Set(opencodeParentHeader, parent)
 		request.Headers.Set(opencodeParentSessionHeader, parent)
-		if !v1 {
-			session = parent
-		}
+		session = parent
 	}
 
 	if session != "" {
-		if v1 {
-			request.Headers.Set(opencodeSessionIDHeader, session)
-		} else {
-			if childSession == "" {
-				childSession = childFallback
-			}
-			if childSession == "" {
-				childSession = session
-			}
-			request.Headers.Set(opencodeSessionHeader, session)
-			request.Headers.Set(opencodeSessionIDHeader, childSession)
-			request.Headers.Set(opencodeAffinityHeader, session)
-			request.Headers.Set(opencodeUpstreamSessID, session)
+		if childSession == "" {
+			childSession = childFallback
 		}
+		if childSession == "" {
+			childSession = session
+		}
+		request.Headers.Set(opencodeSessionHeader, session)
+		request.Headers.Set(opencodeSessionIDHeader, childSession)
+		request.Headers.Set(opencodeAffinityHeader, session)
+		request.Headers.Set(opencodeUpstreamSessID, session)
 	}
 
 	project := request.Headers.Get(opencodeProjectHeader)
 	if project == "" {
 		project = gjson.GetBytes(request.Body, "metadata.project_id").String()
 	}
-	project = opencodeid.ProjectIDForLane(project, v1)
-	if !v1 && opencodeid.IsGlobalProjectID(project) {
-		// v2 官方恒发 40-hex, 按渠道稳定派生
+	project = opencodeid.ProjectIDForLane(project)
+	if opencodeid.IsGlobalProjectID(project) {
+		// 官方恒发 40-hex, 按渠道稳定派生
 		project = opencodeid.DerivedProjectID(channel.ID)
 	}
 	request.Headers.Set(opencodeProjectHeader, project)
-	if isOpencodeFreeLane(channel) && !v1 {
+	if isOpencodeFreeLane(channel) {
 		return injectOpencodeTraceHeaders(request)
 	}
 	return nil

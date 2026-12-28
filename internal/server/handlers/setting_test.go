@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -99,4 +101,39 @@ func TestDBDumpHistoryHasSeparateLimit(t *testing.T) {
 	require.ErrorIs(t, err, errDBImportTooLarge)
 	require.Nil(t, body)
 	require.ErrorIs(t, validateDBDumpLimits(&dump), errDBImportTooLarge)
+}
+
+func TestSetSettingRejectsCodexVersionManagedKeys(t *testing.T) {
+	require.NoError(t, op.InitCache())
+	for _, tc := range []struct {
+		key     model.SettingKey
+		value   string
+		message string
+	}{
+		{
+			key:     model.SettingKeyCodexVersionState,
+			value:   `{"latest_version":"0.181.0","applied_version":"0.181.0","checked_at":1,"last_error":""}`,
+			message: "codex-version",
+		},
+		{
+			key:     model.SettingKeyCodexVersionAutoSync,
+			value:   "1",
+			message: "codex-version/auto-sync",
+		},
+	} {
+		before, err := op.SettingGetString(tc.key)
+		require.NoError(t, err)
+		payload, err := json.Marshal(model.Setting{Key: tc.key, Value: tc.value})
+		require.NoError(t, err)
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/setting/set", bytes.NewReader(payload))
+		c.Request.Header.Set("Content-Type", "application/json")
+		setSetting(c)
+		require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+		require.Contains(t, w.Body.String(), tc.message)
+		after, err := op.SettingGetString(tc.key)
+		require.NoError(t, err)
+		require.Equal(t, before, after)
+	}
 }

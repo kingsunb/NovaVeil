@@ -289,3 +289,64 @@ func TestTokenDensityObserveLearnsFixedOverhead(t *testing.T) {
 		t.Fatalf("大请求估算偏差过大: got %d, want ~%d", got, want)
 	}
 }
+
+func TestTokenDensityDiscardsLegacyRowsAfterReset(t *testing.T) {
+	ctx := context.Background()
+	channel := createTokenDensityChannel(t)
+	snapshot := requireTokenDensitySnapshot(t, channel, "density-model")
+	for _, base := range []int{2000, 8000, 20000, 60000} {
+		if accepted, err := TokenDensityObserve(ctx, snapshot, int64(base*2), base); err != nil || !accepted {
+			t.Fatalf("准备有效拟合行失败: base=%d accepted=%v err=%v", base, accepted, err)
+		}
+	}
+	legacyID := model.TokenDensity{ChannelID: channel.ID, Model: "retained-model", Density: 1.634, SampleCount: 48, DailySamples: 3, SampleDay: "2026-12-27"}
+	if err := db.GetDB().Create(&legacyID).Error; err != nil {
+		t.Fatalf("写入旧版新行失败: %v", err)
+	}
+
+	// 模拟降级运行旧二进制: 只覆盖旧字段，保留新格式列与校验和。
+	if err := db.GetDB().Model(&model.TokenDensity{}).
+		Where("channel_id = ? AND model = ?", channel.ID, "density-model").
+		Updates(map[string]any{
+			"density":       1.634,
+			"sample_count":  48,
+			"daily_samples": 3,
+			"sample_day":    "2026-12-27",
+			"updated_at":    time.Now(),
+		}).Error; err != nil {
+		t.Fatalf("模拟旧版覆盖失败: %v", err)
+	}
+	// 模拟进程重启后空缓存重新读取。
+	invalidateChannelTokenDensity(channel.ID)
+
+	for _, modelName := range []string{"density-model", "retained-model"} {
+		if _, found, err := TokenDensityGet(ctx, channel.ID, modelName); err != nil || found {
+			t.Fatalf("旧格式行 %s 不得被识别为当前拟合: found=%v err=%v", modelName, found, err)
+		}
+		loaded := requireTokenDensitySnapshot(t, channel, modelName)
+		if loaded.Learned() || loaded.Density != DefaultTokenDensity || loaded.FixedTokens != 0 {
+			t.Fatalf("旧格式行 %s 应回退冷启动参数: density=%v fixed=%v learned=%v", modelName, loaded.Density, loaded.FixedTokens, loaded.Learned())
+		}
+	}
+	rows, err := TokenDensityList(ctx)
+	if err != nil {
+		t.Fatalf("列出密度失败: %v", err)
+	}
+	for _, row := range rows {
+		if row.ChannelID == channel.ID {
+			t.Fatalf("旧格式行不得出现在密度列表: %+v", row)
+		}
+	}
+
+	fresh := requireTokenDensitySnapshot(t, channel, "density-model")
+	if accepted, err := TokenDensityObserve(ctx, fresh, 2000, 2000); err != nil || !accepted {
+		t.Fatalf("旧格式行应允许重新学习: accepted=%v err=%v", accepted, err)
+	}
+	row, found, err := TokenDensityGet(ctx, channel.ID, "density-model")
+	if err != nil || !found || row.SampleCount != 1 || row.Density != 1 || row.FitSamples == "" {
+		t.Fatalf("重新学习应覆盖旧格式行: row=%+v found=%v err=%v", row, found, err)
+	}
+	if !model.IsValidTokenDensityFit(row) {
+		t.Fatal("重新学习后的行应通过格式校验")
+	}
+}

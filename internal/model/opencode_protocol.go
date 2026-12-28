@@ -77,53 +77,10 @@ func OpencodeSeedProtocols(baseURL string) map[string]string {
 	return out
 }
 
-// OpenCode 免费档官方客户端指纹版本；v2 取 2026-12-06 官方 @opencode/cli 2.4.5 二进制内嵌 UA。
-// v1 沿用 2026-11-09 官方 1.19.5 实抓；Bun 1.4.4 未变，ClientHello 指纹不变。
-const (
-	opencodeV1ClientVersion = "1.19.5"
-	opencodeV1BunVersion    = "1.4.4"
-	opencodeV2ClientVersion = "2.4.5"
-)
+// OpenCode 免费档官方客户端指纹版本；取 2026-12-06 官方 @opencode/cli 2.4.5 二进制内嵌 UA。
+const opencodeV2ClientVersion = "2.4.5"
 
-// opencodeV1ProviderUtils 按 v1 出站协议返回 UA 中 ai-sdk/provider-utils 的版本。
-// 各 @ai-sdk 提供方包自带 provider-utils, 版本随协议不同; 空协议按 chat 回退。
-var opencodeV1ProviderUtils = map[string]string{
-	UpstreamProtocolChat:      "4.0.23",
-	UpstreamProtocolResponses: "4.0.40",
-	UpstreamProtocolAnthropic: "4.0.46",
-}
-
-// OpencodeV1UserAgent 返回 v1 档(/zen)官方客户端的 User-Agent。
-func OpencodeV1UserAgent(protocol string) string {
-	ver := opencodeV1ProviderUtils[protocol]
-	if ver == "" {
-		ver = opencodeV1ProviderUtils[UpstreamProtocolChat]
-	}
-	return "opencode/" + opencodeV1ClientVersion +
-		" ai-sdk/provider-utils/" + ver + " runtime/bun/" + opencodeV1BunVersion
-}
-
-// OpencodeV2UserAgent 返回 v2 档(/inference)官方客户端的 User-Agent。
+// OpencodeV2UserAgent 返回官方 v2 客户端的 User-Agent。
 func OpencodeV2UserAgent() string {
 	return "opencode/latest/" + opencodeV2ClientVersion + "/cli"
-}
-
-// OpencodeV1Lane 报告 baseURL 是否属于 v1 档(/zen)。
-// go 档(/zen/go、/zen/v1)已被 OpenCodeTier 排除, 命中即 v1。
-func OpencodeV1Lane(baseURL string) bool {
-	return OpenCodeTier(baseURL) == "zen" && strings.Contains(strings.ToLower(baseURL), "/zen")
-}
-
-// OpencodeLaneOf 返回免费档的客户端形态: "v1"(opencode 1.x) 或 "v2"(opencode 2.x)。
-// 两条形态自 2026-10-26 起都打 /inference(/zen 已关闭, 官方 1.x 客户端默认即 /inference),
-// 因此形态不能再由 BaseURL 推断, 改由渠道显式字段承载; 未设置时保留旧口径兼容存量。
-func OpencodeLaneOf(channel Channel) string {
-	switch channel.OpencodeLane {
-	case "v1", "v2":
-		return channel.OpencodeLane
-	}
-	if OpencodeV1Lane(channel.BaseURL) {
-		return "v1"
-	}
-	return "v2"
 }

@@ -20,10 +20,10 @@ Status: implemented
 
 ### 体检请求形态与独立会话（2026-10-24 同日迭代）
 
-体检请求从「极小构造消息 + 免费档整形补齐」升级为**官方客户端完整形态原样出站**：用真实客户端各发一条默认测试消息实抓模板——v1 档 opencode 1.19.4（`/zen`）与 v2 档 2.1.4（`/inference`）——embed 为 `internal/relay/opencode_probe_v1.json` / `opencode_probe_v2.json`（系统提示 + 全量工具定义，工具字节与抓包一致）。装配时仅四处动态：模型 ID、展示名（v2 系统提示的 Name 行）、当日日期（格式对齐客户端，日不补零）、用户消息（默认测试消息）；输出上限透传渠道模型配置，缺省 64000。免费档整形层对模板幂等（测试锁定逐字节不变），整形逻辑本身不动。
+体检请求从「极小构造消息 + 免费档整形补齐」升级为**官方客户端完整形态原样出站**：用真实 v2 客户端实抓模板 embed 为 `internal/relay/opencode_probe_v2.json`（系统提示 + 全量工具定义，工具字节与抓包一致；v1 模板已随 [删除 OpenCode v1 客户端分支](../simplification/2026-12-26-remove-opencode-v1-client.md) 删除）。装配时仅四处动态：模型 ID、展示名（系统提示的 Name 行）、当日日期（格式对齐客户端，日不补零）、用户消息（默认测试消息）；输出上限透传渠道模型配置，缺省 64000。免费档整形层对模板幂等（测试锁定逐字节不变），整形逻辑本身不动。
 
-- **会话独立性**：每次探测铸全新 `ses_` 会话号（含 v1 档 `x-opencode-request` 的 msg_ id，按会话+turn 派生）——账号之间、同账号复测之间互不相同，避免上游按会话聚合识别探测流量。
-- **v2 档项目号**：发稳定 40-hex 项目号（`ocProbeProjectID`，sha256 截断），对齐官方客户端「恒发项目目录哈希、从不发 global」的行为；v1 档保持 global（客户端实抓即 global）。
+- **会话独立性**：每次探测铸全新 `ses_` 会话号——账号之间、同账号复测之间互不相同，避免上游按会话聚合识别探测流量。
+- **项目号**：发稳定 40-hex 项目号（`ocProbeProjectID`，sha256 截断），对齐官方客户端「恒发项目目录哈希、从不发 global」的行为。
 - **展示名**：整批体检取一次官方目录（`helper.FetchOpencodeCatalog` 复用代理别名出口，15s 超时），失败回退模型 ID，不影响体检结论。
 - **回退口径**：非免费模型或非 chat 协议回退面板极小请求，避免在付费档燃烧 9k token 的系统提示。
 - **平台口径**：v2 模板 shell 工具描述按网关 GOOS 做 Linux/Windows 短语替换，与整形层 `opencodeToolDescription` 同口径。
@@ -34,11 +34,11 @@ Status: implemented
 
 ### 账号台账与自动体检（同日追加）
 
-生成/粘贴的账号**探测前即落账**（`op.UpsertOpencodeGeneratedAccounts`，source=generated），探测结论同步回写（`SaveOpencodeProbeResult`），台账长期保存。`GET /channel/proxy-accounts?filter=` 返回派生视图：可用=未冷却且（最近探测健康，或 7 天内有转发成功且该成功晚于最近一次非健康体检）；今日未测试=今日既无体检也无成功（原「未测试」口径已被 [今日未测试笔记](2026-10-31-opencode-account-untested-today.md) 取代）；不可用=冷却中、最近探测被拒，或最近探测为网络错误且之后没有更晚的真实成功；网络错误（基础设施故障，不代表账号被封）同时计入不可用并保留独立筛选可复测；**历史可用=累计成功过（success_count > 0，不依赖 last_success_at——存量库有旧版冷却落库伪造的非零最近成功时间，按时间判会把从未成功的账号误入历史可用）**。`DELETE /channel/proxy-accounts` 删除台账账号并同步清理进程内池。自动体检：设置键 `opencode_account_auto_probe`（默认开启，台账为空时空转；不进 DefaultSettings，随缓存初始化惰性补种），后台任务每 24 小时跑一轮，只测距上次体检超过周期的账号（最早优先，单渠道单轮上限与单次体检对齐，30000），健康探测会清除既有冷却（复用成功回填）。
+生成/粘贴的账号**探测前即落账**（`op.UpsertOpencodeGeneratedAccounts`，source=generated），探测结论同步回写（`SaveOpencodeProbeResult`），台账长期保存。`GET /channel/proxy-accounts?filter=` 返回派生视图：可用=未冷却且（最近探测健康，或 7 天内有转发成功且该成功晚于最近一次非健康体检）；今日未测试=今日既无体检也无成功（原「未测试」口径已被 [今日未测试笔记](2026-10-31-opencode-account-untested-today.md) 取代）；不可用=冷却中、最近探测被拒，或最近探测为网络错误且之后没有更晚的真实成功；网络错误（基础设施故障，不代表账号被封）同时计入不可用并保留独立筛选可复测；**历史可用=累计成功过（success_count > 0，不依赖 last_success_at——存量库有旧版冷却落库伪造的非零最近成功时间，按时间判会把从未成功的账号误入历史可用）**。`DELETE /channel/proxy-accounts` 删除台账账号并同步清理进程内池。自动体检：渠道字段 `auto_probe` 按渠道独立开关（默认关闭），后台任务每 24 小时只处理开启该开关的渠道，只测距上次体检超过周期的账号（最早优先，单渠道单轮上限与单次体检对齐，30000），健康探测会清除既有冷却（复用成功回填）；详见 [逐渠道自动体检开关](2026-12-27-opencode-account-auto-probe-per-channel.md)。
 
 **成功/失败计数按来源拆分**：台账新增 `real_success_count` / `real_failure_count` / `probe_success_count` 三列——下游真实转发在 handler 回填处计成功与失败（客户端取消/管理端中止不算失败，403/429 同时计失败并冷却），账号体检探测只计体检成功；`success_count` 仍为两路合计，成功天数口径不变。**成功落库同时清除库内 cooldown_until**（与池内回填语义对齐；旧行为只清内存不清库，台账页会在冷却期持续显示「健康但不可用」且重启后回退）。台账列表默认按「真实成功 + 体检成功」降序、同数按账号名升序。转发选号「体检健康或近 7 天真实成功优先、历史可用次之、当天未测试再次、当天已测非健康最后」由 `TestOpencodeRelayPrefersVerifiedAccountAndCountsRealTraffic`、`TestOcProxyCandidateTier` 与 `TestOcProxyPickFallsBackByTier` 锁定，口径见 [可用分层与统一 UTC 冷却](../bug-fix/2026-11-08-opencode-account-tier-and-utc-cooldown.md)。
 
-**多对话指纹稳定性（同日取证）**：同一问题在 v1(1.19.4)/v2(2.1.4) 各跑 3 次独立对话——主请求与命名请求正文全部逐字节一致；头部仅会话四件套与 v1 档 msg_ id 随对话变化，`x-opencode-project`/UA/Accept 恒定。据此把 v2 档 `b3`/`traceparent` 的 trace 段改为**进程级稳定值**（官方客户端同一安装内跨对话恒定，实抓 8 小时不变），span 段保持逐请求随机——旧行为逐请求换 trace-id 属可识别的非官方特征。
+**多对话指纹稳定性（同日取证）**：v2(2.1.4) 同一问题跑 3 次独立对话——主请求与命名请求正文全部逐字节一致；头部仅会话四件套随对话变化，`x-opencode-project`/UA/Accept 恒定。据此把 v2 档 `b3`/`traceparent` 的 trace 段改为**进程级稳定值**（官方客户端同一安装内跨对话恒定，实抓 8 小时不变），span 段保持逐请求随机——旧行为逐请求换 trace-id 属可识别的非官方特征。
 
 配套修复两处由「未探测账号落账」暴露的池语义问题：`loadOpencodeProxyPool` 不再整行视为 verified（按 last_success_at 判定），`markOpencodeProxyCooldown` 补做首次加载（原首载竞态会用库内旧行覆盖内存冷却）。
 
@@ -69,8 +69,8 @@ cd web-next && pnpm typecheck && pnpm lint && pnpm test -- ProxyAccounts
 - `TestOpencodeRelayPrefersVerifiedAccountAndCountsRealTraffic`：下游真实请求先选已验证健康账号，成功计真实计数。
 - `TestOpencodeProxy403RetriesAnotherAccount`：附带断言真实失败/成功计数（坏号 1 失败、好号 1 成功）。
 - `TestOpencodeAutoProbeDueAccounts`：到期选择（未探测立即到期、周期内跳过、上限截断）。
-- `TestOcProbeRawRequestMatchesRealClient`：v1/v2 两档体检正文的键序、系统提示动态段（模型/展示名/当日日期/无残留标记）、全量工具名与顺序、流式参数、输出上限透传与付费回退。
+- `TestOcProbeRawRequestMatchesRealClient`：v2 体检正文的键序、系统提示动态段（模型/展示名/当日日期/无残留标记）、全量工具名与顺序、流式参数、输出上限透传与付费回退。
 - `TestOcProbeClientBodyShapingIdempotent`：免费档整形对模板幂等（逐字节不变）。
 - `TestProbeOpencodeAccountsSendsClientFormAndUniqueSessions`：端到端走完整出站链路（代理隧道内抓取），断言请求行/会话四镜像头/UA/项目号/追踪头与正文客户端形态，且三个账号会话号互不相同。
-- 逐字节取证（2026-10-24，本地抓包上游 + 真实客户端 1.19.4/2.1.4）：体检出站正文归一化模型名后与实抓正文 `cmp` 完全一致（v1 32772B / v2 22333B）。
+- 逐字节取证（2026-10-24，本地抓包上游 + 真实客户端 2.1.4）：v2 体检出站正文归一化模型名后与实抓正文 `cmp` 完全一致（22333B）。
 - 前端用例：渠道过滤、默认参数与结果表、生成上限、一键测试（生成数量非法不阻塞）、四态筛选/勾选/自动体检、台账删除、批量删除已选、分页。

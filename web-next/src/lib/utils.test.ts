@@ -153,17 +153,33 @@ describe("downloadJson", () => {
     const origCreate = URL.createObjectURL;
     const origRevoke = URL.revokeObjectURL;
     URL.createObjectURL = () => "blob:mock";
-    URL.revokeObjectURL = () => undefined;
+    const revokeSpy = vi.fn();
+    URL.revokeObjectURL = revokeSpy;
     // jsdom 不支持 anchor.click() 触发导航（会打 stderr 噪音并告警），
     // 这里替换 click：仍记录触发次数，便于断言「确实点了下载」
-    const clickSpy = vi.fn();
+    let clickedAnchor: HTMLAnchorElement | null = null;
+    let connectedDuringClick = false;
+    let parentDuringClick: Node | null = null;
+    const clickSpy = vi.fn(function (this: HTMLAnchorElement) {
+      clickedAnchor = this;
+      connectedDuringClick = this.isConnected;
+      parentDuringClick = this.parentElement;
+    });
     const origClick = HTMLAnchorElement.prototype.click;
     HTMLAnchorElement.prototype.click = clickSpy;
     try {
       expect(() => downloadJson("x.json", { a: 1 })).not.toThrow();
       expect(clickSpy).toHaveBeenCalledOnce();
-      // 推进 setTimeout 让 revoke 被调用
+      expect(connectedDuringClick).toBe(true);
+      expect(parentDuringClick).toBe(document.body);
+      expect(clickedAnchor?.download).toBe("x.json");
+      expect(clickedAnchor?.isConnected).toBe(false);
+      expect(revokeSpy).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(999);
+      expect(revokeSpy).not.toHaveBeenCalled();
       vi.advanceTimersByTime(1);
+      expect(revokeSpy).toHaveBeenCalledOnce();
+      expect(revokeSpy).toHaveBeenCalledWith("blob:mock");
     } finally {
       URL.createObjectURL = origCreate;
       URL.revokeObjectURL = origRevoke;

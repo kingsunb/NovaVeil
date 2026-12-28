@@ -1,6 +1,7 @@
 # Agent Note: v1 档出站顶层黑名单与 max_tokens 补齐
 
 Status: implemented
+Archived: 2026-12-27
 
 ## 问题
 

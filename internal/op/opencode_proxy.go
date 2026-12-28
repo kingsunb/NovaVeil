@@ -1,7 +1,6 @@
 package op
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"sort"
@@ -323,40 +322,4 @@ func ocAccountRecency(row model.OpencodeProxyAccount) time.Time {
 		recency = row.LastProbeAt
 	}
 	return recency
-}
-
-// EnsureOpencodeAccountAutoProbeSetting 保证自动体检开关的设置行存在并载入缓存。
-// 该键不进 DefaultSettings, 随缓存初始化惰性补种默认值("1"开启; 台账为空时任务空转)。
-func EnsureOpencodeAccountAutoProbeSetting(ctx context.Context) error {
-	key := model.SettingKeyOpencodeAccountAutoProbe
-	if _, ok := settingCache.Get(key); ok {
-		return nil
-	}
-	gormDB := db.GetDB()
-	if gormDB == nil {
-		return fmt.Errorf("数据库未初始化")
-	}
-	gormDB = gormDB.WithContext(ctx)
-
-	var setting model.Setting
-	err := gormDB.Where("key = ?", key).First(&setting).Error
-	switch {
-	case err == nil:
-		settingCache.Set(setting.Key, setting.Value)
-		return nil
-	case !errors.Is(err, gorm.ErrRecordNotFound):
-		return fmt.Errorf("读取自动体检开关失败: %w", err)
-	}
-	setting = model.Setting{Key: key, Value: "1"}
-	if err := gormDB.Create(&setting).Error; err != nil {
-		// 并发补种时另一协程可能已插入成功, 重查一次兜底。
-		var existing model.Setting
-		if retryErr := gormDB.Where("key = ?", key).First(&existing).Error; retryErr == nil {
-			settingCache.Set(existing.Key, existing.Value)
-			return nil
-		}
-		return fmt.Errorf("补种自动体检开关失败: %w", err)
-	}
-	settingCache.Set(setting.Key, setting.Value)
-	return nil
 }

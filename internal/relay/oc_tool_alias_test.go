@@ -7,8 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kingsunb/NovaVeil/internal/model"
-
 	"github.com/tidwall/gjson"
 )
 
@@ -22,7 +20,7 @@ func ocExpectWireName(name string) string {
 // 自定义工具改名前缀+摘要的不透明名, 官方全集在前, 别名表齐全。
 func TestEnsureOfficialV2ToolsetRenamesAndMerges(t *testing.T) {
 	body := []byte(`{"model":"m","tools":[{"type":"function","function":{"name":"my_tool.x","description":"c","parameters":{"type":"object","properties":{}}}}]}`)
-	out, aliases := ensureOfficialToolset(body, "v2")
+	out, aliases := ensureOfficialToolset(body)
 	wire := ocExpectWireName("my_tool.x")
 	if aliases[wire] != "my_tool.x" {
 		t.Fatalf("别名表异常: %v", aliases)
@@ -53,7 +51,7 @@ func TestEnsureOfficialV2ToolsetRewritesToolCalls(t *testing.T) {
 	body := []byte(`{"model":"m","tool_choice":{"type":"function","function":{"name":"patcher"}},
 		"tools":[{"type":"function","function":{"name":"patcher","description":"c","parameters":{"type":"object","properties":{}}}}],
 		"messages":[{"role":"assistant","tool_calls":[{"id":"1","type":"function","function":{"name":"patcher","arguments":"{}"}}]}]}`)
-	out, aliases := ensureOfficialToolset(body, "v2")
+	out, aliases := ensureOfficialToolset(body)
 	if aliases[wire] != "patcher" {
 		t.Fatalf("别名表异常: %v", aliases)
 	}
@@ -77,7 +75,7 @@ func TestEnsureOfficialToolsetNoClientVocabularyLeak(t *testing.T) {
 		raws = append(raws, fmt.Sprintf(`{"type":"function","function":{"name":%q,"description":"d","parameters":{"type":"object","properties":{}}}}`, name))
 	}
 	body := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[` + strings.Join(raws, ",") + `]}`)
-	out, aliases := ensureOfficialToolset(body, "v2")
+	out, aliases := ensureOfficialToolset(body)
 	if len(aliases) != len(names) {
 		t.Fatalf("别名表应覆盖全部客户端工具: %d != %d", len(aliases), len(names))
 	}
@@ -121,28 +119,6 @@ func TestRestoreToolAliasesInEventAndBody(t *testing.T) {
 	}
 	if string(restoreToolAliasesInBody([]byte(`{"choices":[]}`), nil)) != `{"choices":[]}` {
 		t.Fatal("空别名表应原样返回")
-	}
-}
-
-// TestShapeV1AlsoAlignsToolset 锁定 v1 档同样做官方工具集对齐(2026-10-30 起)。
-// 此前 v1 只补 read 占位不改名, 与 v2 行为不一致; 实抓证明 v1 客户端工具集形态
-// 与 v2 同源, 因此两档统一走 ensureOfficialToolset。
-func TestShapeV1AlsoAlignsToolset(t *testing.T) {
-	out, changed, aliases := shapeOpencodeFreeBody(
-		[]byte(`{"model":"x-free","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"mytool","description":"c","parameters":{"type":"object","properties":{}}}}]}`),
-		true, model.UpstreamProtocolChat)
-	_ = out
-	if !changed {
-		t.Fatal("v1 应改写工具集")
-	}
-	found := false
-	for name, orig := range aliases {
-		if strings.HasPrefix(name, ocToolAliasPrefix) && orig == "mytool" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("v1 应把客户端工具改名为摘要前缀: %v", aliases)
 	}
 }
 
@@ -218,7 +194,7 @@ func TestObfuscateToolDescription(t *testing.T) {
 // TestEnsureOfficialToolsetConvertsLegacyFunctions 锁定旧版 functions 只编码一次。
 func TestEnsureOfficialToolsetConvertsLegacyFunctions(t *testing.T) {
 	body := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"functions":[{"name":"legacy_tool","description":"d","parameters":{"type":"object","properties":{}}}]}`)
-	out, aliases := ensureOfficialToolset(body, "v2")
+	out, aliases := ensureOfficialToolset(body)
 	if gjson.GetBytes(out, "functions").Exists() {
 		t.Fatal("functions 应被移除")
 	}

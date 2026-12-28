@@ -35,24 +35,12 @@ var opencodeIDTimestamp atomic.Int64
 // 会话 ID 用 descending 编码(时间部分取反), 与 opencode 的 Identifier.descending() 一致,
 // 算法逆向自 opencode 二进制中的 tU(!0) 函数。
 func GenerateSessionID() string {
-	return generateOpencodePrefixedID("ses_", true)
+	return generateOpencodePrefixedID("ses_")
 }
 
-// GenerateMessageID 生成 x-opencode-request 头所需的消息 ID,
-// 格式 msg_ + 12 位十六进制 + 14 位字母数字, 与 opencode 1.x 客户端的消息 ID 同形。
-// 两档都注入: 实抓官方 v2 客户端同样发送此头(旧假设"v2 网关对此头 403"已被实测推翻)。
-//
-// 消息 ID 用 ascending 编码(时间部分不取反), 与 opencode 的 Identifier.ascending() 一致:
-// 官方客户端只有会话 ID 走 descending, 消息 ID 是升序。取反后时间戳方向相反, 解出来的
-// 时间会落在未来并把同一会话内的消息序颠倒, 属于可被上游识别的编码差异。
-func GenerateMessageID() string {
-	return generateOpencodePrefixedID("msg_", false)
-}
-
-// generateOpencodePrefixedID 生成 <prefix> + 12 位十六进制 + 14 位字母数字的 ID,
-// 复用 opencode 的毫秒计数器保证同毫秒内递增。descending 决定时间部分的编码方向:
-// true 取反(会话 id), false 保持升序(消息 id)。
-func generateOpencodePrefixedID(prefix string, descending bool) string {
+// generateOpencodePrefixedID 生成 <prefix> + 12 位十六进制 + 14 位字母数字的会话 ID,
+// 复用 opencode 的毫秒计数器保证同毫秒内递增, 时间部分按会话规则取反。
+func generateOpencodePrefixedID(prefix string) string {
 	now := time.Now().UnixMilli()
 
 	// 计数器管理: 时间戳变更时重置, 每次调用递增。与 opencode 的 tU() 行为一致。
@@ -67,12 +55,8 @@ func generateOpencodePrefixedID(prefix string, descending bool) string {
 	// val = timestamp_ms * 4096 + counter, 与 opencode 的 BigInt(Y)*0x1000n+BigInt(cU) 一致。
 	val := now*0x1000 + counter
 
-	// descending 取反, 与 opencode 的 tU(true) → ~$ 一致; ascending 原样保留。
-	// 统一换算成 uint64 再移位, 避免负数算术右移的符号扩展参与取字节。
-	encoded := uint64(val)
-	if descending {
-		encoded = uint64(^val)
-	}
+	// 取反对齐 opencode 的 tU(true) → ~$; 先转 uint64 避免负数算术右移。
+	encoded := uint64(^val)
 
 	// 提取低 6 字节(大端序) → 12 个十六进制字符。
 	buf := make([]byte, 6)
@@ -98,21 +82,6 @@ func generateOpencodePrefixedID(prefix string, descending bool) string {
 	return prefix + hexPart + string(randPart)
 }
 
-// GenerateRequestID 生成每请求唯一的 opencode 关联请求 ID, 格式 req_<32 hex>。
-// 注意: 官方 v1 客户端在 x-opencode-request 上发送的是 msg_ 形态(1.19.5 实抓),
-// v2.3.0 已不发该头; req_ 形态与之不符, 该函数保留供内部关联/日志使用。
-func GenerateRequestID() string {
-	buf := make([]byte, 16)
-	if _, err := rand.Read(buf); err != nil {
-		// crypto/rand 失败时的降级: 用纳秒时间戳填充, 极低概率发生。
-		ts := time.Now().UnixNano()
-		for i := range buf {
-			buf[i] = byte(ts >> uint((i*8)%64))
-		}
-	}
-	return "req_" + hex.EncodeToString(buf)
-}
-
 // globalProjectID 是无 Git 项目号。
 const globalProjectID = "global"
 
@@ -129,7 +98,7 @@ var (
 // 不在 [c-f], 上游形态校验直接 429。随机段由信号哈希确定性派生。
 // 时间取信号首次解析时刻(缓存), 同一信号在进程内恒定; 缓存超龄刷新,
 // 时间保持新鲜, 重启后派生新号(官方同款语义)。官方合法号原样返回。
-func SessionIDFromSignal(signal string, v1Lane bool) string {
+func SessionIDFromSignal(signal string) string {
 	if officialSessionPattern.MatchString(signal) && descendingTimePartPattern.MatchString(signal[4:16]) {
 		return signal
 	}
@@ -244,7 +213,7 @@ func base62Fixed(data []byte, width int) string {
 }
 
 // ProjectIDForLane 保留合法值, 否则回退 global。
-func ProjectIDForLane(signal string, _ bool) string {
+func ProjectIDForLane(signal string) string {
 	if signal == globalProjectID || projectIDPattern.MatchString(signal) {
 		return signal
 	}

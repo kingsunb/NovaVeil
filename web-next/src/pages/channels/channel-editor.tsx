@@ -76,6 +76,7 @@ function emptyDraft(): Draft {
     fixed_reply: "",
     proxy: false,
     auto_sync: false,
+    auto_probe: false,
     opencode_compat: false,
     custom_header: [],
     model_limits: {},

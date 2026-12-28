@@ -50,6 +50,15 @@ func TestFetchCodexVersionFromGitHub(t *testing.T) {
 	}
 }
 
+func TestFetchCodexVersionFromGitHubAcceptsLargeReleasePayload(t *testing.T) {
+	body := `{"tag_name":"rust-v0.181.0","body":"` + strings.Repeat("x", 128<<10) + `"}`
+	server := codexVersionTestServer(t, http.StatusOK, body)
+	version, err := fetchCodexVersionFromGitHub(context.Background(), server.Client(), server.URL)
+	if err != nil || version != "0.181.0" {
+		t.Fatalf("large github release version = %q, %v", version, err)
+	}
+}
+
 func TestFetchLatestCodexVersionFallsBackToGitHub(t *testing.T) {
 	npmServer := codexVersionTestServer(t, http.StatusInternalServerError, `{}`)
 	githubServer := codexVersionTestServer(t, http.StatusOK, `{"tag_name":"rust-v0.181.0"}`)
@@ -60,6 +69,48 @@ func TestFetchLatestCodexVersionFallsBackToGitHub(t *testing.T) {
 	failedGitHub := codexVersionTestServer(t, http.StatusBadGateway, `{}`)
 	if _, err := fetchLatestCodexVersionWithClient(context.Background(), npmServer.Client(), npmServer.URL, failedGitHub.URL); err == nil || !strings.Contains(err.Error(), "npm") || !strings.Contains(err.Error(), "GitHub") {
 		t.Fatalf("both sources failed error = %v", err)
+	}
+}
+
+func TestFetchLatestCodexVersionFallsBackAfterNpmTimeout(t *testing.T) {
+	npmServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	t.Cleanup(npmServer.Close)
+	githubServer := codexVersionTestServer(t, http.StatusOK, `{"tag_name":"rust-v0.181.0"}`)
+	version, err := fetchLatestCodexVersionWithTimeout(
+		context.Background(),
+		npmServer.Client(),
+		npmServer.URL,
+		githubServer.URL,
+		30*time.Millisecond,
+	)
+	if err != nil || version != "0.181.0" {
+		t.Fatalf("timeout fallback version = %q, %v", version, err)
+	}
+}
+
+func TestFetchLatestCodexVersionStopsOnParentCancellation(t *testing.T) {
+	githubHits := 0
+	githubServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		githubHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"tag_name":"rust-v0.181.0"}`))
+	}))
+	t.Cleanup(githubServer.Close)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := fetchLatestCodexVersionWithTimeout(
+		ctx,
+		githubServer.Client(),
+		githubServer.URL,
+		githubServer.URL,
+		30*time.Millisecond,
+	); err == nil {
+		t.Fatal("canceled parent context must fail")
+	}
+	if githubHits != 0 {
+		t.Fatalf("canceled parent context must not call fallback, hits = %d", githubHits)
 	}
 }
 
@@ -74,4 +125,27 @@ func TestCodexVersionCheckDue(t *testing.T) {
 	if !codexVersionCheckDue(now.Add(-24*time.Hour).UnixMilli(), now) {
 		t.Fatal("checked 24h ago must be due")
 	}
+}
+
+func TestCodexVersionPollingAndBudgets(t *testing.T) {
+	if CodexVersionPollInterval >= codexVersionCheckInterval {
+		t.Fatalf("poll interval %v must be shorter than check interval %v", CodexVersionPollInterval, codexVersionCheckInterval)
+	}
+	if CodexVersionCheckTimeout <= 2*codexVersionFetchTimeout {
+		t.Fatalf("check timeout %v must cover two source budgets", CodexVersionCheckTimeout)
+	}
+	completedAt := time.UnixMilli(1_800_000_000_000)
+	checkStartedAt := completedAt.Add(-40 * time.Second)
+	dueAt := completedAt.Add(codexVersionCheckInterval)
+	for i := 1; i <= 48; i++ {
+		tick := checkStartedAt.Add(time.Duration(i) * CodexVersionPollInterval)
+		if !codexVersionCheckDue(completedAt.UnixMilli(), tick) {
+			continue
+		}
+		if tick.Before(dueAt) || tick.Sub(dueAt) > CodexVersionPollInterval {
+			t.Fatalf("first due tick %v is not within one poll interval after %v", tick, dueAt)
+		}
+		return
+	}
+	t.Fatal("no polling tick became due")
 }

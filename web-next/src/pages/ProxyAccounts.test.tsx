@@ -226,10 +226,9 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
         ledgerUrls.push(url);
         return ledgerFor(url);
       }
-      if (url.includes("/channel/proxy-accounts/auto-probe")) return jsonResponse({ enabled: true });
       if (url.includes("/channel/list")) {
         return jsonResponse([
-          eligibleChannel({}),
+          eligibleChannel({ auto_probe: true }),
           eligibleChannel({ id: 9, name: "OpenCode Free Old", base_url: "https://opencode.ai/zen" }),
           eligibleChannel({
             id: 10,
@@ -251,9 +250,7 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
     // 默认选第一个渠道, 台账立即展示
     expect(await screen.findByText("opencode0a1b2c3d")).toBeInTheDocument();
     expect(screen.getByText("https://opencode.ai/inference")).toBeInTheDocument();
-    expect(
-      screen.getByRole("switch", { name: "自动体检" }),
-    ).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "自动体检" })).toHaveAttribute("aria-checked", "true");
     expect(screen.queryByText("Plain Channel")).not.toBeInTheDocument();
     // 官方付费 OpenCode 不进账号池体检
     expect(screen.queryByRole("option", { name: "OpenCode" })).not.toBeInTheDocument();
@@ -265,6 +262,57 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
     await waitFor(() => {
       expect(ledgerUrls.some((url) => url.includes("channel_id=9"))).toBe(true);
     });
+    expect(screen.getByRole("switch", { name: "自动体检" })).toHaveAttribute("aria-checked", "false");
+  });
+
+  it("自动体检开关只修改所选渠道，不影响其他渠道", async () => {
+    const updateBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/channel/proxy-accounts?")) return ledgerFor(url);
+      if (url.includes("/channel/update")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        updateBodies.push(body);
+        const isOld = body.id === 9;
+        return jsonResponse(
+          eligibleChannel({
+            id: Number(body.id),
+            name: isOld ? "OpenCode Free Old" : "OpenCode Free",
+            base_url: isOld ? "https://opencode.ai/zen" : "https://opencode.ai/inference",
+            auto_probe: body.auto_probe === true,
+          }),
+        );
+      }
+      if (url.includes("/channel/list")) {
+        return jsonResponse([
+          eligibleChannel({ auto_probe: true }),
+          eligibleChannel({ id: 9, name: "OpenCode Free Old", base_url: "https://opencode.ai/zen" }),
+        ]);
+      }
+      return jsonResponse(null);
+    }));
+
+    render(
+      <Wrapper>
+        <ProxyAccountsPage />
+      </Wrapper>,
+    );
+
+    await screen.findByText("opencode0a1b2c3d");
+    const user = userEvent.setup();
+    await user.selectOptions(screen.getByLabelText("体检渠道"), "9");
+    const autoProbeSwitch = screen.getByRole("switch", { name: "自动体检" });
+    expect(autoProbeSwitch).toHaveAttribute("aria-checked", "false");
+
+    await user.click(autoProbeSwitch);
+    await waitFor(() => expect(updateBodies).toEqual([{ id: 9, auto_probe: true }]));
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name: "自动体检" })).toHaveAttribute("aria-checked", "true"),
+    );
+
+    await user.selectOptions(screen.getByLabelText("体检渠道"), "7");
+    expect(screen.getByRole("switch", { name: "自动体检" })).toHaveAttribute("aria-checked", "true");
+    expect(updateBodies).toEqual([{ id: 9, auto_probe: true }]);
   });
 
   it("点击开始体检后按默认参数请求并渲染逐账号结论", async () => {
@@ -278,7 +326,6 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
       }
       if (url.includes("/channel/list")) return jsonResponse([eligibleChannel({})]);
       if (url.includes("/channel/proxy-accounts?")) return ledgerFor(url);
-      if (url.includes("/channel/proxy-accounts/auto-probe")) return jsonResponse({ enabled: false });
       return jsonResponse(null);
     }));
 
@@ -311,7 +358,6 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
       }
       if (url.includes("/channel/list")) return jsonResponse([eligibleChannel({})]);
       if (url.includes("/channel/proxy-accounts?")) return ledgerFor(url);
-      if (url.includes("/channel/proxy-accounts/auto-probe")) return jsonResponse({ enabled: false });
       return jsonResponse(null);
     }));
 
@@ -342,7 +388,6 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
       }
       if (url.includes("/channel/list")) return jsonResponse([eligibleChannel({})]);
       if (url.includes("/channel/proxy-accounts?")) return ledgerFor(url);
-      if (url.includes("/channel/proxy-accounts/auto-probe")) return jsonResponse({ enabled: false });
       return jsonResponse(null);
     }));
 
@@ -373,7 +418,7 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
 
   it("台账四态筛选、勾选账号与开关自动体检", async () => {
     const probeBodies: Array<Record<string, unknown>> = [];
-    const ledgerEnabled = true;
+    const updateBodies: Array<Record<string, unknown>> = [];
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("/channel/proxy-accounts/probe/")) return jsonResponse(jobDone);
@@ -382,14 +427,12 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
         return jsonResponse(jobStart);
       }
       if (url.includes("/channel/proxy-accounts?")) return ledgerFor(url);
-      if (url.includes("/channel/proxy-accounts/auto-probe")) {
-        if (init?.method === "POST") {
-          probeBodies.push(JSON.parse(String(init.body ?? "{}")));
-          return jsonResponse({ enabled: !ledgerEnabled });
-        }
-        return jsonResponse({ enabled: ledgerEnabled });
+      if (url.includes("/channel/update")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        updateBodies.push(body);
+        return jsonResponse(eligibleChannel({ auto_probe: body.auto_probe === true }));
       }
-      if (url.includes("/channel/list")) return jsonResponse([eligibleChannel({})]);
+      if (url.includes("/channel/list")) return jsonResponse([eligibleChannel({ auto_probe: true })]);
       return jsonResponse(null);
     }));
 
@@ -443,9 +486,13 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
     expect(screen.queryByText("opencode0d9e0f1a2")).not.toBeInTheDocument();
 
     // 开关自动体检
-    await user.click(screen.getByRole("switch"));
-    await waitFor(() => expect(probeBodies.length).toBeGreaterThanOrEqual(2));
-    expect(probeBodies[probeBodies.length - 1]).toEqual({ enabled: false });
+    const autoProbeSwitch = screen.getByRole("switch", { name: "自动体检" });
+    expect(autoProbeSwitch).toHaveAttribute("aria-checked", "true");
+    await user.click(autoProbeSwitch);
+    await waitFor(() => expect(updateBodies).toEqual([{ id: 7, auto_probe: false }]));
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name: "自动体检" })).toHaveAttribute("aria-checked", "false"),
+    );
   });
 
   it("台账删除账号后刷新列表", async () => {
@@ -453,7 +500,6 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("/channel/proxy-accounts?")) return ledgerFor(url);
-      if (url.includes("/channel/proxy-accounts/auto-probe")) return jsonResponse({ enabled: false });
       if (url.includes("/channel/proxy-accounts")) {
         deleteBodies.push(JSON.parse(String(init?.body ?? "{}")));
         return jsonResponse({ deleted: 1 });
@@ -487,7 +533,6 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
       }
       if (url.includes("/channel/list")) return jsonResponse([eligibleChannel({})]);
       if (url.includes("/channel/proxy-accounts?")) return ledgerFor(url);
-      if (url.includes("/channel/proxy-accounts/auto-probe")) return jsonResponse({ enabled: false });
       return jsonResponse(null);
     }));
 
@@ -517,7 +562,6 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("/channel/proxy-accounts?")) return ledgerFor(url);
-      if (url.includes("/channel/proxy-accounts/auto-probe")) return jsonResponse({ enabled: false });
       if (url.includes("/channel/proxy-accounts")) {
         deleteBodies.push(JSON.parse(String(init?.body ?? "{}")));
         return jsonResponse({ deleted: 2 });
@@ -600,7 +644,6 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes("/channel/list")) return jsonResponse([eligibleChannel({})]);
-      if (url.includes("/channel/proxy-accounts/auto-probe")) return jsonResponse({ enabled: false });
       if (url.includes("/channel/proxy-accounts?")) {
         return Promise.resolve(fail ? errorResponse("ledger down") : ledgerFor(url));
       }
@@ -640,7 +683,6 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
       const url = String(input);
       urls.push(url);
       if (url.includes("/channel/list")) return jsonResponse([keyedChannel]);
-      if (url.includes("/channel/proxy-accounts/auto-probe")) return jsonResponse({ enabled: false });
       return jsonResponse(null);
     }));
 
@@ -677,7 +719,6 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
         ledgerUrls.push(url);
         return ledgerFor(url);
       }
-      if (url.includes("/channel/proxy-accounts/auto-probe")) return jsonResponse({ enabled: false });
       if (url.includes("/channel/proxy-accounts/probe/")) return jsonResponse(jobDone);
       if (url.includes("/channel/proxy-accounts/probe")) {
         probeBodies.push(JSON.parse(String(init?.body ?? "{}")));
@@ -760,7 +801,6 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes("/channel/list")) return jsonResponse([keyedChannel]);
-      if (url.includes("/channel/proxy-accounts/auto-probe")) return jsonResponse({ enabled: false });
       return jsonResponse(null);
     }));
 
@@ -802,7 +842,6 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes("/channel/proxy-accounts?")) return jsonResponse(bigLedger);
-      if (url.includes("/channel/proxy-accounts/auto-probe")) return jsonResponse({ enabled: false });
       if (url.includes("/channel/list")) return jsonResponse([eligibleChannel({})]);
       return jsonResponse(null);
     }));

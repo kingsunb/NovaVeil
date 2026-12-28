@@ -282,7 +282,7 @@ func TestFetchOpenAIModelsOverridesOpencodeLaneUserAgent(t *testing.T) {
 		want     string
 	}{
 		{"v2 档覆盖陈旧 UA", "/inference", true, "opencode/latest/2.0.32/cli", model.OpencodeV2UserAgent()},
-		{"v1 档补官方 UA", "/zen", true, "", model.OpencodeV1UserAgent(model.UpstreamProtocolChat)},
+		{"旧 zen 路径统一用 v2 UA", "/zen", true, "", model.OpencodeV2UserAgent()},
 		{"非 zen 档保留静态 UA", "/v1", true, "opencode/latest/2.0.32/cli", "opencode/latest/2.0.32/cli"},
 		{"未开兼容保留静态 UA", "/inference", false, "opencode/latest/2.0.32/cli", "opencode/latest/2.0.32/cli"},
 	}

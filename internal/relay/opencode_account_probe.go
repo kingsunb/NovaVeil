@@ -331,19 +331,13 @@ func ocProbeRawRequest(format llm.APIFormat, channel model.Channel, modelName, d
 	if format != llm.APIFormatOpenAIChatCompletion || !isOpencodeFreeModel(channel, modelName) {
 		return newTestRequest(format, modelName, defaultTestMessage, 1)
 	}
-	lane := "v2"
-	if isOpencodeV1Lane(channel) {
-		lane = "v1"
-	}
-	body, err := ocProbeClientBody(lane, modelName, displayName, question, maxOutput)
+	body, err := ocProbeClientBody(modelName, displayName, question, maxOutput)
 	if err != nil {
 		return nil, err
 	}
 	headers := http.Header{"Content-Type": []string{"application/json"}}
-	if lane == "v2" {
-		// 官方 v2 客户端恒发项目号, 从不发 global。
-		headers.Set(opencodeProjectHeader, projectID)
-	}
+	// 官方 v2 客户端恒发项目号, 从不发 global。
+	headers.Set(opencodeProjectHeader, projectID)
 	// 官方客户端在 /inference 上带协议族段(MITM 实抓: POST /inference/openai/v1/...),
 	// 体检必须同形, 否则探针打的是上游不认的路径。
 	path := "/v1" + upstreamPath(format)
@@ -363,15 +357,12 @@ func ocProbeRawRequest(format llm.APIFormat, channel model.Channel, modelName, d
 	}, nil
 }
 
-//go:embed opencode_probe_v1.json
-var opencodeProbeV1JSON []byte
-
 //go:embed opencode_probe_v2.json
 var opencodeProbeV2JSON []byte
 
 // ocProbeTemplate 是官方客户端实抓的体检模板: 系统提示(含动态标记)与全量工具定义。
-// 2026-10-24 在本地抓包上游用 opencode 1.19.4(v1 档)与 2.1.4(v2 档)各发一条默认测试
-// 消息捕获; 工具定义与抓包原文逐字节一致, 系统提示仅模型/展示名/日期三处动态化。
+// 2026-10-24 在本地抓包上游用 opencode 2.1.4 发一条默认测试消息捕获;
+// 工具定义与抓包原文逐字节一致, 系统提示仅模型/展示名/日期三处动态化。
 type ocProbeTemplate struct {
 	System string          `json:"system"`
 	Tools  json.RawMessage `json:"tools"`
@@ -383,20 +374,17 @@ var (
 	ocProbeTemplatesErr  error
 )
 
-// loadOcProbeTemplates 解析两档体检模板, 解析失败在首次调用时固化为错误。
+// loadOcProbeTemplates 解析体检模板, 解析失败在首次调用时固化为错误。
 // system 字段归一为 CRLF: 官方 Windows 客户端实抓恒为 CRLF, LF 形态被上游拒绝。
 func loadOcProbeTemplates() (map[string]*ocProbeTemplate, error) {
 	ocProbeTemplatesOnce.Do(func() {
-		ocProbeTemplates = make(map[string]*ocProbeTemplate, 2)
-		for lane, raw := range map[string][]byte{"v1": opencodeProbeV1JSON, "v2": opencodeProbeV2JSON} {
-			var template ocProbeTemplate
-			if ocProbeTemplatesErr = json.Unmarshal(raw, &template); ocProbeTemplatesErr != nil {
-				return
-			}
-			template.System = strings.ReplaceAll(template.System, "\r\n", "\n")
-			template.System = strings.ReplaceAll(template.System, "\n", "\r\n")
-			ocProbeTemplates[lane] = &template
+		var template ocProbeTemplate
+		if ocProbeTemplatesErr = json.Unmarshal(opencodeProbeV2JSON, &template); ocProbeTemplatesErr != nil {
+			return
 		}
+		template.System = strings.ReplaceAll(template.System, "\r\n", "\n")
+		template.System = strings.ReplaceAll(template.System, "\n", "\r\n")
+		ocProbeTemplates = map[string]*ocProbeTemplate{"v2": &template}
 	})
 	return ocProbeTemplates, ocProbeTemplatesErr
 }
@@ -414,14 +402,14 @@ func newOcProbeProjectID() (string, error) {
 
 // ocProbeClientBody 按官方客户端实抓形态装配体检正文: 键序、参数、工具与抓包一致,
 // 仅模型、展示名、日期与用户消息按当次探测填充。maxOutput 非正时回退 64000。
-func ocProbeClientBody(lane, modelName, displayName, question string, maxOutput int) ([]byte, error) {
+func ocProbeClientBody(modelName, displayName, question string, maxOutput int) ([]byte, error) {
 	templates, err := loadOcProbeTemplates()
 	if err != nil {
 		return nil, err
 	}
-	template := templates[lane]
+	template := templates["v2"]
 	if template == nil {
-		return nil, fmt.Errorf("未知体检模板档位: %s", lane)
+		return nil, fmt.Errorf("缺少官方体检模板")
 	}
 	if maxOutput <= 0 {
 		maxOutput = opencodeProbeCompletionLimit
@@ -465,38 +453,15 @@ func ocProbeClientBody(lane, modelName, displayName, question string, maxOutput 
 		body = next
 		return nil
 	}
-	if lane == "v1" {
-		// v1 档(1.19.5)键序: model, max_tokens, reasoning_effort, messages, tools,
-		// tool_choice, stream, stream_options(2026-11-01 官方实抓)。
-		if err := set("model", modelName); err != nil {
-			return nil, err
-		}
-		if err := set("max_tokens", maxOutput); err != nil {
-			return nil, err
-		}
-		if err := set("reasoning_effort", "max"); err != nil {
-			return nil, err
-		}
-		if err := setRaw("messages", messages); err != nil {
-			return nil, err
-		}
-		if err := setRaw("tools", tools); err != nil {
-			return nil, err
-		}
-		if err := set("tool_choice", "auto"); err != nil {
-			return nil, err
-		}
-	} else {
-		// v2 档(2.1.4)键序: model, messages, tools, stream, stream_options, max_completion_tokens。
-		if err := set("model", modelName); err != nil {
-			return nil, err
-		}
-		if err := setRaw("messages", messages); err != nil {
-			return nil, err
-		}
-		if err := setRaw("tools", tools); err != nil {
-			return nil, err
-		}
+	// v2 档(2.1.4)键序: model, messages, tools, stream, stream_options, max_completion_tokens。
+	if err := set("model", modelName); err != nil {
+		return nil, err
+	}
+	if err := setRaw("messages", messages); err != nil {
+		return nil, err
+	}
+	if err := setRaw("tools", tools); err != nil {
+		return nil, err
 	}
 	if err := set("stream", true); err != nil {
 		return nil, err
@@ -504,16 +469,13 @@ func ocProbeClientBody(lane, modelName, displayName, question string, maxOutput 
 	if err := setRaw("stream_options", []byte(`{"include_usage":true}`)); err != nil {
 		return nil, err
 	}
-	if lane != "v1" {
-		if err := set("max_completion_tokens", maxOutput); err != nil {
-			return nil, err
-		}
+	if err := set("max_completion_tokens", maxOutput); err != nil {
+		return nil, err
 	}
 	return body, nil
 }
 
-// ocProbeDate 输出官方客户端的系统提示日期格式, 形如 Sun Nov 01 2026(日补零,
-// 2026-11-01 官方 1.19.5 实抓核实)。
+// ocProbeDate 输出官方客户端的系统提示日期格式, 形如 Sun Nov 01 2026(日补零)。
 func ocProbeDate(now time.Time) string {
 	return now.Format("Mon Jan 02 2006")
 }
@@ -556,7 +518,7 @@ func ocProbeChannelMaxOutput(channel model.Channel, modelName string) int {
 
 // ocProbeOne 钉住单个账号探测一次并归类结论, 结论同步写回台账。
 // 每次调用经 probeOnceWithAccount 铸全新的 opencode 会话号: 账号间、同账号复测间
-// 的 x-opencode-session(及镜像头与 v1 档 msg_ id)互不相同, 避免上游按会话聚合识别。
+// 的 x-opencode-session(及镜像头)互不相同, 避免上游按会话聚合识别。
 func ocProbeOne(ctx context.Context, channel model.Channel, modelName, displayName, projectID, keyID, account string, timeout time.Duration) AccountProbeResult {
 	result := AccountProbeResult{Account: account, Outcome: ocProbeOutcomeError}
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -781,19 +743,10 @@ func DeleteOpencodeAccountsFromLedger(channelID int, keyID string, accounts []st
 	return deleted, nil
 }
 
-// AutoProbeOpencodeAccounts 对启用 {account} 代理的免费档渠道执行体检。
-// 由后台任务每 24 小时调用; 开关(opencode_account_auto_probe)关闭时直接返回。
-// 普通渠道按到期列表体检; keyed 渠道每个 Key 每轮只体检其固定账号。
+// AutoProbeOpencodeAccounts 按渠道 auto_probe 开关执行自动体检。
 func AutoProbeOpencodeAccounts(ctx context.Context) error {
-	enabled, err := op.SettingGetBool(model.SettingKeyOpencodeAccountAutoProbe)
-	if err != nil {
-		return fmt.Errorf("读取自动体检开关失败: %w", err)
-	}
-	if !enabled {
-		return nil
-	}
 	for _, channel := range op.ChannelList() {
-		if !channel.Enabled || !proxyNeedsOpencodeAccount(channel) {
+		if !channel.AutoProbe || !channel.Enabled || !proxyNeedsOpencodeAccount(channel) {
 			continue
 		}
 		if isWarpProxy(channel) {

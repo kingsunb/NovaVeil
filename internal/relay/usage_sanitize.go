@@ -28,7 +28,7 @@ const suspiciousZeroEstimateSlack = 8192
 //   - 平凡请求豁免: 请求体不足 suspiciousZeroMinBodyBytes 字节, 或解析不出带非空文本的 messages
 //     (如空 ping 探活), 属正常现象, 不修复;
 //   - 其余情况(含 usage 为 nil 的失败请求)一律按当前模型密度估算输入 token,
-//     并以请求体字节数派生的上界夹击防异常放大, 重算 TotalTokens。
+//     仅对正文估算按请求体字节数夹击，固定提示开销全额保留，重算 TotalTokens。
 //     失败请求上游不回 usage, 但请求量确实发出去了, 估算是日志里唯一能给出的输入规模。
 //
 // 返回值为深拷贝, 不改动调用方传入的原对象; 不修复时原样透传入参指针。
@@ -63,9 +63,15 @@ func sanitizeUsage(usage *llm.Usage, requestBody string, density op.TokenDensity
 	fixed.PromptModalityTokenDetails = slices.Clone(fixed.PromptModalityTokenDetails)
 	fixed.CompletionModalityTokenDetails = slices.Clone(fixed.CompletionModalityTokenDetails)
 
-	estimated := int64(density.EstimateTokens(estimateRequestTokensText(requestBody)))
+	baseTokens := estimateRequestTokensText(requestBody)
+	estimated := int64(density.EstimateTokens(baseTokens))
 	estimated = max(int64(1), estimated)
-	estimated = min(estimated, int64(len(requestBody))*2+suspiciousZeroEstimateSlack)
+	variableEstimate := int64(op.EstimateTokensFromFit(baseTokens, density.Density, 0))
+	fixedPortion := max(int64(0), estimated-variableEstimate)
+	variableLimit := int64(len(requestBody))*2 + suspiciousZeroEstimateSlack
+	if variableEstimate > variableLimit {
+		estimated = variableLimit + fixedPortion
+	}
 	fixed.PromptTokens = estimated
 	fixed.TotalTokens = estimated + fixed.CompletionTokens
 	return &fixed, true

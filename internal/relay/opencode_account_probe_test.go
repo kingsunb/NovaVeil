@@ -332,13 +332,10 @@ func TestOpencodeAccountLedgerStates(t *testing.T) {
 	}
 }
 
-// ocProbeExpectedV1Tools / ocProbeExpectedV2Tools 是官方客户端实抓的核心工具名与顺序
+// ocProbeExpectedV2Tools 是官方客户端实抓的核心工具名与顺序
 // (2026-11-01 起 chrome-devtools 系列移除, 模板回归纯官方核心集;
 // 2026-11-17 按 2.3.0 实抓补 experimental_image_generate)。
-var (
-	ocProbeExpectedV1Tools = []string{"bash", "edit", "glob", "grep", "question", "read", "skill", "task", "todowrite", "webfetch", "websearch", "write"}
-	ocProbeExpectedV2Tools = []string{"edit", "experimental_image_generate", "glob", "grep", "question", "read", "shell", "skill", "subagent", "webfetch", "websearch", "write", "execute"}
-)
+var ocProbeExpectedV2Tools = []string{"edit", "experimental_image_generate", "glob", "grep", "question", "read", "shell", "skill", "subagent", "webfetch", "websearch", "write", "execute"}
 
 // topLevelJSONKeys 按出现顺序返回 JSON 对象的顶层键。
 func topLevelJSONKeys(t *testing.T, body []byte) []string {
@@ -364,31 +361,20 @@ func topLevelJSONKeys(t *testing.T, body []byte) []string {
 
 // assertClientFormBody 断言体检正文与官方客户端实抓形态一致: 键序、系统提示动态段、
 // 全量工具、流式参数与测试消息。
-func assertClientFormBody(t *testing.T, body []byte, lane string, modelName, displayName string) {
+func assertClientFormBody(t *testing.T, body []byte, modelName, displayName string) {
 	t.Helper()
 	wantKeys := []string{"model", "messages", "tools", "stream", "stream_options", "max_completion_tokens"}
-	if lane == "v1" {
-		wantKeys = []string{"model", "max_tokens", "reasoning_effort", "messages", "tools", "tool_choice", "stream", "stream_options"}
-	}
 	if keys := topLevelJSONKeys(t, body); strings.Join(keys, ",") != strings.Join(wantKeys, ",") {
-		t.Fatalf("%s 档键序异常: %v", lane, keys)
+		t.Fatalf("键序异常: %v", keys)
 	}
 	if got := gjson.GetBytes(body, "model").String(); got != modelName {
 		t.Fatalf("model 异常: %q", got)
 	}
 	system := gjson.GetBytes(body, "messages.0.content").String()
-	if lane == "v1" {
-		if !strings.Contains(system, "You are opencode") ||
-			!strings.Contains(system, "the model named "+modelName+".") ||
-			!strings.Contains(system, "opencode/"+modelName) {
-			t.Fatalf("v1 系统提示缺少模型动态段")
-		}
-	} else {
-		if !strings.Contains(system, "You are an AI agent running in OpenCode") ||
-			!strings.Contains(system, "- Name: "+displayName) ||
-			!strings.Contains(system, "- Model ID: "+modelName) {
-			t.Fatalf("v2 系统提示缺少模型动态段")
-		}
+	if !strings.Contains(system, "You are an AI agent running in OpenCode") ||
+		!strings.Contains(system, "- Name: "+displayName) ||
+		!strings.Contains(system, "- Model ID: "+modelName) {
+		t.Fatalf("系统提示缺少模型动态段")
 	}
 	if !regexp.MustCompile(`Today's date: (Sun|Mon|Tue|Wed|Thu|Fri|Sat) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{1,2} \d{4}`).MatchString(system) {
 		t.Fatalf("系统提示缺少当日日期: %q", system[len(system)-300:])
@@ -406,75 +392,52 @@ func assertClientFormBody(t *testing.T, body []byte, lane string, modelName, dis
 		t.Fatalf("messages.1.role 异常: %q", role)
 	}
 	wantTools := ocProbeExpectedV2Tools
-	if lane == "v1" {
-		wantTools = ocProbeExpectedV1Tools
-	}
 	var gotTools []string
 	for _, tool := range gjson.GetBytes(body, "tools").Array() {
 		gotTools = append(gotTools, tool.Get("function.name").String())
 	}
 	if strings.Join(gotTools, ",") != strings.Join(wantTools, ",") {
-		t.Fatalf("%s 档工具集异常: %v", lane, gotTools)
+		t.Fatalf("工具集异常: %v", gotTools)
 	}
 	if !gjson.GetBytes(body, "stream").Bool() || !gjson.GetBytes(body, "stream_options.include_usage").Bool() {
 		t.Fatalf("流式参数异常")
 	}
-	limitField := "max_completion_tokens"
-	if lane == "v1" {
-		limitField = "max_tokens"
-		if got := gjson.GetBytes(body, "tool_choice").String(); got != "auto" {
-			t.Fatalf("v1 档 tool_choice 异常: %q", got)
-		}
-	}
-	if got := gjson.GetBytes(body, limitField).Int(); got != 64000 {
-		t.Fatalf("%s 异常: %d", limitField, got)
+	if got := gjson.GetBytes(body, "max_completion_tokens").Int(); got != 64000 {
+		t.Fatalf("max_completion_tokens 异常: %d", got)
 	}
 	phrase := "on Linux using bash"
 	if runtime.GOOS == "windows" {
 		phrase = "on Windows using bash"
 	}
-	if !strings.Contains(string(body), phrase) && lane == "v2" {
+	if !strings.Contains(string(body), phrase) {
 		t.Fatalf("shell 工具描述平台口径异常")
 	}
 }
 
 // TestOcProbeRawRequestMatchesRealClient 验证免费档体检请求与官方客户端实抓形态一致。
-// 2026-10-26 起两条形态都打 /inference, 路径带协议族段(官方实抓 POST /inference/openai/v1/...)。
+// 路径带协议族段(官方实抓 POST /inference/openai/v1/...)。
 func TestOcProbeRawRequestMatchesRealClient(t *testing.T) {
-	cases := []struct {
-		lane    string
-		baseURL string
-	}{
-		{"v1", "http://opencode.test/inference"},
-		{"v2", "http://opencode.test/inference"},
-	}
 	// 项目号由体检计划铸好后传入, 固定合法值断言原样透传。
 	projectID := strings.Repeat("ab", 20)
-	for _, c := range cases {
-		channel := model.Channel{
-			Type:           model.ChannelProviderOpenAI,
-			BaseURL:        c.baseURL,
-			IsFree:         true,
-			OpencodeCompat: true,
-			OpencodeLane:   c.lane,
-			Models:         []model.ChannelModel{{Name: "probe-free-model"}},
-		}
-		raw, err := ocProbeRawRequest(llm.APIFormatOpenAIChatCompletion, channel, "probe-free-model", "Probe Free Model", projectID, defaultTestMessage, 0)
-		if err != nil {
-			t.Fatalf("%s 档构造失败: %v", c.lane, err)
-		}
-		if raw.Path != "/openai/v1/chat/completions" {
-			t.Fatalf("%s 档路径异常: %q", c.lane, raw.Path)
-		}
-		if c.lane == "v2" {
-			if got := raw.Headers.Get(opencodeProjectHeader); got != projectID {
-				t.Fatalf("v2 档项目号应原样透传: %q", got)
-			}
-		} else if raw.Headers.Get(opencodeProjectHeader) != "" {
-			t.Fatal("v1 档不应携带项目号头")
-		}
-		assertClientFormBody(t, raw.Body, c.lane, "probe-free-model", "Probe Free Model")
+	channel := model.Channel{
+		Type:           model.ChannelProviderOpenAI,
+		BaseURL:        "http://opencode.test/inference",
+		IsFree:         true,
+		OpencodeCompat: true,
+		OpencodeLane:   "v2",
+		Models:         []model.ChannelModel{{Name: "probe-free-model"}},
 	}
+	raw, err := ocProbeRawRequest(llm.APIFormatOpenAIChatCompletion, channel, "probe-free-model", "Probe Free Model", projectID, defaultTestMessage, 0)
+	if err != nil {
+		t.Fatalf("构造失败: %v", err)
+	}
+	if raw.Path != "/openai/v1/chat/completions" {
+		t.Fatalf("路径异常: %q", raw.Path)
+	}
+	if got := raw.Headers.Get(opencodeProjectHeader); got != projectID {
+		t.Fatalf("项目号应原样透传: %q", got)
+	}
+	assertClientFormBody(t, raw.Body, "probe-free-model", "Probe Free Model")
 
 	// 非免费模型回退极小请求, 模型级输出上限在免费档透传。
 	channel := model.Channel{Type: model.ChannelProviderOpenAI, BaseURL: "http://opencode.test/inference", Models: []model.ChannelModel{{Name: "paid-model", MaxOutput: 12345}}}
@@ -529,19 +492,12 @@ func TestNewOcProbeProjectID(t *testing.T) {
 // TestOcProbeClientBodyShapingIdempotent 验证免费档整形对实抓模板幂等:
 // 出站正文不会被整形层二次改写, 与上游逐字节门禁的口径锁定。
 func TestOcProbeClientBodyShapingIdempotent(t *testing.T) {
-	v1Body, err := ocProbeClientBody("v1", "probe-free-model", "", defaultTestMessage, 0)
+	body, err := ocProbeClientBody("probe-free-model", "", defaultTestMessage, 0)
 	if err != nil {
-		t.Fatalf("v1 模板构造失败: %v", err)
+		t.Fatalf("模板构造失败: %v", err)
 	}
-	if shaped, _, _ := shapeOpencodeFreeBody(v1Body, true, model.UpstreamProtocolChat); string(shaped) != string(v1Body) {
-		t.Fatal("v1 档整形不应改写体检模板")
-	}
-	v2Body, err := ocProbeClientBody("v2", "probe-free-model", "", defaultTestMessage, 0)
-	if err != nil {
-		t.Fatalf("v2 模板构造失败: %v", err)
-	}
-	if shaped, _, _ := shapeOpencodeFreeBody(v2Body, false, model.UpstreamProtocolChat); string(shaped) != string(v2Body) {
-		t.Fatal("v2 档整形不应改写体检模板")
+	if shaped, _, _ := shapeOpencodeFreeBody(body, model.UpstreamProtocolChat); string(shaped) != string(body) {
+		t.Fatal("整形不应改写体检模板")
 	}
 }
 
@@ -618,7 +574,7 @@ func TestProbeOpencodeAccountsSendsClientFormAndUniqueSessions(t *testing.T) {
 		if request.Header.Get("traceparent") == "" || request.Header.Get("b3") == "" {
 			t.Fatal("v2 免费档应携带追踪头")
 		}
-		assertClientFormBody(t, request.Body, "v2", modelName, "Probe Free Model")
+		assertClientFormBody(t, request.Body, modelName, "Probe Free Model")
 	}
 
 	// 复测同账号应铸新项目号: 免费档按项目身份记账, 固定号会累积误判。
@@ -838,6 +794,64 @@ func TestOpencodeAutoProbeDueAccounts(t *testing.T) {
 	}
 	if got := ocAutoProbeDueAccounts(many, now, 24*time.Hour); len(got) != ocAutoProbeMaxPerChannel {
 		t.Fatalf("应按上限截断: %d", len(got))
+	}
+}
+
+// TestAutoProbeOpencodeAccountsOnlyProbesEnabledChannels 只体检开启自动体检的渠道。
+func TestAutoProbeOpencodeAccountsOnlyProbesEnabledChannels(t *testing.T) {
+	ocProbePinQuestion(t)
+	setupFailoverTest(t)
+	originalCatalog := opencodeProbeCatalog
+	opencodeProbeCatalog = func(context.Context, model.Channel) (map[string]helper.OpencodeModelInfo, error) {
+		return map[string]helper.OpencodeModelInfo{}, nil
+	}
+	t.Cleanup(func() { opencodeProbeCatalog = originalCatalog })
+	probe := newOpencodeProxyProbe(t, func(string) (int, []byte) {
+		return http.StatusOK, probeChatOKBody()
+	})
+	enabledChannel := createOpencodeProxyTestChannel(t, probe.template)
+	disabledChannel := createOpencodeProxyTestChannel(t, probe.template)
+	enabled := true
+	if _, err := op.ChannelUpdate(&model.ChannelUpdateRequest{ID: enabledChannel.ID, AutoProbe: &enabled}, context.Background()); err != nil {
+		t.Fatalf("开启渠道自动体检失败: %v", err)
+	}
+	if err := op.UpsertOpencodeGeneratedAccounts(enabledChannel.ID, []string{"auto-probe-enabled"}); err != nil {
+		t.Fatalf("写开启渠道台账失败: %v", err)
+	}
+	if err := op.UpsertOpencodeGeneratedAccounts(disabledChannel.ID, []string{"auto-probe-disabled"}); err != nil {
+		t.Fatalf("写关闭渠道台账失败: %v", err)
+	}
+
+	if err := AutoProbeOpencodeAccounts(context.Background()); err != nil {
+		t.Fatalf("自动体检失败: %v", err)
+	}
+
+	seen := probe.seenAccounts()
+	if len(seen) != 1 || seen[0] != "auto-probe-enabled" {
+		t.Fatalf("应只体检开启自动体检的渠道账号, 实际 %v", seen)
+	}
+	disabledRows, err := op.LoadOpencodeProxyAccounts(disabledChannel.ID)
+	if err != nil || len(disabledRows) != 1 {
+		t.Fatalf("读取关闭渠道台账失败: rows=%+v err=%v", disabledRows, err)
+	}
+	if !disabledRows[0].LastProbeAt.IsZero() || disabledRows[0].LastProbeOutcome != "" {
+		t.Fatalf("关闭自动体检的渠道不应被体检: %+v", disabledRows[0])
+	}
+	enabledRows, err := op.LoadOpencodeProxyAccounts(enabledChannel.ID)
+	if err != nil || len(enabledRows) != 1 {
+		t.Fatalf("读取开启渠道台账失败: rows=%+v err=%v", enabledRows, err)
+	}
+	if enabledRows[0].LastProbeOutcome != model.OpencodeAccountOutcomeHealthy {
+		t.Fatalf("开启自动体检的渠道应完成体检: %+v", enabledRows[0])
+	}
+
+	disabled := false
+	if _, err := op.ChannelUpdate(&model.ChannelUpdateRequest{ID: enabledChannel.ID, AutoProbe: &disabled}, context.Background()); err != nil {
+		t.Fatalf("关闭渠道自动体检失败: %v", err)
+	}
+	updated, err := op.ChannelGet(enabledChannel.ID)
+	if err != nil || updated.AutoProbe {
+		t.Fatalf("关闭后渠道缓存应同步为 false: channel=%+v err=%v", updated, err)
 	}
 }
 

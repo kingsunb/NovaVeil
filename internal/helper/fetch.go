@@ -277,15 +277,10 @@ func applyOpencodeCompatHeaders(req *http.Request, channel model.Channel) {
 	req.Header.Set("x-opencode-session-id", session)
 }
 
-// applyOpencodeLaneUserAgent 按 OpenCode 免费档档位覆盖同步请求的 User-Agent:
+// applyOpencodeLaneUserAgent 覆盖 OpenCode 免费档同步请求的 User-Agent:
 // 存量渠道静态 custom_header 可能停留在旧版本号, 与 relay 转发路径的动态覆盖同口径。
-// 同步无模型上下文, v1 按 chat 协议回退, 与 relay 缺省分支一致。
 func applyOpencodeLaneUserAgent(req *http.Request, channel model.Channel) {
 	if !channel.OpencodeCompat || model.OpenCodeTier(channel.BaseURL) != "zen" {
-		return
-	}
-	if model.OpencodeLaneOf(channel) == "v1" {
-		req.Header.Set("User-Agent", model.OpencodeV1UserAgent(model.UpstreamProtocolChat))
 		return
 	}
 	req.Header.Set("User-Agent", model.OpencodeV2UserAgent())

@@ -215,6 +215,8 @@ export function downloadJson(filename: string, data: unknown) {
   downloadText(filename, JSON.stringify(data, null, 2), "application/json");
 }
 
+const DOWNLOAD_URL_REVOKE_DELAY_MS = 1000;
+
 /** 触发浏览器下载原始文本（用于后端的纯文本导出接口）。 */
 export function downloadText(
   filename: string,
@@ -226,8 +228,14 @@ export function downloadText(
   const a = document.createElement("a");
   a.href = url;
   a.download = filename;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 0);
+  a.style.display = "none";
+  document.body.appendChild(a);
+  try {
+    a.click();
+  } finally {
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), DOWNLOAD_URL_REVOKE_DELAY_MS);
+  }
 }
 
 /**

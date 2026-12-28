@@ -566,6 +566,7 @@ describe("<SettingsPage /> 上下文密度", () => {
               channel_name: "opencode-free",
               model: "deepseek-v4.1-flash-free",
               density: 0.87,
+              fixed_tokens: 12345,
               sample_count: 2,
               updated_at: "2026-11-19T03:00:00Z",
             },
@@ -581,7 +582,14 @@ describe("<SettingsPage /> 上下文密度", () => {
     expect(
       await screen.findByText("deepseek-v4.1-flash-free"),
     ).toBeInTheDocument();
+    expect(
+      screen.getByRole("columnheader", { name: "固定开销" }),
+    ).toBeInTheDocument();
     expect(screen.getByText("0.8700")).toBeInTheDocument();
+    expect(screen.getByText("12,345")).toBeInTheDocument();
+    expect(
+      screen.getByText(/最多 24 条样本做重复中位数稳健回归/),
+    ).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "清除" }));
     await user.click(screen.getByRole("button", { name: "再次点击确认" }));
@@ -677,5 +685,186 @@ describe("<SettingsPage /> Codex 版本检测", () => {
     await user.click(toggle);
     await waitFor(() => expect(posts).toContain("auto-sync:true"));
     await waitFor(() => expect(toggle).toBeChecked());
+  });
+
+  it("立即检测成功后失效设置列表，返回 Header 模板可见新版本", async () => {
+    const user = userEvent.setup();
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
+    });
+    let renderedVersion = "0.180.0";
+    let listCalls = 0;
+    const initialStatus = {
+      current_version: "0.180.0",
+      builtin_version: "0.180.0",
+      latest_version: "0.180.0",
+      applied_version: "",
+      checked_at: 1_800_000_000_000,
+      last_error: "",
+      auto_sync: true,
+      update_available: false,
+    };
+    const checkedStatus = {
+      ...initialStatus,
+      current_version: "0.181.0",
+      latest_version: "0.181.0",
+      applied_version: "0.181.0",
+    };
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      const path = String(url);
+      if (
+        path.endsWith("/setting/list") &&
+        (!init?.method || init.method === "GET")
+      ) {
+        listCalls += 1;
+        return Promise.resolve(
+          jsonOk([
+            {
+              key: "header_templates",
+              value: JSON.stringify([
+                {
+                  name: "codex",
+                  headers: [
+                    {
+                      header_key: "user-agent",
+                      header_value: `codex-tui/${renderedVersion}`,
+                    },
+                  ],
+                },
+              ]),
+            },
+          ]),
+        );
+      }
+      if (
+        path.endsWith("/setting/codex-version/check") &&
+        init?.method === "POST"
+      ) {
+        renderedVersion = "0.181.0";
+        return Promise.resolve(jsonOk(checkedStatus));
+      }
+      if (path.endsWith("/setting/codex-version")) {
+        return Promise.resolve(
+          jsonOk(renderedVersion === "0.180.0" ? initialStatus : checkedStatus),
+        );
+      }
+      return Promise.resolve(jsonOk(null));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <Wrapper client={client}>
+        <SettingsPage />
+      </Wrapper>,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Header 模板" }));
+    expect(
+      await screen.findByDisplayValue("codex-tui/0.180.0"),
+    ).toBeInTheDocument();
+    expect(listCalls).toBe(1);
+
+    await user.click(screen.getByRole("button", { name: "Codex 版本" }));
+    const checkButton = await screen.findByRole("button", {
+      name: "立即检测",
+    });
+    await user.click(checkButton);
+    await waitFor(() => expect(renderedVersion).toBe("0.181.0"));
+    await waitFor(() => expect(checkButton).not.toBeDisabled());
+
+    await user.click(screen.getByRole("button", { name: "Header 模板" }));
+    expect(
+      await screen.findByDisplayValue("codex-tui/0.181.0"),
+    ).toBeInTheDocument();
+    expect(listCalls).toBe(2);
+  });
+
+  it("应用、检测与自动同步共用忙碌态，任一提交挂起时其余控件禁用", async () => {
+    const user = userEvent.setup();
+    let status = {
+      current_version: "0.180.0",
+      builtin_version: "0.180.0",
+      latest_version: "0.181.0",
+      applied_version: "",
+      checked_at: 1_800_000_000_000,
+      last_error: "",
+      auto_sync: false,
+      update_available: true,
+    };
+    const pending: Record<string, (response: Response) => void> = {};
+    const defer = (name: string) =>
+      new Promise<Response>((resolve) => {
+        pending[name] = resolve;
+      });
+    const autoSyncPending = defer("auto");
+    const checkPending = defer("check");
+    const applyPending = defer("apply");
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      const path = String(url);
+      if (
+        path.endsWith("/setting/codex-version/auto-sync") &&
+        init?.method === "POST"
+      ) {
+        return autoSyncPending;
+      }
+      if (
+        path.endsWith("/setting/codex-version/check") &&
+        init?.method === "POST"
+      ) {
+        return checkPending;
+      }
+      if (
+        path.endsWith("/setting/codex-version/apply") &&
+        init?.method === "POST"
+      ) {
+        return applyPending;
+      }
+      if (path.endsWith("/setting/codex-version")) {
+        return Promise.resolve(jsonOk(status));
+      }
+      return Promise.resolve(jsonOk(null));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<SettingsPage />, { wrapper: Wrapper });
+
+    await user.click(screen.getByRole("button", { name: "Codex 版本" }));
+    expect(await screen.findByText("发现新版本 0.181.0")).toBeInTheDocument();
+    const checkButton = screen.getByRole("button", { name: "立即检测" });
+    const applyButton = screen.getByRole("button", { name: "应用最新版本" });
+    const toggle = screen.getByRole("switch", { name: "自动同步 Codex 模板版本" });
+
+    await user.click(toggle);
+    await waitFor(() => expect(toggle).toBeDisabled());
+    expect(checkButton).toBeDisabled();
+    expect(applyButton).toBeDisabled();
+    status = { ...status, auto_sync: true };
+    pending.auto!(jsonOk(status));
+    await waitFor(() => expect(toggle).toBeChecked());
+    await waitFor(() => expect(toggle).not.toBeDisabled());
+    expect(checkButton).toBeEnabled();
+    expect(applyButton).toBeEnabled();
+
+    await user.click(checkButton);
+    await waitFor(() => expect(checkButton).toBeDisabled());
+    expect(applyButton).toBeDisabled();
+    expect(toggle).toBeDisabled();
+    pending.check!(jsonOk(status));
+    await waitFor(() => expect(checkButton).not.toBeDisabled());
+    expect(applyButton).toBeEnabled();
+    expect(toggle).toBeEnabled();
+
+    await user.click(applyButton);
+    await waitFor(() => expect(applyButton).toBeDisabled());
+    expect(checkButton).toBeDisabled();
+    expect(toggle).toBeDisabled();
+    status = {
+      ...status,
+      current_version: "0.181.0",
+      applied_version: "0.181.0",
+      update_available: false,
+    };
+    pending.apply!(jsonOk(status));
+    await waitFor(() => expect(checkButton).not.toBeDisabled());
+    await waitFor(() => expect(toggle).not.toBeDisabled());
+    expect(applyButton).toBeDisabled();
   });
 });

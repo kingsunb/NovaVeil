@@ -8,12 +8,12 @@ Status: implemented
 
 ## 决定
 
-1. 出厂 codex 模板的 User-Agent 使用两处 `{codex_version}` 占位符，内置常量 `CodexTemplateVersion = "0.180.0"` 作为离线兜底；`model.RenderHeaderTemplates` 在对外读取时渲染，`model.NormalizeHeaderTemplates` 在保存、启动缓存迁移、备份导入时把旧出厂形态字面量转回占位符。识别规则只匹配完整的出厂 User-Agent 形态且两处版本号一致，其他 User-Agent 原样保留。
+1. 出厂 codex 模板的 User-Agent 使用两处 `{codex_version}` 占位符，内置常量 `CodexTemplateVersion = "0.180.0"` 作为离线兜底；`model.RenderHeaderTemplates` 在对外读取时渲染，`model.NormalizeHeaderTemplates` 在保存、启动缓存迁移、备份导入时把旧出厂形态字面量转回占位符。规范化只作用于名称严格为 `codex` 的模板，且只匹配完整的出厂 User-Agent 形态与两处一致的版本号；改名或复制的自定义模板即使 User-Agent 形态相同也不改写。
 2. `SettingGetString` / `SettingList` 对外返回渲染后的模板，缓存和数据库保存规范化后的占位符形态；`settingRefreshCache` 在启动时把已部署环境的旧字面量规范化并加密回写，因此升级程序后旧部署无需改设置即生效。
-3. 远程版本解析独立于模板内容：`codex_version_state` 保存最新检测版本、已应用版本、检测时间与上次错误，`codex_version_auto_sync` 保存自动同步开关（默认关闭）。当前有效版本取内置常量与已应用远程版本的较大者，避免上游回退或程序升级导致版本倒退。状态更新与开关切换在 `op` 的互斥锁内串行，防止检测结果、手动应用和自动同步互相覆盖。
-4. 新增 `internal/helper/codex_version.go` 负责上游检测，后台任务 `TaskCodexVersionCheck` 每 24 小时运行一次并在启动时按上次检测时间最多补检一次；检测先查 npm `@openai/codex` 最新版，失败回退 GitHub Release；配置全局代理时复用系统代理客户端；只接受严格三段数字版本号。检测失败记录错误和失败时间，不清空上次成功版本或已应用版本。同一时刻由互斥锁保证只有一个检测请求，启动补检在持锁后复核到期。
-5. 设置页新增「Codex 版本」区域：展示当前模板版本、内置兜底版本、最新检测版本、上次检测时间和错误；「立即检测」触发检测，「应用最新版本」把手动同步结果写入已应用版本，「自动同步」开启时检测到更高版本自动应用，关闭时只提示。开启自动同步时会立即应用此前已检测到的更高版本。
-6. 专用接口为 `GET /api/v1/setting/codex-version`、`POST /api/v1/setting/codex-version/check`、`POST /api/v1/setting/codex-version/apply`、`POST /api/v1/setting/codex-version/auto-sync`；普通 `/setting/set` 拒绝直接改写 `codex_version_state`，该键由内部检测、应用逻辑或备份导入维护。
+3. 远程版本解析独立于模板内容：`codex_version_state` 保存最新检测版本、已应用版本、检测时间与上次错误，`codex_version_auto_sync` 保存自动同步开关（默认关闭）。当前有效版本取内置常量与已应用远程版本的较大者，避免上游回退或程序升级导致版本倒退。状态更新与开关切换在 `op` 的互斥锁内串行，防止检测结果、手动应用和自动同步互相覆盖；开启自动同步需要同时写入版本状态与开关时，两项设置在同一数据库事务内提交，任一写入失败全部回滚，提交后才统一刷新缓存。
+4. 新增 `internal/helper/codex_version.go` 负责上游检测：后台任务 `TaskCodexVersionCheck` 每小时唤醒一次，检查距上次检测是否已满 24 小时，启动时也按该规则补检一次，因此最迟在到期后约一小时执行。检测先查 npm `@openai/codex` 最新版，失败回退 GitHub Release；两个来源各自使用独立的 20 秒超时，只有父 `context` 取消才中止回退；单次检测总超时 45 秒，单个来源响应体上限 4 MiB。配置全局代理时复用系统代理客户端；只接受严格三段数字版本号。检测失败记录错误和失败时间，不清空上次成功版本或已应用版本；调用方主动取消（`context.Canceled`）时不记录失败时间，避免手动检测中断占用后续 24 小时自动重试窗口，父上下文超时、内部总超时与上游错误仍记录失败。同一时刻由互斥锁保证只有一个检测请求，启动补检在持锁后复核到期。
+5. 设置页新增「Codex 版本」区域：展示当前模板版本、内置兜底版本、最新检测版本、上次检测时间和错误；「立即检测」触发检测，「应用最新版本」把手动同步结果写入已应用版本，「自动同步」开启时检测到更高版本自动应用，关闭时只提示。开启自动同步时把此前已检测到的更高版本状态与开关放入同一事务，任一写入失败都会回滚，不出现版本已应用但开关未开启；检测、应用与自动同步共用互斥忙碌态，任一提交未完成时其余控件禁用；检测成功后同时失效设置列表，避免自动同步已应用的新版本在模板页仍显示旧值。侧栏与区域文案统一走 locale。
+6. 专用接口为 `GET /api/v1/setting/codex-version`、`POST /api/v1/setting/codex-version/check`、`POST /api/v1/setting/codex-version/apply`、`POST /api/v1/setting/codex-version/auto-sync`；普通 `/setting/set` 同时拒绝直接改写 `codex_version_state` 与 `codex_version_auto_sync`，这两个键由内部检测、应用逻辑或备份导入维护。检测接口失败时以 502 和真实上游/超时原因回显给管理员排障，同时照常写服务端错误日志；普通 API 客户端路径仍走通用错误兜底。
 
 ## 备选方案
 
@@ -25,11 +25,11 @@ Status: implemented
 ## 后果
 
 - **收益**：升级二进制后已部署环境的 codex 模板自动使用当前有效版本；离线时使用内置兜底版本；检测或同步失败不影响已有模板；用户自定义模板和非出厂形态 User-Agent 不被覆盖。
-- **代价与已知上限**：只有出厂形态的 codex User-Agent 能保持动态，用户手动改过形态的固定值不会自动更新；已一键填充到渠道 `custom_header` 的旧字面量不会被自动改写，需要重新应用模板；版本状态为进程内定时任务维护，未运行服务时不会主动检测。
+- **代价与已知上限**：规范化只回写名称严格为 `codex` 且符合出厂形态的旧字面量；改名或复制的模板保存后的固定值不会自动更新，用户手动改过形态时也保持原样；已一键填充到渠道 `custom_header` 的旧字面量不会被自动改写，需要重新应用模板；版本状态为进程内定时任务维护，未运行服务时不会主动检测，运行时检测最迟在 24 小时到期后约一小时执行。
 - 重访信号：官方版本源变更或 npm 持续不可用、需要支持预发布版本或更多客户端动态版本时，再扩展版本源与多模板占位符。
 
 ## 验证
 
-- `go test ./internal/model/... ./internal/op/... ./internal/helper/...`
+- `go test ./internal/model/... ./internal/op/... ./internal/helper/... ./internal/task/... ./internal/server/handlers/...`
 - `cd web-next && pnpm typecheck && pnpm test -- src/pages/Settings.test.tsx`
 - `pnpm verify-notes`

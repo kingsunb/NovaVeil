@@ -165,7 +165,7 @@ func ocClientPath(format llm.APIFormat) string {
 	}
 }
 
-func ocFreePassthroughChannel(serverURL, lane string) model.Channel {
+func ocFreePassthroughChannel(serverURL string) model.Channel {
 	return model.Channel{
 		ID:           1,
 		Name:         "oc-passthrough",
@@ -173,11 +173,11 @@ func ocFreePassthroughChannel(serverURL, lane string) model.Channel {
 		BaseURL:      serverURL + "/zen",
 		Key:          "test-key",
 		IsFree:       true,
-		OpencodeLane: lane,
+		OpencodeLane: "v2",
 	}
 }
 
-func ocFreeConvertedChannel(serverURL, lane string) model.Channel {
+func ocFreeConvertedChannel(serverURL string) model.Channel {
 	return model.Channel{
 		ID:           2,
 		Name:         "oc-converted",
@@ -185,7 +185,7 @@ func ocFreeConvertedChannel(serverURL, lane string) model.Channel {
 		BaseURL:      serverURL + "/zen",
 		Key:          "test-key",
 		IsFree:       true,
-		OpencodeLane: lane,
+		OpencodeLane: "v2",
 	}
 }
 
@@ -212,74 +212,72 @@ func ocContainsToolName(data []byte, name string) bool {
 }
 
 func TestOpencodePassthroughChatKeepsClientContract(t *testing.T) {
-	for _, lane := range []string{"v1", "v2"} {
-		for _, stream := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/stream=%t", lane, stream), func(t *testing.T) {
-				upstream := newOCTestUpstream(t, func(body []byte) string {
-					alias, ok := ocIdentityAlias(body)
-					if !ok {
-						t.Errorf("上游请求缺少身份别名: %s", body)
-					}
-					return ocChatSSE("identity:"+alias, ocExpectWireName("ReadFile"), `{"diff":"client"}`)
-				})
-				channel := ocFreePassthroughChannel(upstream.server.URL, lane)
-				body := ocChatClientBody(stream)
-				original := append([]byte(nil), body...)
-				format := llm.APIFormatOpenAIChatCompletion
-				outbound, _, err := buildOutbound(channel, &model.ChannelModel{Name: "x-free"}, format)
-				if err != nil {
-					t.Fatalf("构造出站转换器失败: %v", err)
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			upstream := newOCTestUpstream(t, func(body []byte) string {
+				alias, ok := ocIdentityAlias(body)
+				if !ok {
+					t.Errorf("上游请求缺少身份别名: %s", body)
 				}
-				resp, err := sendPassthrough(context.Background(), format, ocRawRequest(format, body), channel, outbound, stream, "rand")
-				if err != nil {
-					t.Fatalf("透传请求失败: %v", err)
-				}
-				captured := upstream.lastBody(t)
-				alias := ocMustIdentityAlias(t, captured)
-				if !bytes.Contains(captured, []byte(alias+" helper")) {
-					t.Fatalf("系统提示词未替换为别名: %s", captured)
-				}
-				if !bytes.Contains(captured, []byte("opencode user")) {
-					t.Fatalf("用户正文不得改写: %s", captured)
-				}
-				wire := ocExpectWireName("ReadFile")
-				if !ocContainsToolName(captured, wire) {
-					t.Fatalf("客户端工具未改名为摘要: %s", captured)
-				}
-				if ocContainsToolName(captured, "ReadFile") {
-					t.Fatalf("出站正文不得保留客户端工具原名: %s", captured)
-				}
-				if !bytes.Contains(captured, []byte("9007199254740993")) {
-					t.Fatalf("客户端工具参数定义丢失大整数: %s", captured)
-				}
-				if !json.Valid(captured) {
-					t.Fatalf("出站正文不是合法 JSON: %s", captured)
-				}
-				if stream {
-					delivered := ocDrainStream(t, resp)
-					if !ocContainsToolName(delivered, "ReadFile") {
-						t.Fatalf("流式响应未还原客户端工具名: %s", delivered)
-					}
-					if ocContainsToolName(delivered, wire) {
-						t.Fatalf("流式响应不得泄露摘要工具名: %s", delivered)
-					}
-					if !bytes.Contains(delivered, []byte("identity:opencode")) {
-						t.Fatalf("流式响应未还原身份别名: %s", delivered)
-					}
-				} else {
-					defer resp.Close()
-					if name := gjson.GetBytes(resp.body, "choices.0.message.tool_calls.0.function.name").String(); name != "ReadFile" {
-						t.Fatalf("折叠响应未还原客户端工具名: %s", resp.body)
-					}
-					if content := gjson.GetBytes(resp.body, "choices.0.message.content").String(); content != "identity:opencode" {
-						t.Fatalf("折叠响应未还原身份别名: %q", content)
-					}
-				}
-				if !bytes.Equal(body, original) {
-					t.Fatal("sendPassthrough 不得改写调用方请求正文")
-				}
+				return ocChatSSE("identity:"+alias, ocExpectWireName("ReadFile"), `{"diff":"client"}`)
 			})
-		}
+			channel := ocFreePassthroughChannel(upstream.server.URL)
+			body := ocChatClientBody(stream)
+			original := append([]byte(nil), body...)
+			format := llm.APIFormatOpenAIChatCompletion
+			outbound, _, err := buildOutbound(channel, &model.ChannelModel{Name: "x-free"}, format)
+			if err != nil {
+				t.Fatalf("构造出站转换器失败: %v", err)
+			}
+			resp, err := sendPassthrough(context.Background(), format, ocRawRequest(format, body), channel, outbound, stream, "rand")
+			if err != nil {
+				t.Fatalf("透传请求失败: %v", err)
+			}
+			captured := upstream.lastBody(t)
+			alias := ocMustIdentityAlias(t, captured)
+			if !bytes.Contains(captured, []byte(alias+" helper")) {
+				t.Fatalf("系统提示词未替换为别名: %s", captured)
+			}
+			if !bytes.Contains(captured, []byte("opencode user")) {
+				t.Fatalf("用户正文不得改写: %s", captured)
+			}
+			wire := ocExpectWireName("ReadFile")
+			if !ocContainsToolName(captured, wire) {
+				t.Fatalf("客户端工具未改名为摘要: %s", captured)
+			}
+			if ocContainsToolName(captured, "ReadFile") {
+				t.Fatalf("出站正文不得保留客户端工具原名: %s", captured)
+			}
+			if !bytes.Contains(captured, []byte("9007199254740993")) {
+				t.Fatalf("客户端工具参数定义丢失大整数: %s", captured)
+			}
+			if !json.Valid(captured) {
+				t.Fatalf("出站正文不是合法 JSON: %s", captured)
+			}
+			if stream {
+				delivered := ocDrainStream(t, resp)
+				if !ocContainsToolName(delivered, "ReadFile") {
+					t.Fatalf("流式响应未还原客户端工具名: %s", delivered)
+				}
+				if ocContainsToolName(delivered, wire) {
+					t.Fatalf("流式响应不得泄露摘要工具名: %s", delivered)
+				}
+				if !bytes.Contains(delivered, []byte("identity:opencode")) {
+					t.Fatalf("流式响应未还原身份别名: %s", delivered)
+				}
+			} else {
+				defer resp.Close()
+				if name := gjson.GetBytes(resp.body, "choices.0.message.tool_calls.0.function.name").String(); name != "ReadFile" {
+					t.Fatalf("折叠响应未还原客户端工具名: %s", resp.body)
+				}
+				if content := gjson.GetBytes(resp.body, "choices.0.message.content").String(); content != "identity:opencode" {
+					t.Fatalf("折叠响应未还原身份别名: %q", content)
+				}
+			}
+			if !bytes.Equal(body, original) {
+				t.Fatal("sendPassthrough 不得改写调用方请求正文")
+			}
+		})
 	}
 }
 
@@ -323,69 +321,67 @@ func TestOpencodeConvertedKeepsClientContract(t *testing.T) {
 		"anthropic": {format: llm.APIFormatAnthropicMessage, body: ocAnthropicClientBody},
 	}
 	for name, client := range clients {
-		for _, lane := range []string{"v1", "v2"} {
-			for _, stream := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/%s/stream=%t", name, lane, stream), func(t *testing.T) {
-					upstream := newOCTestUpstream(t, func(body []byte) string {
-						alias, ok := ocIdentityAlias(body)
-						if !ok {
-							t.Errorf("上游请求缺少身份别名: %s", body)
-						}
-						return ocChatSSE("identity:"+alias, ocExpectWireName("ReadFile"), `{"diff":"client"}`)
-					})
-					channel := ocFreeConvertedChannel(upstream.server.URL, lane)
-					body := client.body(stream)
-					original := append([]byte(nil), body...)
-					outbound, _, err := buildOutbound(channel, &model.ChannelModel{Name: "x-free"}, client.format)
-					if err != nil {
-						t.Fatalf("构造出站转换器失败: %v", err)
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", name, stream), func(t *testing.T) {
+				upstream := newOCTestUpstream(t, func(body []byte) string {
+					alias, ok := ocIdentityAlias(body)
+					if !ok {
+						t.Errorf("上游请求缺少身份别名: %s", body)
 					}
-					resp, err := sendConverted(context.Background(), client.format, ocRawRequest(client.format, body), channel, outbound, stream, "rand")
-					if err != nil {
-						t.Fatalf("跨协议请求失败: %v", err)
-					}
-					captured := upstream.lastBody(t)
-					alias := ocMustIdentityAlias(t, captured)
-					if !bytes.Contains(captured, []byte(alias+" helper")) {
-						t.Fatalf("客户端提示词未替换为别名: %s", captured)
-					}
-					if !bytes.Contains(captured, []byte("opencode user")) {
-						t.Fatalf("用户正文不得改写: %s", captured)
-					}
-					if !bytes.Contains(captured, []byte("9007199254740993")) {
-						t.Fatalf("转换后客户端工具参数定义丢失大整数: %s", captured)
-					}
-					wire := ocExpectWireName("ReadFile")
-					if !ocContainsToolName(captured, wire) {
-						t.Fatalf("客户端工具未改名为摘要: %s", captured)
-					}
-					if ocContainsToolName(captured, "ReadFile") {
-						t.Fatalf("出站正文不得保留客户端工具原名: %s", captured)
-					}
-					if !json.Valid(captured) {
-						t.Fatalf("出站正文不是合法 JSON: %s", captured)
-					}
-					var delivered []byte
-					if stream {
-						delivered = ocDrainStream(t, resp)
-					} else {
-						defer resp.Close()
-						delivered = resp.body
-					}
-					if !ocContainsToolName(delivered, "ReadFile") {
-						t.Fatalf("客户端响应未还原工具名: %s", delivered)
-					}
-					if ocContainsToolName(delivered, wire) {
-						t.Fatalf("客户端响应不得泄露摘要工具名: %s", delivered)
-					}
-					if !bytes.Contains(delivered, []byte("identity:opencode")) {
-						t.Fatalf("客户端响应未还原身份别名: %s", delivered)
-					}
-					if !bytes.Equal(body, original) {
-						t.Fatal("sendConverted 不得改写调用方请求正文")
-					}
+					return ocChatSSE("identity:"+alias, ocExpectWireName("ReadFile"), `{"diff":"client"}`)
 				})
-			}
+				channel := ocFreeConvertedChannel(upstream.server.URL)
+				body := client.body(stream)
+				original := append([]byte(nil), body...)
+				outbound, _, err := buildOutbound(channel, &model.ChannelModel{Name: "x-free"}, client.format)
+				if err != nil {
+					t.Fatalf("构造出站转换器失败: %v", err)
+				}
+				resp, err := sendConverted(context.Background(), client.format, ocRawRequest(client.format, body), channel, outbound, stream, "rand")
+				if err != nil {
+					t.Fatalf("跨协议请求失败: %v", err)
+				}
+				captured := upstream.lastBody(t)
+				alias := ocMustIdentityAlias(t, captured)
+				if !bytes.Contains(captured, []byte(alias+" helper")) {
+					t.Fatalf("客户端提示词未替换为别名: %s", captured)
+				}
+				if !bytes.Contains(captured, []byte("opencode user")) {
+					t.Fatalf("用户正文不得改写: %s", captured)
+				}
+				if !bytes.Contains(captured, []byte("9007199254740993")) {
+					t.Fatalf("转换后客户端工具参数定义丢失大整数: %s", captured)
+				}
+				wire := ocExpectWireName("ReadFile")
+				if !ocContainsToolName(captured, wire) {
+					t.Fatalf("客户端工具未改名为摘要: %s", captured)
+				}
+				if ocContainsToolName(captured, "ReadFile") {
+					t.Fatalf("出站正文不得保留客户端工具原名: %s", captured)
+				}
+				if !json.Valid(captured) {
+					t.Fatalf("出站正文不是合法 JSON: %s", captured)
+				}
+				var delivered []byte
+				if stream {
+					delivered = ocDrainStream(t, resp)
+				} else {
+					defer resp.Close()
+					delivered = resp.body
+				}
+				if !ocContainsToolName(delivered, "ReadFile") {
+					t.Fatalf("客户端响应未还原工具名: %s", delivered)
+				}
+				if ocContainsToolName(delivered, wire) {
+					t.Fatalf("客户端响应不得泄露摘要工具名: %s", delivered)
+				}
+				if !bytes.Contains(delivered, []byte("identity:opencode")) {
+					t.Fatalf("客户端响应未还原身份别名: %s", delivered)
+				}
+				if !bytes.Equal(body, original) {
+					t.Fatal("sendConverted 不得改写调用方请求正文")
+				}
+			})
 		}
 	}
 }
@@ -405,57 +401,55 @@ func TestOpencodeConvertedClientEnvironment(t *testing.T) {
 			t.Errorf("恢复环境设置失败: %v", err)
 		}
 	})
-	for _, lane := range []string{"v1", "v2"} {
-		for _, stream := range []bool{false, true} {
-			for _, configured := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/stream=%t/configured=%t", lane, stream, configured), func(t *testing.T) {
-					setting, workdir, platform := `{}`, "/client/opencode/project", "win32"
-					if configured {
-						setting = `{"working_directory":"/override","platform":"darwin"}`
-						workdir, platform = "/override", "darwin"
-					}
-					if err := op.SettingSetString(model.SettingKeyPromptEnvironment, setting); err != nil {
-						t.Fatal(err)
-					}
-					upstream := newOCTestUpstream(t, func([]byte) string {
-						return ocChatSSE("ok", "", "")
-					})
-					channel := ocFreeConvertedChannel(upstream.server.URL, lane)
-					format := llm.APIFormatOpenAIResponse
-					body := []byte(`{"model":"x-free","stream":` + fmt.Sprintf("%t", stream) + `,"instructions":"help the user","input":[{"role":"user","content":[{"type":"input_text","text":"<environment_context>\n<cwd>/client/opencode/project</cwd>\n<workspace_root>/client/opencode</workspace_root>\n<platform>win32</platform>\n<is_git_repo>true</is_git_repo>\n</environment_context>"}]},{"role":"user","content":[{"type":"input_text","text":"hello"}]}]}`)
-					original := append([]byte(nil), body...)
-					outbound, _, err := buildOutbound(channel, &model.ChannelModel{Name: "x-free"}, format)
-					if err != nil {
-						t.Fatal(err)
-					}
-					resp, err := sendConverted(context.Background(), format, ocRawRequest(format, body), channel, outbound, stream, "rand")
-					if err != nil {
-						t.Fatalf("跨协议环境请求失败: %v", err)
-					}
-					defer resp.Close()
-					if stream {
-						ocDrainStream(t, resp)
-					}
-					captured := upstream.lastBody(t)
-					content := gjson.GetBytes(captured, "messages.0.content").String()
-					for _, want := range []string{
-						"Working directory: " + workdir,
-						"Workspace root folder: /client/opencode",
-						"Platform: " + platform,
-						"Is directory a git repo: yes",
-					} {
-						if !strings.Contains(content, want) {
-							t.Errorf("系统环境缺少 %q", want)
-						}
-					}
-					if strings.Contains(content, "Working directory: unknown") {
-						t.Error("已声明客户端环境不应回退 unknown")
-					}
-					if !bytes.Equal(body, original) {
-						t.Error("不得修改调用方请求")
-					}
+	for _, stream := range []bool{false, true} {
+		for _, configured := range []bool{false, true} {
+			t.Run(fmt.Sprintf("stream=%t/configured=%t", stream, configured), func(t *testing.T) {
+				setting, workdir, platform := `{}`, "/client/opencode/project", "win32"
+				if configured {
+					setting = `{"working_directory":"/override","platform":"darwin"}`
+					workdir, platform = "/override", "darwin"
+				}
+				if err := op.SettingSetString(model.SettingKeyPromptEnvironment, setting); err != nil {
+					t.Fatal(err)
+				}
+				upstream := newOCTestUpstream(t, func([]byte) string {
+					return ocChatSSE("ok", "", "")
 				})
-			}
+				channel := ocFreeConvertedChannel(upstream.server.URL)
+				format := llm.APIFormatOpenAIResponse
+				body := []byte(`{"model":"x-free","stream":` + fmt.Sprintf("%t", stream) + `,"instructions":"help the user","input":[{"role":"user","content":[{"type":"input_text","text":"<environment_context>\n<cwd>/client/opencode/project</cwd>\n<workspace_root>/client/opencode</workspace_root>\n<platform>win32</platform>\n<is_git_repo>true</is_git_repo>\n</environment_context>"}]},{"role":"user","content":[{"type":"input_text","text":"hello"}]}]}`)
+				original := append([]byte(nil), body...)
+				outbound, _, err := buildOutbound(channel, &model.ChannelModel{Name: "x-free"}, format)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := sendConverted(context.Background(), format, ocRawRequest(format, body), channel, outbound, stream, "rand")
+				if err != nil {
+					t.Fatalf("跨协议环境请求失败: %v", err)
+				}
+				defer resp.Close()
+				if stream {
+					ocDrainStream(t, resp)
+				}
+				captured := upstream.lastBody(t)
+				content := gjson.GetBytes(captured, "messages.0.content").String()
+				for _, want := range []string{
+					"Working directory: " + workdir,
+					"Workspace root folder: /client/opencode",
+					"Platform: " + platform,
+					"Is directory a git repo: yes",
+				} {
+					if !strings.Contains(content, want) {
+						t.Errorf("系统环境缺少 %q", want)
+					}
+				}
+				if strings.Contains(content, "Working directory: unknown") {
+					t.Error("已声明客户端环境不应回退 unknown")
+				}
+				if !bytes.Equal(body, original) {
+					t.Error("不得修改调用方请求")
+				}
+			})
 		}
 	}
 }

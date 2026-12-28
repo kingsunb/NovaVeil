@@ -111,6 +111,8 @@ export interface Channel {
   fixed_reply: string;
   proxy: boolean;
   auto_sync: boolean;
+  /** 是否参与每 24 小时自动体检；按渠道独立开关。 */
+  auto_probe: boolean;
   /** 是否注入 opencode 兼容请求头（x-opencode-session，会话级稳定 UUID）。 */
   opencode_compat: boolean;
   /** 密钥型免费渠道：无内置 public Key；配置 {account} 代理后按 Key 分池。 */
@@ -143,6 +145,7 @@ export interface ChannelUpdateRequest {
   fixed_reply?: string;
   proxy?: boolean;
   auto_sync?: boolean;
+  auto_probe?: boolean;
   custom_header?: CustomHeader[];
   channel_proxy?: string;
   param_override?: string;
@@ -527,8 +530,11 @@ export type AttemptOutcome = "success" | "failed" | "canceled";
 
 export type ErrClass =
   | "zero_output"
+  | "no_answer"
   | "empty_completion"
   | "early_eof"
+  | "stream_idle"
+  | "stream_budget"
   | "timeout"
   | "client_cancel"
   | "admin_abort"
@@ -536,6 +542,7 @@ export type ErrClass =
   | "upstream_5xx"
   | "upstream_network"
   | "upstream_error"
+  | "channel_busy"
   | "client_rejected"
   | "rounds_exhausted";
 

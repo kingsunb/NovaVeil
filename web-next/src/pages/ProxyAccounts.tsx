@@ -1,7 +1,7 @@
 /**
  * OpenCode 账号体检页：下拉选择免费档渠道（Free 与 Old 分开记账），展示所选渠道的
  * 体检控制与账号台账。生成即落账长期保存，台账随体检与转发流量实时更新，支持三态
- * 筛选、逐账号删除与一键测试台账全部账号。可开启每 24 小时自动体检。
+ * 筛选、逐账号删除与一键测试台账全部账号。自动体检按所选渠道单独开关。
  */
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -609,18 +609,21 @@ export default function ProxyAccountsPage() {
   const [selectedChannelId, setSelectedChannelId] = useState<number | null>(null);
   const selectedChannel =
     eligible.find((channel) => channel.id === selectedChannelId) ?? eligible[0] ?? null;
-  const autoProbeQuery = useQuery({
-    queryKey: ["proxy-accounts-auto-probe"],
-    queryFn: () => api.getOpencodeAccountAutoProbe(),
-  });
+  const [savingAutoProbe, setSavingAutoProbe] = useState(false);
 
-  async function toggleAutoProbe(enabled: boolean) {
+  async function toggleAutoProbe(channel: Channel, enabled: boolean) {
+    if (savingAutoProbe) return;
+    setSavingAutoProbe(true);
     try {
-      await api.setOpencodeAccountAutoProbe(enabled);
-      await queryClient.invalidateQueries({ queryKey: ["proxy-accounts-auto-probe"] });
-      toast.success(zhCN.proxyAccounts.autoProbeSaved(enabled));
+      const saved = await api.updateChannel({ id: channel.id, auto_probe: enabled });
+      queryClient.setQueryData<Channel[]>(["channels"], (previous) =>
+        previous ? previous.map((item) => (item.id === saved.id ? saved : item)) : previous,
+      );
+      toast.success(zhCN.proxyAccounts.autoProbeSaved(channel.name, enabled));
     } catch (error) {
       toast.error(error instanceof Error ? error.message : zhCN.proxyAccounts.autoProbeFailed);
+    } finally {
+      setSavingAutoProbe(false);
     }
   }
 
@@ -662,13 +665,15 @@ export default function ProxyAccountsPage() {
               </Field>
               <div className="flex items-center gap-3">
                 <Switch
-                  checked={autoProbeQuery.data ?? false}
-                  onCheckedChange={(checked) => void toggleAutoProbe(checked)}
-                  disabled={autoProbeQuery.isLoading}
+                  checked={selectedChannel?.auto_probe ?? false}
+                  onCheckedChange={(checked) => {
+                    if (selectedChannel) void toggleAutoProbe(selectedChannel, checked);
+                  }}
+                  disabled={!selectedChannel || savingAutoProbe}
                   aria-label={zhCN.proxyAccounts.autoProbeTitle}
                 />
                 <span className="text-sm">
-                  {autoProbeQuery.data
+                  {selectedChannel?.auto_probe
                     ? zhCN.proxyAccounts.autoProbeOn
                     : zhCN.proxyAccounts.autoProbeOff}
                 </span>

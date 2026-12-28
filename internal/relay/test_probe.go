@@ -96,9 +96,9 @@ func probeOnceWithAccount(ctx context.Context, channel model.Channel, modelName,
 	if isOpencodeFreeModel(effective, modelName) {
 		applyOpencodeFreeLaneHeaders(effective, built, modelName)
 		if isChatFormat(format) {
-			built.Body, _, _ = shapeOpencodeFreeBody(built.Body, isOpencodeV1Lane(effective), formatToProtocol(format))
+			built.Body, _, _ = shapeOpencodeFreeBody(built.Body, formatToProtocol(format))
 		} else if formatToProtocol(format) == model.UpstreamProtocolResponses {
-			built.Body, _ = ensureOfficialOpencodeInstructions(built.Body, opencodeLaneKey(effective), modelName, model.PromptEnvironment{WorkingDirectory: ocRuntimeWorkdir()})
+			built.Body, _ = ensureOfficialOpencodeInstructions(built.Body, modelName, model.PromptEnvironment{WorkingDirectory: ocRuntimeWorkdir()})
 		}
 	}
 	if len(built.JSONBody) > 0 {

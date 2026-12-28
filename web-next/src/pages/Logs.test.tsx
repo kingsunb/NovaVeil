@@ -89,14 +89,46 @@ function jsonOk(data: unknown) {
   });
 }
 
+function httpError(status: number, message: string) {
+  return new Response(JSON.stringify({ code: status, message, data: null }), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function stubDownloadCapture() {
+  const blobs: Blob[] = [];
+  const anchors: HTMLAnchorElement[] = [];
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+  const origClick = HTMLAnchorElement.prototype.click;
+  URL.createObjectURL = (blob: Blob | MediaSource) => {
+    blobs.push(blob as Blob);
+    return `blob:mock-${blobs.length}`;
+  };
+  URL.revokeObjectURL = () => undefined;
+  HTMLAnchorElement.prototype.click = function (this: HTMLAnchorElement) {
+    anchors.push(this);
+  };
+  return {
+    blobs,
+    anchors,
+    restore() {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+      HTMLAnchorElement.prototype.click = origClick;
+    },
+  };
+}
+
 function setupBasicFetch(
-  extra?: (url: string) => Response | undefined,
+  extra?: (url: string) => Response | Promise<Response> | undefined,
 ) {
   vi.stubGlobal(
     "fetch",
     vi.fn((url: string) => {
       const hit = extra?.(url);
-      if (hit) return Promise.resolve(hit);
+      if (hit !== undefined) return Promise.resolve(hit);
       if (url.includes("/log/overview")) return Promise.resolve(jsonOk([]));
       if (url.includes("/log/failures")) return Promise.resolve(jsonOk([]));
       if (url.includes("/log/errors")) return Promise.resolve(jsonOk([]));
@@ -501,7 +533,7 @@ describe("<LogsPage /> 追踪 Sheet 诊断区块与时间线", () => {
   /** 推送一条实时请求并经行点击打开追踪 Sheet，返回 dialog 元素 */
   async function openTrace(
     log: Record<string, unknown>,
-    extra?: (url: string) => Response | undefined,
+    extra?: (url: string) => Response | Promise<Response> | undefined,
   ) {
     setupBasicFetch(extra);
     const sources = setupEventSource();
@@ -819,11 +851,20 @@ describe("<LogsPage /> 追踪 Sheet 诊断区块与时间线", () => {
         },
       );
       expect(within(dialog).getByText(/固定 1,234/)).toBeTruthy();
+      await waitFor(() => {
+        expect(within(dialog).getByText(/"content": "hi"/)).toBeTruthy();
+        expect(
+          within(dialog).getByText(/"message": "maximum context length"/),
+        ).toBeTruthy();
+      });
 
+      const fetchMock = vi.mocked(fetch);
+      const callsBeforeCopy = fetchMock.mock.calls.length;
       fireEvent.click(
         within(dialog).getByRole("button", { name: "复制请求日志" }),
       );
       await waitFor(() => expect(writeTextSpy).toHaveBeenCalledTimes(1));
+      expect(fetchMock.mock.calls.length).toBe(callsBeforeCopy);
       const payload = JSON.parse(String(writeTextSpy.mock.calls[0]?.[0]));
       expect(payload.schema).toBe("novaveil.request-trace.v1");
       expect(typeof payload.exported_at).toBe("string");
@@ -849,6 +890,371 @@ describe("<LogsPage /> 追踪 Sheet 诊断区块与时间线", () => {
       expect(payload.response_body).toContain("maximum context length");
     } finally {
       writeTextSpy.mockRestore();
+    }
+  });
+
+  it("失败请求导出：占位文案不进入诊断 JSON", async () => {
+    const capture = stubDownloadCapture();
+    try {
+      const dialog = await openTrace(
+        {
+          ...makeLog(3),
+          status: "failed",
+          error: "upstream failed",
+          class: "upstream_5xx",
+        },
+        (url) => {
+          if (
+            url.includes("/log/3/request-body") ||
+            url.includes("/log/3/response-body")
+          ) {
+            return httpError(500, "body unavailable");
+          }
+          return undefined;
+        },
+      );
+      await waitFor(() => {
+        expect(
+          within(dialog).getByText("（拉取失败或请求体已截断）"),
+        ).toBeTruthy();
+        expect(
+          within(dialog).getByText("（拉取失败或响应体已截断）"),
+        ).toBeTruthy();
+      });
+
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: "下载请求日志" }),
+      );
+      await waitFor(() => expect(capture.anchors).toHaveLength(1));
+      const payload = JSON.parse(await capture.blobs[0]!.text());
+      expect(payload.request_body).toBeNull();
+      expect(payload.response_body).toBeNull();
+      expect(JSON.stringify(payload)).not.toContain("拉取失败");
+    } finally {
+      capture.restore();
+    }
+  });
+
+  it("失败请求导出：刷新得到空串时保留已加载的真实预览", async () => {
+    const capture = stubDownloadCapture();
+    let requestBodyCalls = 0;
+    let responseBodyCalls = 0;
+    try {
+      const dialog = await openTrace(
+        {
+          ...makeLog(3),
+          status: "failed",
+          error: "upstream failed",
+          class: "upstream_5xx",
+        },
+        (url) => {
+          if (url.includes("/log/3/request-body")) {
+            requestBodyCalls += 1;
+            return jsonOk(
+              requestBodyCalls === 1 ? '{"model":"loaded"}' : "",
+            );
+          }
+          if (url.includes("/log/3/response-body")) {
+            responseBodyCalls += 1;
+            return jsonOk(
+              responseBodyCalls === 1 ? '{"ok":true}' : "",
+            );
+          }
+          return undefined;
+        },
+      );
+      await waitFor(() => {
+        expect(within(dialog).getByText(/"model": "loaded"/)).toBeTruthy();
+        expect(within(dialog).getByText(/"ok": true/)).toBeTruthy();
+      });
+
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: "下载请求日志" }),
+      );
+      await waitFor(() => expect(capture.anchors).toHaveLength(1));
+      const payload = JSON.parse(await capture.blobs[0]!.text());
+      expect(requestBodyCalls).toBe(2);
+      expect(responseBodyCalls).toBe(2);
+      expect(payload.request_body).toBe('{"model":"loaded"}');
+      expect(payload.response_body).toBe('{"ok":true}');
+    } finally {
+      capture.restore();
+    }
+  });
+
+  it("剪贴板回退：textarea 挂载在当前对话框内并在结束后清理", async () => {
+    const writeTextSpy = vi
+      .spyOn(navigator.clipboard, "writeText")
+      .mockRejectedValue(new Error("clipboard denied"));
+    const origExecCommand = document.execCommand;
+    let fallbackValue = "";
+    let fallbackInsideDialog = false;
+    const execCommand = vi.fn(() => {
+      const textarea = document.querySelector("textarea");
+      fallbackValue = textarea?.value ?? "";
+      fallbackInsideDialog =
+        textarea?.parentElement?.getAttribute("role") === "dialog";
+      return true;
+    });
+    document.execCommand = execCommand;
+    try {
+      const dialog = await openTrace(
+        {
+          ...makeLog(3),
+          status: "failed",
+          error: "upstream failed",
+          class: "upstream_5xx",
+        },
+        (url) => {
+          if (url.includes("/log/3/request-body")) {
+            return jsonOk('{"model":"fallback"}');
+          }
+          if (url.includes("/log/3/response-body")) {
+            return jsonOk('{"ok":true}');
+          }
+          return undefined;
+        },
+      );
+      await waitFor(() => {
+        expect(within(dialog).getByText(/"model": "fallback"/)).toBeTruthy();
+        expect(within(dialog).getByText(/"ok": true/)).toBeTruthy();
+      });
+
+      const copyButton = within(dialog).getByRole("button", {
+        name: "复制请求日志",
+      });
+      copyButton.focus();
+      fireEvent.click(copyButton);
+      await waitFor(() => expect(execCommand).toHaveBeenCalledOnce());
+      await waitFor(() => expect(document.activeElement).toBe(copyButton));
+      expect(fallbackInsideDialog).toBe(true);
+      expect(dialog.querySelector("textarea")).toBeNull();
+      const payload = JSON.parse(fallbackValue);
+      expect(payload.request_body).toBe('{"model":"fallback"}');
+      expect(payload.request.id).toBe(3);
+    } finally {
+      document.execCommand = origExecCommand;
+      writeTextSpy.mockRestore();
+    }
+  });
+
+  it("下载导出：切换请求后旧结果不下载也不清除新导出状态", async () => {
+    let resolveOldRequest!: (response: Response) => void;
+    const oldRequestBody = new Promise<Response>((resolve) => {
+      resolveOldRequest = resolve;
+    });
+    let resolveNewRequest!: (response: Response) => void;
+    const newRequestBody = new Promise<Response>((resolve) => {
+      resolveNewRequest = resolve;
+    });
+    let oldBodyCalls = 0;
+    let newBodyCalls = 0;
+    setupBasicFetch((url) => {
+      if (url.includes("/log/3/request-body")) {
+        oldBodyCalls += 1;
+        return oldBodyCalls === 1
+          ? jsonOk('{"content":"old"}')
+          : oldRequestBody;
+      }
+      if (url.includes("/log/3/response-body")) {
+        return jsonOk('{"ok":"old"}');
+      }
+      if (url.includes("/log/6/request-body")) {
+        newBodyCalls += 1;
+        return newBodyCalls === 1
+          ? jsonOk('{"content":"new"}')
+          : newRequestBody;
+      }
+      if (url.includes("/log/6/response-body")) {
+        return jsonOk('{"ok":"new"}');
+      }
+      return undefined;
+    });
+    const sources = setupEventSource();
+    const { container } = render(<LogsPage />, { wrapper: Wrapper });
+    await waitFor(() => {
+      const g = container.querySelector('[role="grid"]');
+      if (!g) throw new Error("grid not yet");
+    });
+    await waitFor(() => sources.length > 0 && sources[0]!.readyState !== 0);
+    const es = sources[0]!;
+    await act(async () => {
+      es.fireEvent("log", makeLog(3));
+      es.fireEvent("log", makeLog(6));
+    });
+    const capture = stubDownloadCapture();
+    try {
+      fireEvent.click(
+        await screen.findByLabelText("查看请求 #3 追踪"),
+      );
+      const oldDialog = await waitFor(() => {
+        const d = document.querySelector('[role="dialog"]');
+        if (!d) throw new Error("dialog not yet");
+        return d as HTMLElement;
+      });
+      await waitFor(() => {
+        expect(within(oldDialog).getByText(/"content": "old"/)).toBeTruthy();
+        expect(within(oldDialog).getByText(/"ok": "old"/)).toBeTruthy();
+      });
+      fireEvent.click(
+        within(oldDialog).getByRole("button", { name: "下载请求日志" }),
+      );
+      await waitFor(() => expect(oldBodyCalls).toBe(2));
+
+      const closeButton = within(oldDialog).getByRole("button", {
+        name: "关闭",
+      });
+      fireEvent.click(closeButton);
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog")).toBeNull(),
+      );
+
+      fireEvent.click(
+        screen.getByLabelText("查看请求 #6 追踪"),
+      );
+      const newDialog = await waitFor(() => {
+        const d = document.querySelector('[role="dialog"]');
+        if (!d) throw new Error("dialog not yet");
+        return d as HTMLElement;
+      });
+      await waitFor(() => {
+        expect(within(newDialog).getByText(/"content": "new"/)).toBeTruthy();
+        expect(within(newDialog).getByText(/"ok": "new"/)).toBeTruthy();
+      });
+      fireEvent.click(
+        within(newDialog).getByRole("button", { name: "下载请求日志" }),
+      );
+      await waitFor(() => expect(newBodyCalls).toBe(2));
+      const newDownloadButton = within(newDialog).getByRole("button", {
+        name: "下载请求日志",
+      });
+      expect(newDownloadButton).toBeDisabled();
+
+      await act(async () => {
+        resolveOldRequest(jsonOk('{"content":"old-export"}'));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(capture.anchors).toHaveLength(0);
+      expect(newDownloadButton).toBeDisabled();
+
+      await act(async () => {
+        resolveNewRequest(jsonOk('{"content":"new-export"}'));
+      });
+      await waitFor(() => expect(capture.anchors).toHaveLength(1));
+      expect(capture.anchors[0]?.download).toBe("novaveil-request-6.json");
+      const payload = JSON.parse(await capture.blobs[0]!.text());
+      expect(payload.request.id).toBe(6);
+      expect(payload.request_body).toBe('{"content":"new-export"}');
+      await waitFor(() => expect(newDownloadButton).toBeEnabled());
+    } finally {
+      capture.restore();
+    }
+  });
+
+  it("复制导出：切换请求后旧剪贴板结果不提示也不清除新导出状态", async () => {
+    let resolveOldCopy!: () => void;
+    const oldCopy = new Promise<void>((resolve) => {
+      resolveOldCopy = resolve;
+    });
+    let resolveNewCopy!: () => void;
+    const newCopy = new Promise<void>((resolve) => {
+      resolveNewCopy = resolve;
+    });
+    const writeTextSpy = vi
+      .spyOn(navigator.clipboard, "writeText")
+      .mockImplementationOnce(() => oldCopy)
+      .mockImplementationOnce(() => newCopy);
+    const { toast } = await import("sonner");
+    const successSpy = vi.spyOn(toast, "success");
+    try {
+      setupBasicFetch((url) => {
+        if (url.includes("/log/3/request-body")) {
+          return jsonOk('{"content":"copy-old"}');
+        }
+        if (url.includes("/log/3/response-body")) {
+          return jsonOk('{"ok":"old"}');
+        }
+        if (url.includes("/log/6/request-body")) {
+          return jsonOk('{"content":"copy-new"}');
+        }
+        if (url.includes("/log/6/response-body")) {
+          return jsonOk('{"ok":"new"}');
+        }
+        return undefined;
+      });
+      const sources = setupEventSource();
+      const { container } = render(<LogsPage />, { wrapper: Wrapper });
+      await waitFor(() => {
+        const g = container.querySelector('[role="grid"]');
+        if (!g) throw new Error("grid not yet");
+      });
+      await waitFor(() => sources.length > 0 && sources[0]!.readyState !== 0);
+      const es = sources[0]!;
+      await act(async () => {
+        es.fireEvent("log", makeLog(3));
+        es.fireEvent("log", makeLog(6));
+      });
+
+      fireEvent.click(
+        await screen.findByLabelText("查看请求 #3 追踪"),
+      );
+      const oldDialog = await waitFor(() => {
+        const d = document.querySelector('[role="dialog"]');
+        if (!d) throw new Error("dialog not yet");
+        return d as HTMLElement;
+      });
+      await waitFor(() => {
+        expect(within(oldDialog).getByText(/"content": "copy-old"/)).toBeTruthy();
+        expect(within(oldDialog).getByText(/"ok": "old"/)).toBeTruthy();
+      });
+      fireEvent.click(
+        within(oldDialog).getByRole("button", { name: "复制请求日志" }),
+      );
+      await waitFor(() => expect(writeTextSpy).toHaveBeenCalledTimes(1));
+
+      fireEvent.click(
+        within(oldDialog).getByRole("button", { name: "关闭" }),
+      );
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog")).toBeNull(),
+      );
+      fireEvent.click(
+        screen.getByLabelText("查看请求 #6 追踪"),
+      );
+      const newDialog = await waitFor(() => {
+        const d = document.querySelector('[role="dialog"]');
+        if (!d) throw new Error("dialog not yet");
+        return d as HTMLElement;
+      });
+      await waitFor(() => {
+        expect(within(newDialog).getByText(/"content": "copy-new"/)).toBeTruthy();
+        expect(within(newDialog).getByText(/"ok": "new"/)).toBeTruthy();
+      });
+      const newCopyButton = within(newDialog).getByRole("button", {
+        name: "复制请求日志",
+      });
+      fireEvent.click(newCopyButton);
+      await waitFor(() => expect(writeTextSpy).toHaveBeenCalledTimes(2));
+      expect(newCopyButton).toBeDisabled();
+
+      await act(async () => {
+        resolveOldCopy();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(successSpy).not.toHaveBeenCalled();
+      expect(newCopyButton).toBeDisabled();
+
+      await act(async () => {
+        resolveNewCopy();
+      });
+      await waitFor(() => expect(successSpy).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(newCopyButton).toBeEnabled());
+      const newPayload = JSON.parse(String(writeTextSpy.mock.calls[1]?.[0]));
+      expect(newPayload.request.id).toBe(6);
+      expect(newPayload.request_body).toBe('{"content":"copy-new"}');
+    } finally {
+      writeTextSpy.mockRestore();
+      successSpy.mockRestore();
     }
   });
 });

@@ -112,7 +112,7 @@ func sendPassthrough(ctx context.Context, format llm.APIFormat, raw *httpclient.
 				return nil, err
 			}
 			officialTools = buildOfficialToolTargets(request.Body)
-			request.Body, _, toolAliases = shapeOpencodeFreeBody(request.Body, isOpencodeV1Lane(channel), formatToProtocol(format))
+			request.Body, _, toolAliases = shapeOpencodeFreeBody(request.Body, formatToProtocol(format))
 			collapsed = !streaming && gjson.GetBytes(request.Body, "stream").Bool()
 		}
 	}
@@ -796,7 +796,7 @@ func (m *conversionMiddleware) OnOutboundRawRequest(_ context.Context, request *
 		applyOpencodeFreeLaneHeaders(m.channel, request, bodyModelName(request.Body))
 		if isChatFormat(m.format) {
 			m.officialTools = buildOfficialToolTargets(request.Body)
-			request.Body, _, m.toolAliases = shapeOpencodeFreeBodyWithEnv(request.Body, isOpencodeV1Lane(m.channel), formatToProtocol(m.format), m.opencodeEnvironment)
+			request.Body, _, m.toolAliases = shapeOpencodeFreeBodyWithEnv(request.Body, formatToProtocol(m.format), m.opencodeEnvironment)
 		}
 	}
 	return request, nil

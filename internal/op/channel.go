@@ -317,6 +317,10 @@ func channelUpdate(req *model.ChannelUpdateRequest, before *model.Channel, globa
 		selectFields = append(selectFields, "auto_sync")
 		updates.AutoSync = *req.AutoSync
 	}
+	if req.AutoProbe != nil {
+		selectFields = append(selectFields, "auto_probe")
+		updates.AutoProbe = *req.AutoProbe
+	}
 	if req.CustomHeader != nil {
 		selectFields = append(selectFields, "custom_header")
 		updates.CustomHeader = *req.CustomHeader

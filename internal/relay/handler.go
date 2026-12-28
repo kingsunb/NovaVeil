@@ -484,7 +484,7 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 				if ocSessionSignal == "" {
 					ocSessionSignal = opencodeid.GenerateSessionID()
 				}
-				requestOpencodeSession = opencodeid.SessionIDForAccount(callerScope, ocSessionSignal, isOpencodeV1Lane(channel), "")
+				requestOpencodeSession = opencodeid.SessionIDForAccount(callerScope, ocSessionSignal, "")
 				ocSessionBindingKey = requestOpencodeSession
 				opencodeSessionResolved = true
 			}
@@ -502,7 +502,7 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 					// 会话↔账号粘合: 出站会话按 (信号, 账号) 派生, 同账号恒定,
 					// 换账号必换——同一会话标识跨出口复用会被上游关联标记。
 					// 复用首次提取的信号, 避免空信号的随机回退在换号重试时重抽。
-					requestOpencodeSession = opencodeid.SessionIDForAccount(callerScope, ocSessionSignal, isOpencodeV1Lane(channel), candidate)
+					requestOpencodeSession = opencodeid.SessionIDForAccount(callerScope, ocSessionSignal, candidate)
 				}
 			}
 

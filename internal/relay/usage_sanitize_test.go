@@ -129,6 +129,42 @@ func TestSanitizeUsageUsesFixedTokens(t *testing.T) {
 	}
 }
 
+func TestSanitizeUsageKeepsLargeFixedTokensBeyondByteClamp(t *testing.T) {
+	for _, snapshot := range []op.TokenDensitySnapshot{
+		{Density: 0.5, FixedTokens: 20000},
+		{Density: 1, FixedTokens: 10000},
+	} {
+		got, estimated := sanitizeUsage(&llm.Usage{}, nonTrivialSanitizeBody, snapshot)
+		if !estimated {
+			t.Fatal("非平凡零输入应打标")
+		}
+		want := snapshot.EstimateTokens(estimateRequestTokensText(nonTrivialSanitizeBody))
+		if got.PromptTokens != int64(want) {
+			t.Fatalf("固定开销 %v 不应被字节上界截断: got %d want %d", snapshot.FixedTokens, got.PromptTokens, want)
+		}
+	}
+}
+
+func TestSanitizeUsageClampsOnlyVariableEstimate(t *testing.T) {
+	body := `{"messages":[{"role":"user","content":"` + strings.Repeat("字", 4000) + `"}]}`
+	snapshot := op.TokenDensitySnapshot{Density: 16, FixedTokens: 20000}
+	baseTokens := estimateRequestTokensText(body)
+	variable := int64(op.EstimateTokensFromFit(baseTokens, snapshot.Density, 0))
+	full := int64(snapshot.EstimateTokens(baseTokens))
+	limit := int64(len(body))*2 + suspiciousZeroEstimateSlack
+	if variable <= limit {
+		t.Fatalf("用例应触发正文上界: variable=%d limit=%d", variable, limit)
+	}
+	got, estimated := sanitizeUsage(&llm.Usage{}, body, snapshot)
+	if !estimated {
+		t.Fatal("非平凡零输入应打标")
+	}
+	want := limit + (full - variable)
+	if got.PromptTokens != want {
+		t.Fatalf("上界只应压正文估算并保留固定开销: got %d want %d", got.PromptTokens, want)
+	}
+}
+
 // TestSanitizeUsageDeepCopy 验证修复结果为深拷贝: 原对象与其指针字段完全不受影响。
 func TestSanitizeUsageDeepCopy(t *testing.T) {
 	details := &llm.PromptTokensDetails{AudioTokens: 2}

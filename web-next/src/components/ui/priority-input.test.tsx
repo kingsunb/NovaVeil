@@ -32,6 +32,7 @@ function makeChannel(overrides: Partial<Channel> = {}): Channel {
     fixed_reply: "",
     proxy: false,
     auto_sync: false,
+    auto_probe: false,
     opencode_compat: false,
     pass_through_body_enabled: false,
     custom_header: [],

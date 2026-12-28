@@ -56,8 +56,9 @@ type Channel struct {
 	FixedReply             string                       `json:"fixed_reply"`                                                    // 自定义固定回复文案: 仅 type=custom 渠道生效, 命中即以该文案合成响应。
 	Proxy                  bool                         `json:"proxy" gorm:"default:false"`                                     // 是否使用代理。
 	AutoSync               bool                         `json:"auto_sync" gorm:"default:false"`                                 // 是否自动同步模型。
+	AutoProbe              bool                         `json:"auto_probe" gorm:"not null;default:false"`                       // 是否参与每 24 小时自动体检。
 	OpencodeCompat         bool                         `json:"opencode_compat" gorm:"not null;default:false"`                  // 是否注入 opencode 兼容请求头(x-opencode-session + affinity/request/project 关联头)。
-	OpencodeLane           string                       `json:"opencode_lane,omitempty" gorm:"size:8"`                          // 免费档形态: v1(1.x 客户端)/v2(2.x 客户端)/空=按 BaseURL 推断。两条形态都打 /inference。
+	OpencodeLane           string                       `json:"opencode_lane,omitempty" gorm:"size:8"`                          // 免费档形态，当前为 v2；保留字段兼容存量配置。
 	Keyed                  bool                         `json:"keyed" gorm:"not null;default:false"`                            // 密钥型免费渠道: 出厂不带 public Key, 需管理员配置 Key 后启用。
 	CustomHeader           []CustomHeader               `json:"custom_header" gorm:"serializer:json"`                           // 追加到上游请求的 Header。
 	ParamOverride          *string                      `json:"param_override"`                                                 // 请求参数覆盖配置。
@@ -113,6 +114,7 @@ type ChannelUpdateRequest struct {
 	FixedReply             *string                       `json:"fixed_reply,omitempty"`               // 新的固定回复文案, 仅 type=custom 渠道。
 	Proxy                  *bool                         `json:"proxy,omitempty"`                     // 新的代理开关。
 	AutoSync               *bool                         `json:"auto_sync,omitempty"`                 // 新的自动同步开关。
+	AutoProbe              *bool                         `json:"auto_probe,omitempty"`                // 新的自动体检开关。
 	CustomHeader           *[]CustomHeader               `json:"custom_header,omitempty"`             // 新的自定义 Header。
 	ChannelProxy           *string                       `json:"channel_proxy,omitempty"`             // 新的渠道代理地址。
 	ParamOverride          *string                       `json:"param_override,omitempty"`            // 新的参数覆盖配置。

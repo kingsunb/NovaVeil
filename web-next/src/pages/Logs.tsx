@@ -109,8 +109,11 @@ const STATE_LABEL: Record<string, string> = {
 
 const ERR_CLASS_OPTIONS = [
   "zero_output",
+  "no_answer",
   "empty_completion",
   "early_eof",
+  "stream_idle",
+  "stream_budget",
   "timeout",
   "client_cancel",
   "admin_abort",
@@ -118,7 +121,9 @@ const ERR_CLASS_OPTIONS = [
   "upstream_5xx",
   "upstream_network",
   "upstream_error",
+  "channel_busy",
   "client_rejected",
+  "rounds_exhausted",
 ];
 
 const REQUEST_TRACE_SCHEMA = "novaveil.request-trace.v1";
@@ -126,15 +131,21 @@ const ERROR_LOG_SCHEMA = "novaveil.error-log.v1";
 
 function requestTraceDiagnostics(
   req: RequestState,
-  requestBody: unknown,
-  responseBody: unknown,
+  requestBody: string | null,
+  responseBody: string | null,
 ) {
   return {
     schema: REQUEST_TRACE_SCHEMA,
     exported_at: new Date().toISOString(),
     request: req,
-    request_body: typeof requestBody === "string" ? requestBody : null,
-    response_body: typeof responseBody === "string" ? responseBody : null,
+    request_body:
+      typeof requestBody === "string" && requestBody.length > 0
+        ? requestBody
+        : null,
+    response_body:
+      typeof responseBody === "string" && responseBody.length > 0
+        ? responseBody
+        : null,
   };
 }
 
@@ -147,29 +158,39 @@ function errorLogDiagnostics(e: ErrorLog) {
 }
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
-  const clipboard =
-    typeof navigator !== "undefined" ? navigator.clipboard : undefined;
-  if (clipboard?.writeText) {
-    try {
-      await clipboard.writeText(text);
-      return true;
-    } catch {
-      // 剪贴板失败时回退 textarea
-    }
-  }
+  const activeElement =
+    document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+  const container =
+    activeElement?.closest<HTMLElement>('[role="dialog"]') ??
+    document.querySelector<HTMLElement>('[role="dialog"]') ??
+    document.body;
+  let textarea: HTMLTextAreaElement | null = null;
   try {
-    const textarea = document.createElement("textarea");
+    const clipboard =
+      typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+    if (clipboard?.writeText) {
+      try {
+        await clipboard.writeText(text);
+        return true;
+      } catch {
+        // 剪贴板失败时回退 textarea
+      }
+    }
+    textarea = document.createElement("textarea");
     textarea.value = text;
     textarea.setAttribute("readonly", "");
     textarea.style.position = "fixed";
     textarea.style.opacity = "0";
-    document.body.appendChild(textarea);
+    container.appendChild(textarea);
     textarea.select();
-    const ok = document.execCommand("copy");
-    textarea.remove();
-    return ok;
+    return document.execCommand("copy");
   } catch {
     return false;
+  } finally {
+    textarea?.remove();
+    if (activeElement?.isConnected) activeElement.focus();
   }
 }
 
@@ -181,22 +202,26 @@ async function copyLogText(text: string) {
 
 async function buildTraceDiagnostics(
   req: RequestState,
-  loadedBody: string,
-  loadedResponse: string,
+  loadedBody: string | null,
+  loadedResponse: string | null,
   terminal: boolean,
 ) {
   let requestBody = loadedBody;
   let responseBody = loadedResponse;
   try {
     const fetched = await api.getRequestBody(req.id);
-    if (typeof fetched === "string") requestBody = fetched;
+    if (typeof fetched === "string" && fetched.length > 0) {
+      requestBody = fetched;
+    }
   } catch {
     // 接口不可用时保留已加载的预览
   }
   if (terminal) {
     try {
       const fetched = await api.getResponseBody(req.id);
-      if (typeof fetched === "string") responseBody = fetched;
+      if (typeof fetched === "string" && fetched.length > 0) {
+        responseBody = fetched;
+      }
     } catch {
       // 接口不可用时保留已加载的预览
     }
@@ -887,12 +912,21 @@ function TraceSheet({
   // 双列布局：左列切「请求体 / 分组路由 / 脱敏命中 / 详情」，右列时间线 + 响应始终可见。
   const [leftTab, setLeftTab] = useState<"body" | "route" | "mask" | "detail">("body");
   const [stopArmed, setStopArmed] = useState(false);
-  const [body, setBody] = useState<string>("");
-  const [response, setResponse] = useState<string>("");
+  const [body, setBody] = useState<string | null>(null);
+  const [response, setResponse] = useState<string | null>(null);
+  const [bodyFailed, setBodyFailed] = useState(false);
+  const [responseFailed, setResponseFailed] = useState(false);
   const [bodyLoading, setBodyLoading] = useState(false);
   const [responseLoading, setResponseLoading] = useState(false);
   const [exporting, setExporting] = useState<"copy" | "download" | null>(null);
+  const exportTokenRef = useRef(0);
+  const exportReqIdRef = useRef<number | null | undefined>(undefined);
   const attempts = req?.attempts ?? [];
+
+  if (exportReqIdRef.current !== req?.id) {
+    exportReqIdRef.current = req?.id;
+    exportTokenRef.current += 1;
+  }
 
   // 进行中请求的耗时每 500ms 重渲染（与 ElapsedCell 同款定时器），否则详情底部
   // 「进行中 · 1m22s」会冻结在首次渲染的值，秒数不随时间更新。
@@ -901,13 +935,22 @@ function TraceSheet({
 
   // 切换请求时清空上次缓存的请求体/响应体。
   useEffect(() => {
-    setBody("");
-    setResponse("");
+    setBody(null);
+    setResponse(null);
+    setBodyFailed(false);
+    setResponseFailed(false);
     setBodyLoading(false);
     setResponseLoading(false);
     setStopArmed(false);
     setExporting(null);
   }, [req?.id]);
+
+  useEffect(
+    () => () => {
+      exportTokenRef.current += 1;
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!stopArmed) return;
@@ -948,15 +991,22 @@ function TraceSheet({
   useEffect(() => {
     const myReqId = req?.id;
     if (myReqId == null) return;
+    setBodyFailed(false);
     setBodyLoading(true);
     let cancelled = false;
     api
       .getRequestBody(myReqId)
       .then((r) => {
-        if (!cancelled) setBody(r);
+        if (!cancelled) {
+          setBody(r);
+          setBodyFailed(false);
+        }
       })
       .catch(() => {
-        if (!cancelled) setBody("（拉取失败或请求体已截断）");
+        if (!cancelled) {
+          setBody(null);
+          setBodyFailed(true);
+        }
       })
       .finally(() => {
         if (!cancelled) setBodyLoading(false);
@@ -971,15 +1021,22 @@ function TraceSheet({
     const myReqId = req?.id;
     const status = req?.status;
     if (myReqId == null || status === "running" || status === "committed") return;
+    setResponseFailed(false);
     setResponseLoading(true);
     let cancelled = false;
     api
       .getResponseBody(myReqId)
       .then((r) => {
-        if (!cancelled) setResponse(r);
+        if (!cancelled) {
+          setResponse(r);
+          setResponseFailed(false);
+        }
       })
       .catch(() => {
-        if (!cancelled) setResponse("（拉取失败或响应体已截断）");
+        if (!cancelled) {
+          setResponse(null);
+          setResponseFailed(true);
+        }
       })
       .finally(() => {
         if (!cancelled) setResponseLoading(false);
@@ -994,25 +1051,28 @@ function TraceSheet({
   const currentReq = req;
   const requestFailed = req.status === "failed" || req.status === "canceled";
   const isRunning = req.status === "running" || req.status === "committed";
+  const traceLoading = bodyLoading || responseLoading;
 
   async function copyTraceDiagnostics() {
-    if (exporting) return;
+    if (exporting || traceLoading) return;
+    const token = exportTokenRef.current;
     setExporting("copy");
+    const payload = requestTraceDiagnostics(currentReq, body, response);
     try {
-      const payload = await buildTraceDiagnostics(
-        currentReq,
-        body,
-        response,
-        !isRunning,
+      const ok = await copyTextToClipboard(
+        JSON.stringify(payload, null, 2),
       );
-      await copyLogText(JSON.stringify(payload, null, 2));
+      if (token !== exportTokenRef.current) return;
+      if (ok) toast.success(zhCN.logs.copied);
+      else toast.error(zhCN.logs.copyFailed);
     } finally {
-      setExporting(null);
+      if (token === exportTokenRef.current) setExporting(null);
     }
   }
 
   async function downloadTraceDiagnostics() {
-    if (exporting) return;
+    if (exporting || traceLoading) return;
+    const token = exportTokenRef.current;
     setExporting("download");
     try {
       const payload = await buildTraceDiagnostics(
@@ -1021,9 +1081,10 @@ function TraceSheet({
         response,
         !isRunning,
       );
+      if (token !== exportTokenRef.current) return;
       downloadJson(zhCN.logs.traceFileName(currentReq.id), payload);
     } finally {
-      setExporting(null);
+      if (token === exportTokenRef.current) setExporting(null);
     }
   }
 
@@ -1113,7 +1174,13 @@ function TraceSheet({
               {leftTab === "body" ? (
                 <div className="space-y-3">
                   <FormattedBody
-                    content={bodyLoading ? "" : body}
+                    content={
+                      bodyLoading
+                        ? ""
+                        : bodyFailed
+                          ? "（拉取失败或请求体已截断）"
+                          : (body ?? "")
+                    }
                     loading={bodyLoading}
                   />
                 </div>
@@ -1169,7 +1236,7 @@ function TraceSheet({
                       className="h-7 px-2 text-[11px]"
                       aria-label={zhCN.logs.copyTrace}
                       loading={exporting === "copy"}
-                      disabled={exporting !== null}
+                      disabled={exporting !== null || traceLoading}
                       onClick={() => void copyTraceDiagnostics()}
                     >
                       <Copy className="h-3 w-3" aria-hidden />
@@ -1181,7 +1248,7 @@ function TraceSheet({
                       className="h-7 px-2 text-[11px]"
                       aria-label={zhCN.logs.downloadTrace}
                       loading={exporting === "download"}
-                      disabled={exporting !== null}
+                      disabled={exporting !== null || traceLoading}
                       onClick={() => void downloadTraceDiagnostics()}
                     >
                       <ArrowDownToLine className="h-3 w-3" aria-hidden />
@@ -1251,7 +1318,13 @@ function TraceSheet({
                   </div>
                 ) : (
                   <FormattedBody
-                    content={responseLoading ? "" : response}
+                    content={
+                      responseLoading
+                        ? ""
+                        : responseFailed
+                          ? "（拉取失败或响应体已截断）"
+                          : (response ?? "")
+                    }
                     loading={responseLoading}
                   />
                 )}

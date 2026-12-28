@@ -2,6 +2,8 @@
 
 Status: implemented
 
+> 后续：该篇保留的 v1 整形代码、模板与旧客户端复现能力已由 [删除 OpenCode v1 客户端分支](../simplification/2026-12-26-remove-opencode-v1-client.md) 删除；本篇删除内置 `OpenCode Free V1` 的决定仍有效。
+
 ## 问题
 
 2026-11-17 为 v2.3 客户端对齐恢复了一条 `OpenCode Free V1` 做旧客户端复现。用户现已明确不需要该渠道，要求删除。
@@ -21,7 +23,7 @@ Status: implemented
 
 - 部分取代 [对齐 opencode v2.3.0 客户端形态](2026-11-17-opencode-v23-client-alignment.md) 中「恢复一条 OpenCode Free V1」的决定；该篇 v2.3 头集、project 派生与迁移 30 等其余决定不变。
 - 重新落实 [下线 OpenCode 1.x 免费档渠道](../feature/2026-11-17-retire-opencode-v1-channels.md) 的删除结论，并补上该篇未覆盖的「迁移后种子补建」缺口。
-- `OpencodeLane="v1"` 的整形代码与模板保留，供自建渠道复现使用。
+- `OpencodeLane="v1"` 的整形代码与模板在本篇清理内置渠道时保留；其后续删除见 [删除 OpenCode v1 客户端分支](../simplification/2026-12-26-remove-opencode-v1-client.md)，现运行时不再提供 1.x 复现形态。
 
 ## 备选方案
 
@@ -33,7 +35,7 @@ Status: implemented
 ## 后果
 
 - 新库与升级库都不再出现 V1；升级库会删除 V1 的模型、分组成员与评估排序，历史用量仍按模型名保留。
-- 仍需要 1.x 形态做实验的实例可自建渠道并把 `opencode_lane` 设为 `v1`，代码路径仍支持。
+- 旧版 1.x 复现形态已不再提供；自建渠道的 `opencode_lane` 即使写 `v1` 也按当前 v2 形态处理。
 - 内置免费渠道总数变为 16，OpenCode 免费档收敛为 V2 主渠道与两条 V2 备用。
 - 启动清理是幂等的：新库与无残留库每次启动零改动；旧库即使 V1 在迁移 32 之后被重新补回，也会在下次启动被删除。
 

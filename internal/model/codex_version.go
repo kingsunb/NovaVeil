@@ -12,6 +12,7 @@ const (
 	CodexTemplateVersion    = "0.180.0"
 	CodexVersionPlaceholder = "{codex_version}"
 	codexTemplateUserAgent  = "codex-tui/" + CodexVersionPlaceholder + " (Windows 10.0.26200; x86_64) WindowsTerminal (codex-tui; " + CodexVersionPlaceholder + ")"
+	codexTemplateName       = "codex"
 )
 
 var codexSemVerPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
@@ -118,7 +119,7 @@ func EffectiveCodexVersion(state CodexVersionState) string {
 	return effective
 }
 
-// NormalizeHeaderTemplates 把出厂形态的 codex User-Agent 字面量版本回写为占位符。
+// NormalizeHeaderTemplates 只规范化 codex 模板的旧版 User-Agent。
 func NormalizeHeaderTemplates(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -130,6 +131,9 @@ func NormalizeHeaderTemplates(raw string) (string, error) {
 	}
 	changed := false
 	for i := range templates {
+		if templates[i].Name != codexTemplateName {
+			continue
+		}
 		for j := range templates[i].Headers {
 			header := &templates[i].Headers[j]
 			if !strings.EqualFold(header.HeaderKey, "user-agent") {

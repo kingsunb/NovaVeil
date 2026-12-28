@@ -146,9 +146,13 @@ func TestContextFitsWindowDefaultDensityMatchesUpstream(t *testing.T) {
 	if !contextFitsWindow(fits, 200_000, 0, baseURL, modelName) {
 		t.Fatal("1,420,000 字符按默认密度应装进 200K 手动窗口")
 	}
-	overflow := []byte(strings.Repeat("a", 1_500_000))
+	withinMargin := []byte(strings.Repeat("a", 1_500_000))
+	if !contextFitsWindow(withinMargin, 200_000, 0, baseURL, modelName) {
+		t.Fatal("1,500,000 字符估算约 211,267，应在 200K 窗口 110% 安全余量内放行")
+	}
+	overflow := []byte(strings.Repeat("a", 1_600_000))
 	if contextFitsWindow(overflow, 200_000, 0, baseURL, modelName) {
-		t.Fatal("1,500,000 字符按默认密度不应装进 200K 手动窗口")
+		t.Fatal("1,600,000 字符估算约 225,352，超过 200K 窗口 110% 应判定装不下")
 	}
 }
 
