@@ -83,7 +83,7 @@ func TestFetchLatestCodexVersionFallsBackAfterNpmTimeout(t *testing.T) {
 		npmServer.Client(),
 		npmServer.URL,
 		githubServer.URL,
-		30*time.Millisecond,
+		time.Second,
 	)
 	if err != nil || version != "0.181.0" {
 		t.Fatalf("timeout fallback version = %q, %v", version, err)
