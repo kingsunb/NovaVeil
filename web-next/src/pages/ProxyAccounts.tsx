@@ -24,9 +24,10 @@ import { zhCN } from "@/locales/zh-CN";
 
 /** 与后端 ocProbe* 常量对齐。 */
 const MAX_ACCOUNTS = 30000;
-const MAX_CONCURRENCY = 50;
-const DEFAULT_COUNT = 100;
-const DEFAULT_CONCURRENCY = 10;
+const MAX_CONCURRENCY = 100;
+const DEFAULT_COUNT = 1000;
+const DEFAULT_CONCURRENCY = 50;
+const DEFAULT_MODEL = "deepseek-v4.1-flash-free";
 /** 台账分页: 默认每页 100, 可选最大 5000。 */
 const LEDGER_PAGE_SIZE_DEFAULT = 100;
 const LEDGER_PAGE_SIZE_OPTIONS = [100, 200, 500, 1000, 5000];
@@ -76,6 +77,15 @@ function keyOptionLabel(key: ChannelKey, index: number): string {
   return `#${index + 1}(${key.remark || key.key_masked || key.id})`;
 }
 
+function defaultProbeModel(models: Channel["models"] | undefined): string {
+  const list = models ?? [];
+  if (list.some((model) => model.name === DEFAULT_MODEL)) return DEFAULT_MODEL;
+  const chat = list.find(
+    (model) => !model.upstream_protocol || model.upstream_protocol === "chat",
+  );
+  return (chat ?? list[0])?.name ?? "";
+}
+
 function outcomeTone(outcome: string): "success" | "danger" | "warning" | "neutral" {
   if (outcome === "healthy") return "success";
   if (outcome === "rejected") return "danger";
@@ -109,7 +119,7 @@ function ChannelSection({ channel }: { channel: Channel }) {
   const queryClient = useQueryClient();
   const [count, setCount] = useState(String(DEFAULT_COUNT));
   const [concurrency, setConcurrency] = useState(String(DEFAULT_CONCURRENCY));
-  const [modelName, setModelName] = useState(channel.models?.[0]?.name ?? "");
+  const [modelName, setModelName] = useState(defaultProbeModel(channel.models));
   const [running, setRunning] = useState(false);
   const [report, setReport] = useState<AccountProbeReport | null>(null);
   const [ledgerFilter, setLedgerFilter] = useState<LedgerFilter>("all");

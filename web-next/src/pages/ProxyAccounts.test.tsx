@@ -344,7 +344,44 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
     expect(screen.getByText("被拒 1")).toBeInTheDocument();
     expect(screen.getByText("失败 1")).toBeInTheDocument();
     expect(screen.getByText("FreeTierError: forbidden")).toBeInTheDocument();
-    expect(probeBodies[0]).toEqual({ channel_id: 7, count: 100, concurrency: 10, model: "model-a" });
+    expect(probeBodies[0]).toEqual({ channel_id: 7, count: 1000, concurrency: 50, model: "model-a" });
+  });
+
+  it("默认测试模型优先选择 deepseek-v4.1-flash-free", async () => {
+    const probeBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/channel/proxy-accounts/probe/")) return jsonResponse(jobDone);
+      if (url.includes("/channel/proxy-accounts/probe")) {
+        probeBodies.push(JSON.parse(String(init?.body ?? "{}")));
+        return jsonResponse(jobStart);
+      }
+      if (url.includes("/channel/list")) {
+        return jsonResponse([
+          eligibleChannel({
+            models: [
+              { id: 70, channel_id: 7, name: "model-a", source: "auto" },
+              { id: 71, channel_id: 7, name: "deepseek-v4.1-flash-free", source: "auto" },
+            ],
+          }),
+        ]);
+      }
+      if (url.includes("/channel/proxy-accounts?")) return ledgerFor(url);
+      return jsonResponse(null);
+    }));
+
+    render(
+      <Wrapper>
+        <ProxyAccountsPage />
+      </Wrapper>,
+    );
+
+    await screen.findAllByText("OpenCode Free");
+    expect(screen.getByLabelText("测试模型")).toHaveValue("deepseek-v4.1-flash-free");
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "开始体检" }));
+    await waitFor(() => expect(probeBodies).toHaveLength(1));
+    expect(probeBodies[0]).toMatchObject({ model: "deepseek-v4.1-flash-free" });
   });
 
   it("生成数量上限 30000", async () => {
@@ -369,12 +406,47 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
 
     await screen.findAllByText("OpenCode Free");
     const user = userEvent.setup();
-    await user.clear(screen.getByDisplayValue("100"));
+    await user.clear(screen.getByDisplayValue("1000"));
     await user.type(screen.getByDisplayValue(""), "30000");
     await user.click(screen.getByRole("button", { name: "开始体检" }));
 
     await waitFor(() => expect(probeBodies).toHaveLength(1));
-    expect(probeBodies[0]).toEqual({ channel_id: 7, count: 30000, concurrency: 10, model: "model-a" });
+    expect(probeBodies[0]).toEqual({ channel_id: 7, count: 30000, concurrency: 50, model: "model-a" });
+  });
+
+  it("并发数上限 100，超限不发请求", async () => {
+    const probeBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/channel/proxy-accounts/probe/")) return jsonResponse(jobDone);
+      if (url.includes("/channel/proxy-accounts/probe")) {
+        probeBodies.push(JSON.parse(String(init?.body ?? "{}")));
+        return jsonResponse(jobStart);
+      }
+      if (url.includes("/channel/list")) return jsonResponse([eligibleChannel({})]);
+      if (url.includes("/channel/proxy-accounts?")) return ledgerFor(url);
+      return jsonResponse(null);
+    }));
+
+    render(
+      <Wrapper>
+        <ProxyAccountsPage />
+      </Wrapper>,
+    );
+
+    await screen.findAllByText("OpenCode Free");
+    const user = userEvent.setup();
+    const concurrencyInput = screen.getByLabelText(/并发数/);
+    await user.clear(concurrencyInput);
+    await user.type(concurrencyInput, "101");
+    await user.click(screen.getByRole("button", { name: "开始体检" }));
+    expect(probeBodies).toHaveLength(0);
+
+    await user.clear(concurrencyInput);
+    await user.type(concurrencyInput, "100");
+    await user.click(screen.getByRole("button", { name: "开始体检" }));
+    await waitFor(() => expect(probeBodies).toHaveLength(1));
+    expect(probeBodies[0]).toMatchObject({ concurrency: 100 });
   });
 
   it("一键测试台账全部账号并展示进度结果", async () => {
@@ -410,7 +482,7 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
         "opencode0c7d8e9f",
         "opencode0d9e0f1a2",
       ],
-      concurrency: 10,
+      concurrency: 50,
       model: "model-a",
     });
     expect(await screen.findByText("健康 1")).toBeInTheDocument();
@@ -458,7 +530,7 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
     expect(probeBodies[0]).toEqual({
       channel_id: 7,
       accounts: ["opencode0e4f5a6b", "opencode0d9e0f1a2"],
-      concurrency: 10,
+      concurrency: 50,
       model: "model-a",
     });
 
@@ -546,7 +618,7 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
     const user = userEvent.setup();
     // 一键测试只测台账账号, 生成数量与它无关: 非法值不应阻塞。
     const countInput = screen
-      .getAllByDisplayValue("100")
+      .getAllByDisplayValue("1000")
       .find((element) => element instanceof HTMLInputElement);
     if (!countInput) throw new Error("生成数量输入框应存在");
     await user.clear(countInput);
@@ -554,7 +626,7 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
     await user.click(screen.getByRole("button", { name: "一键测试台账" }));
 
     await waitFor(() => expect(probeBodies).toHaveLength(1));
-    expect(probeBodies[0]).toMatchObject({ channel_id: 7, concurrency: 10 });
+    expect(probeBodies[0]).toMatchObject({ channel_id: 7, concurrency: 50 });
   });
 
   it("勾选账号后可批量删除已选", async () => {
@@ -757,7 +829,7 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
       channel_id: 12,
       key_id: "key-a",
       accounts: ["key-a"],
-      concurrency: 10,
+      concurrency: 50,
       model: "model-a",
     });
     expect(await screen.findByText("健康 1")).toBeInTheDocument();

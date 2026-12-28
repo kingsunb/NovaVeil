@@ -361,8 +361,9 @@ func testChannelKeys(c *gin.Context) {
 }
 
 // proxyAccountProbeRequest 是一次批量代理账号体检请求:
-// accounts 为空时生成 count 个随机账号(默认 100), 均不填时按默认行为执行;
-// key_id 指定渠道 Key(keyed 渠道必填); model 为空时由后端自动选择渠道首个 chat 协议模型。
+// accounts 为空时生成 count 个随机账号(默认 1000), 均不填时按默认行为执行;
+// key_id 指定渠道 Key(keyed 渠道必填); model 为空时优先用 deepseek-v4.1-flash-free,
+// 渠道未收录时回退首个 chat 协议模型。
 type proxyAccountProbeRequest struct {
 	ChannelID   int      `json:"channel_id" binding:"required"`
 	KeyID       string   `json:"key_id"`

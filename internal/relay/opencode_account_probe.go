@@ -36,11 +36,11 @@ const (
 	// ocProbeMaxAccounts 单次体检的账号数上限, 与台账容量对齐。
 	ocProbeMaxAccounts = 30_000
 	// ocProbeMaxConcurrency 单次体检的并发上限。
-	ocProbeMaxConcurrency = 50
+	ocProbeMaxConcurrency = 100
 	// ocProbeDefaultConcurrency 未指定时的并发数。
-	ocProbeDefaultConcurrency = 10
+	ocProbeDefaultConcurrency = 50
 	// ocProbeDefaultCount 未指定时的生成数量。
-	ocProbeDefaultCount = 100
+	ocProbeDefaultCount = 1000
 	// ocProbeDefaultTimeoutMS 未指定时的单账号探测超时。
 	ocProbeDefaultTimeoutMS = 120_000
 	// ocProbeMaxTimeoutMS 单账号探测超时上限。
@@ -232,8 +232,8 @@ func runAccountProbe(ctx context.Context, plan *ocProbePlan, concurrency int, ti
 // ProbeOpencodeAccounts 并发钉住账号探测免费档渠道, 同步等到全部账号出结论。
 // keyID 指定渠道 Key; keyed 渠道必须给出, 非 keyed 传空沿用首条密钥。
 // accounts 非空时逐个探测(去重), 为空时生成 count 个随机账号; modelName 为空时
-// 自动选渠道首个 chat 协议模型。健康与 403/429 的入池/冷却由 probeOnceWithAccount
-// 的回填逻辑完成, 这里只汇总结论。
+// 优先钉死 deepseek-v4.1-flash-free, 渠道未收录时回退首个 chat 协议模型。
+// 健康与 403/429 的入池/冷却由 probeOnceWithAccount 的回填逻辑完成, 这里只汇总结论。
 func ProbeOpencodeAccounts(ctx context.Context, channelID int, keyID string, accounts []string, count, concurrency, timeoutMS int, modelName string) (*AccountProbeReport, error) {
 	plan, err := prepareAccountProbe(ctx, channelID, keyID, accounts, count, modelName)
 	if err != nil {
