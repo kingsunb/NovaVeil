@@ -171,14 +171,17 @@ func TestTodoWriteToUpdatePlanArgs(t *testing.T) {
 	}
 }
 
-// TestObfuscateToolDescription 锁定描述混淆: 空格换不换行空格, 幂等, 无空格不变。
+// TestObfuscateToolDescription 锁定描述混淆: 空格与 NBSP 换零宽空格, 幂等, 无空格不变。
 func TestObfuscateToolDescription(t *testing.T) {
 	got := obfuscateToolDescription("hello world")
-	if !strings.ContainsRune(got, '\u00a0') {
-		t.Fatal("应替换为不换行空格")
+	if got != "hello\u200bworld" {
+		t.Fatalf("应替换为零宽空格, 实际 %q", got)
 	}
-	if strings.Contains(got, "hello world") {
-		t.Fatal("原文不应直接出现")
+	if strings.ContainsRune(got, '\u00a0') {
+		t.Fatal("不应保留不换行空格")
+	}
+	if obfuscateToolDescription("hello\u00a0world") != "hello\u200bworld" {
+		t.Fatal("客户端自带 NBSP 应清理为零宽空格")
 	}
 	if obfuscateToolDescription(got) != got {
 		t.Fatal("应幂等")

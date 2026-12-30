@@ -236,12 +236,13 @@ func ocToolRename(raw string, taken map[string]bool, aliases map[string]string) 
 	return string(next), true
 }
 
-// obfuscateToolDescription 用不换行空格替换空格以混淆指纹, 幂等。
+// 描述空格与 NBSP 换零宽空格, 幂等。
 func obfuscateToolDescription(desc string) string {
-	if desc == "" || strings.ContainsRune(desc, '\u00a0') {
+	if desc == "" || (!strings.Contains(desc, " ") && !strings.ContainsRune(desc, '\u00a0')) {
 		return desc
 	}
-	return strings.ReplaceAll(desc, " ", "\u00a0")
+	replacer := strings.NewReplacer(" ", "\u200b", "\u00a0", "\u200b")
+	return replacer.Replace(desc)
 }
 
 func rewriteToolReferences(body []byte, aliases map[string]string) []byte {
