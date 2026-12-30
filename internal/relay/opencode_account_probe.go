@@ -361,8 +361,8 @@ func ocProbeRawRequest(format llm.APIFormat, channel model.Channel, modelName, d
 var opencodeProbeV2JSON []byte
 
 // ocProbeTemplate 是官方客户端实抓的体检模板: 系统提示(含动态标记)与全量工具定义。
-// 2026-10-24 在本地抓包上游用 opencode 2.1.4 发一条默认测试消息捕获;
-// 工具定义与抓包原文逐字节一致, 系统提示仅模型/展示名/日期三处动态化。
+// 2026-12-30 在本地抓包用 opencode 2.7.0 发一条默认测试消息捕获;
+// 工具定义与抓包原文逐字节一致, 系统提示仅模型/展示名/日期/工作目录四处动态化。
 type ocProbeTemplate struct {
 	System string          `json:"system"`
 	Tools  json.RawMessage `json:"tools"`

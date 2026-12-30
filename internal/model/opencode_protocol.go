@@ -77,8 +77,8 @@ func OpencodeSeedProtocols(baseURL string) map[string]string {
 	return out
 }
 
-// OpenCode 免费档官方客户端指纹版本；取 2026-12-06 官方 @opencode/cli 2.4.5 二进制内嵌 UA。
-const opencodeV2ClientVersion = "2.4.5"
+// OpenCode 免费档官方客户端指纹版本；取 2026-12-30 官方 @opencode/cli 2.7.0 二进制内嵌 UA。
+const opencodeV2ClientVersion = "2.7.0"
 
 // OpencodeV2UserAgent 返回官方 v2 客户端的 User-Agent。
 func OpencodeV2UserAgent() string {

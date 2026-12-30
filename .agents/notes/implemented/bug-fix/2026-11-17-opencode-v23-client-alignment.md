@@ -2,6 +2,7 @@
 
 Status: implemented
 
+> 后续：客户端版本、系统提示与工具集已按 2.7.0 实抓更新，见 [对齐 opencode 2.7.0 客户端形态](2026-12-30-opencode-27-client-alignment.md)；本篇其余决定仍有效。
 > 部分取代：恢复 `OpenCode Free V1` 的决定已被 [彻底删除 OpenCode Free V1 渠道](2026-11-19-remove-restored-opencode-free-v1.md) 撤回；本篇其余 v2.3 对齐决定不变。
 
 ## 问题

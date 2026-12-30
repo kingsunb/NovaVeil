@@ -206,7 +206,7 @@ func opencodeFreeLaneAccept(channel model.Channel) string {
 }
 
 // applyOpencodeFreeLaneHeaders 在连线上游前设置 OpenCode 免费档的请求头:
-//   - User-Agent 动态覆盖为 opencode/latest/2.4.5/cli, Accept 用 */*;
+//   - User-Agent 动态覆盖为 opencode/latest/2.7.0/cli, Accept 用 */*;
 //   - v2.3.0 实抓不发送 x-opencode-request, 陈旧值显式删除;
 //   - Anthropic 出站补 beta=true。
 //

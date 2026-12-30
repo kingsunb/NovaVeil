@@ -63,7 +63,7 @@ func TestBunSidecarRoundTripForwardsAndStreams(t *testing.T) {
 	}
 	req.Header.Set("Authorization", "Bearer public")
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "opencode/latest/2.4.5/cli")
+	req.Header.Set("User-Agent", "opencode/latest/2.7.0/cli")
 	req.Header.Set("X-Opencode-Session", "ses_e8c23e83effeqhaDsqfGMpEXYq")
 
 	resp, err := transport.RoundTrip(req)
@@ -94,7 +94,7 @@ func TestBunSidecarRoundTripForwardsAndStreams(t *testing.T) {
 	for name, want := range map[string]string{
 		"Authorization":      "Bearer public",
 		"Content-Type":       "application/json",
-		"User-Agent":         "opencode/latest/2.4.5/cli",
+		"User-Agent":         "opencode/latest/2.7.0/cli",
 		"x-opencode-session": "ses_e8c23e83effeqhaDsqfGMpEXYq",
 	} {
 		if headers[name] != want {
