@@ -95,7 +95,7 @@ describe("<ModelEvalPage /> 视图入口", () => {
     const fetchMock = mockEvalApis([channelWith("channel", 1, 10)]);
     render(<Wrapper initialEntry="/model-eval?view=history"><ModelEvalPage /></Wrapper>);
 
-    expect(await screen.findByText("没有匹配的评估记录")).toBeInTheDocument();
+    expect(await screen.findByText("还没有评估历史")).toBeInTheDocument();
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/model-eval/stats"))).toBe(false);
   });
 

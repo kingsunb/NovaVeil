@@ -338,7 +338,7 @@ func TestOcProxyProbeOutcomeUpdatesPool(t *testing.T) {
 	assert.Equal(t, ocProxyTierUsable, ocProxyCandidateTier(state, time.Now()))
 }
 
-// 真实转发成功与体检成功都清连续失败, 都不清窗口。
+// 成功清连续失败, 保留窗口与未到期冷却。
 func TestMarkSuccessClearsConsecutiveNotWindow(t *testing.T) {
 	for _, probe := range []bool{false, true} {
 		pool := &ocProxyPool{loaded: true, accounts: map[string]*ocProxyAccount{
@@ -358,7 +358,7 @@ func TestMarkSuccessClearsConsecutiveNotWindow(t *testing.T) {
 		state := pool.accounts["a"]
 		assert.Zero(t, state.consecutiveFailures)
 		assert.Equal(t, 2, state.failureWindowCount, "成功不清窗口")
-		assert.True(t, state.cooldownUntil.IsZero())
+		assert.True(t, state.cooldownUntil.After(time.Now()), "成功不解除未到期冷却")
 		assert.True(t, state.verified)
 	}
 }

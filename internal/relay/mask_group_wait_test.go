@@ -50,8 +50,13 @@ func TestMaskWaitsForGroupThenMasksBeforeForward(t *testing.T) {
 
 	// 主循环首轮分组暂不可得: 请求必须等待, 不得用明文直发上游。
 	origLookup := groupLookupFunc
+	var groupMissing atomic.Bool
+	groupMissing.Store(true)
 	groupLookupFunc = func(name string) (model.Group, error) {
-		return model.Group{}, errors.New("group transient missing")
+		if groupMissing.Load() {
+			return model.Group{}, errors.New("group transient missing")
+		}
+		return origLookup(name)
 	}
 	t.Cleanup(func() { groupLookupFunc = origLookup })
 
@@ -66,7 +71,7 @@ func TestMaskWaitsForGroupThenMasksBeforeForward(t *testing.T) {
 
 	// 请求进入等待路径后恢复分组读取, 模拟分组短暂被删后重现。
 	time.Sleep(100 * time.Millisecond)
-	groupLookupFunc = origLookup
+	groupMissing.Store(false)
 
 	select {
 	case code := <-codeCh:
