@@ -13,10 +13,10 @@ Status: implemented
 - 选号改为四级分层（数值越小越优先）：`ocProxyTierUsable=0` 为体检健康或近 7 天真实成功；`ocProxyTierHistory=1` 为曾成功但当前不满足可用层（超期或最近体检非健康）；`ocProxyTierUntested=2` 为 UTC 日未体检且无成功记录；`ocProxyTierFallback=3` 为 UTC 日已测且非健康。`ocProxyCandidateTier` 负责定层，`ocProxyCandidateBetter(a,b,now)` 先比层，同层再比连续失败少、已验证、最近成功。「当天」统一按 UTC 日界，与冷却重置对齐，台账的「今日已测」筛选与成功天数统计同口径。
 - `ocProxyUsable` 只保留「并发未满 + 未冷却」两个硬条件，让历史/未测试/当天失败层都能在可用池空时按层回退；不再因 7 天过期直接排除账号。
 - `ocProxyAccount` 增加 `lastProbeAt`、`lastProbeOutcome`、`successCount`，加载池时从 `opencode_proxy_accounts` 行恢复，重启后分层不丢。真实成功与体检成功都累加 `successCount`；体检成功同时写 `lastProbeAt=now`、`lastProbeOutcome=healthy`。新增 `markOpencodeProxyProbeOutcomeForKey`，体检落库后即时同步进程内池。最近体检为 `error` 或 `rejected` 且没有更晚的真实成功时，近期成功不能把账号留在可用层。
-- `opencodeRejectCooldown(now)` 一律返回距下一个 UTC 零点的时长（上限 24 小时），忽略 `Retry-After`；`markOpencodeProxyRejected*` 与 `markOpencodeProxyRateLimited*` 删除 `retryAfter` 参数，业务转发与账号体检调用点同步收敛。上下文探测调用点已随探测页删除。
+- 本篇的 UTC 零点冷却时长决定继续适用于 403；代理账号 429 的累计计数与阶梯冷却改由 [按账号阶梯冷却与轮换请求身份](../feature/2026-12-31-opencode-account-429-cooldown-and-identity-rotation.md) 定义。上下文探测调用点已随探测页删除。
 - 台账「可用」定义保持只认体检健康或真实成功；网络错误、被拒与冷却仍计入不可用。选号回退到历史/未测试层不改变台账展示。
 
-本决定取代 [429 冷却优先取 Retry-After](./2026-10-26-opencode-429-retry-after-cooldown.md) 的时长来源；403/429 同类处理、两会话计票、换号重试与 Key 不冷却等其余语义不变。旧篇仅保留当初采纳 `Retry-After` 的取证与理由，互链见该篇顶部。
+本篇仍约束账号分层、403 冷却至 UTC 零点以及 Key 隔离；代理账号 429 的两会话计票与 UTC 零点冷却已由 [按账号阶梯冷却与轮换请求身份](../feature/2026-12-31-opencode-account-429-cooldown-and-identity-rotation.md) 取代。`Retry-After` 相关历史取证仍留在 [旧笔记](./2026-10-26-opencode-429-retry-after-cooldown.md)。
 
 ## 备选方案
 
@@ -28,8 +28,8 @@ Status: implemented
 
 ## 后果
 
-- 收益：可用池为空时按「历史可用 → 当天未测试 → 当天已测非健康」稳定回退，不再一空就新建随机账号；冷却截止与免费档 UTC 天配额对齐，重启后由数据库恢复。
-- 代价与已知上限：若上游未来改为非 UTC 天粒度或按身份续期，固定 UTC 零点会低估冷却时长，重访信号是观察 `Retry-After` 与零点再次出现系统性偏差；当天已测非健康账号仍是最后回退，可能再吃一次失败。
+- 收益：可用池为空时按「历史可用 → 当天未测试 → 当天已测非健康」稳定回退，不再一空就新建随机账号；403 冷却截止与免费档 UTC 天配额对齐，重启后由数据库恢复。代理账号 429 的阶梯冷却见 [后续决定](../feature/2026-12-31-opencode-account-429-cooldown-and-identity-rotation.md)。
+- 代价与已知上限：若上游未来改为非 UTC 天粒度或按身份续期，403 的固定 UTC 零点会低估冷却时长，重访信号是观察 `Retry-After` 与零点再次出现系统性偏差；当天已测非健康账号仍是最后回退，可能再吃一次失败。429 的 10/30/60 分钟阶梯规则不属于本篇，见 [后续决定](../feature/2026-12-31-opencode-account-429-cooldown-and-identity-rotation.md)。
 - 兼容：普通 public 与 keyed 免费渠道共用同一套分层与冷却；keyed 每 Key 固定一个账号，分层只影响它在多账号池中的优先级。
 
 ## 验证
@@ -42,4 +42,4 @@ cd web-next && pnpm test -- ProxyAccounts
 
 - `TestOcProxyCandidateTier`、`TestOcProxyPickFallsBackByTier`：锁定四级分层与回退顺序；`TestOcProxyCandidateTierProbeErrorAfterSuccess`、`TestOcProxyCandidateTierProbeRejectedAfterSuccess`：最近体检非健康覆盖旧成功。
 - `TestOcProxyProbeOutcomeUpdatesPool`：体检结论即时进入进程内池。
-- `TestOpencodeRejectCooldown`、`TestOpencodeProxy429CoolsUntilUTCMidnight`：冷却固定到下一个 UTC 零点并忽略 `Retry-After`。
+- `TestOpencodeRejectCooldown`：本篇的 403 冷却固定到下一个 UTC 零点并忽略 `Retry-After`；代理账号 429 的阶梯契约与用例见 [后续决定](../feature/2026-12-31-opencode-account-429-cooldown-and-identity-rotation.md)。

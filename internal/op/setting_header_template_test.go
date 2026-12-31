@@ -63,10 +63,15 @@ func TestHeaderTemplatesDynamicVersionReadAndSave(t *testing.T) {
 	for _, setting := range settings {
 		if setting.Key == model.SettingKeyHeaderTemplates {
 			found = true
-			require.Equal(t, rendered, setting.Value)
+			expected, err := maskHeaderTemplateSecrets(rendered)
+			require.NoError(t, err)
+			require.Equal(t, expected, setting.Value)
 		}
 	}
 	require.True(t, found)
+	masked, err := SettingGetStringMasked(model.SettingKeyHeaderTemplates)
+	require.NoError(t, err)
+	require.Contains(t, masked, model.RedactedSecret)
 }
 
 func TestSettingRefreshCacheMigratesLegacyCodexTemplate(t *testing.T) {

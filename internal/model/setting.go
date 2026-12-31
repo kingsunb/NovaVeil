@@ -275,10 +275,9 @@ func (s *Setting) Validate() error {
 		}
 		return nil
 	case SettingKeyMaskConfig:
-		// 脱敏配置以 JSON 存储, 解析后交由 MaskConfig.Validate 校验自定义敏感词的条数/长度/唯一性。
-		var cfg MaskConfig
-		if err := json.Unmarshal([]byte(s.Value), &cfg); err != nil {
-			return fmt.Errorf("脱敏配置必须是合法的 JSON")
+		cfg, err := ParseMaskConfig(s.Value)
+		if err != nil {
+			return err
 		}
 		return cfg.Validate()
 	case SettingKeyModelFilter:

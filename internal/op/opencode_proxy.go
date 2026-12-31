@@ -84,9 +84,8 @@ func saveOpencodeAccountSuccessForKey(channelID int, keyID, account string, at t
 			"success_days":     gorm.Expr("CASE WHEN last_success_day = ? THEN success_days ELSE success_days + 1 END", day),
 			"last_success_day": day,
 			counterColumn:      gorm.Expr(counterColumn + " + 1"),
-			// 成功即清除冷却, 与池内回填语义一致; 不清会让台账页在冷却期内
-			// 持续显示「健康但不可用」, 且重启后池从库加载又回到冷却。
-			"cooldown_until": time.Time{},
+			// 保留未到期冷却, 防止成功绕过限流。
+			"cooldown_until": gorm.Expr("CASE WHEN cooldown_until > ? THEN cooldown_until ELSE ? END", at, time.Time{}),
 		}),
 	}).Create(&row)
 	if result.Error != nil {
@@ -177,7 +176,7 @@ func SaveOpencodeProxyCooldownForKey(channelID int, keyID, account string, until
 	result := conn.Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "channel_id"}, {Name: "key_id"}, {Name: "account"}},
 		DoUpdates: clause.Assignments(map[string]interface{}{
-			"cooldown_until":       until,
+		"cooldown_until":       gorm.Expr("CASE WHEN cooldown_until > ? THEN cooldown_until ELSE ? END", until, until),
 			"failure_window_start": time.Time{},
 			"failure_window_count": 0,
 			"updated_at":           time.Now(),
@@ -185,6 +184,40 @@ func SaveOpencodeProxyCooldownForKey(channelID int, keyID, account string, until
 	}).Create(&row)
 	if result.Error != nil {
 		return fmt.Errorf("保存代理账号冷却记录失败: %w", result.Error)
+	}
+	return nil
+}
+
+// SaveOpencodeProxyRateLimitForKey 原子合并账号的 UTC 日 429 计数与阶梯冷却。
+func SaveOpencodeProxyRateLimitForKey(channelID int, keyID, account string, at time.Time, count int, until time.Time) error {
+	conn := db.GetDB()
+	if conn == nil {
+		return nil
+	}
+	day := at.UTC().Format("2006-01-02")
+	row := model.OpencodeProxyAccount{
+		ChannelID:      channelID,
+		KeyID:          keyID,
+		Account:        account,
+		Source:         model.OpencodeAccountSourceTraffic,
+		RateLimitDay:   day,
+		RateLimitCount: count,
+		CooldownUntil:  until,
+	}
+	updates := map[string]interface{}{
+		"rate_limit_day": gorm.Expr("CASE WHEN rate_limit_day < ? THEN ? ELSE rate_limit_day END", day, day),
+		"rate_limit_count": gorm.Expr("CASE WHEN rate_limit_day < ? THEN ? WHEN rate_limit_day = ? AND rate_limit_count < ? THEN ? ELSE rate_limit_count END", day, count, day, count, count),
+		"cooldown_until": gorm.Expr("CASE WHEN rate_limit_day < ? OR (rate_limit_day = ? AND rate_limit_count <= ?) THEN CASE WHEN cooldown_until > ? THEN cooldown_until ELSE ? END ELSE cooldown_until END", day, day, count, until, until),
+		"failure_window_start": time.Time{},
+		"failure_window_count": 0,
+		"updated_at": time.Now(),
+	}
+	result := conn.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "channel_id"}, {Name: "key_id"}, {Name: "account"}},
+		DoUpdates: clause.Assignments(updates),
+	}).Create(&row)
+	if result.Error != nil {
+		return fmt.Errorf("保存代理账号 429 冷却失败: %w", result.Error)
 	}
 	return nil
 }

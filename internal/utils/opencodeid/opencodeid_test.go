@@ -1,9 +1,27 @@
 package opencodeid
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 )
+
+func TestGenerateProjectID(t *testing.T) {
+	first, err := GenerateProjectID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := GenerateProjectID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(first) {
+		t.Fatalf("随机 project ID 格式错误: %q", first)
+	}
+	if first == second {
+		t.Fatalf("连续生成的 project ID 不应相同: %q", first)
+	}
+}
 
 func TestProjectIDForLane(t *testing.T) {
 	commit := "0123456789abcdef0123456789abcdef01234567"

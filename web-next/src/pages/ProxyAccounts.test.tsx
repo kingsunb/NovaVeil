@@ -449,8 +449,9 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
     expect(probeBodies[0]).toMatchObject({ concurrency: 100 });
   });
 
-  it("一键测试台账全部账号并展示进度结果", async () => {
+  it("一键测试默认只测今日未测试账号并展示进度结果", async () => {
     const probeBodies: Array<Record<string, unknown>> = [];
+    const ledgerUrls: string[] = [];
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("/channel/proxy-accounts/probe/")) return jsonResponse(jobDone);
@@ -459,7 +460,10 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
         return jsonResponse(jobStart);
       }
       if (url.includes("/channel/list")) return jsonResponse([eligibleChannel({})]);
-      if (url.includes("/channel/proxy-accounts?")) return ledgerFor(url);
+      if (url.includes("/channel/proxy-accounts?")) {
+        ledgerUrls.push(url);
+        return ledgerFor(url);
+      }
       return jsonResponse(null);
     }));
 
@@ -471,21 +475,54 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
 
     await screen.findByText("opencode0a1b2c3d");
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "一键测试台账" }));
+    await user.click(screen.getByRole("button", { name: "一键测试今日未测试" }));
 
     await waitFor(() => expect(probeBodies).toHaveLength(1));
+    expect(ledgerUrls.some((url) => url.includes("filter=untested"))).toBe(true);
     expect(probeBodies[0]).toEqual({
       channel_id: 7,
-      accounts: [
-        "opencode0a1b2c3d",
-        "opencode0e4f5a6b",
-        "opencode0c7d8e9f",
-        "opencode0d9e0f1a2",
-      ],
+      accounts: ["opencode0e4f5a6b", "opencode0c7d8e9f", "opencode0d9e0f1a2"],
       concurrency: 50,
       model: "model-a",
     });
     expect(await screen.findByText("健康 1")).toBeInTheDocument();
+  });
+
+  it("今日未测试账号为空时一键测试不发起体检", async () => {
+    const probeBodies: Array<Record<string, unknown>> = [];
+    const { toast } = await import("sonner");
+    const infoSpy = vi.spyOn(toast, "info");
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/channel/proxy-accounts/probe/")) return jsonResponse(jobDone);
+      if (url.includes("/channel/proxy-accounts/probe")) {
+        probeBodies.push(JSON.parse(String(init?.body ?? "{}")));
+        return jsonResponse(jobStart);
+      }
+      if (url.includes("/channel/list")) return jsonResponse([eligibleChannel({})]);
+      if (url.includes("/channel/proxy-accounts?")) {
+        if (url.includes("filter=untested")) {
+          return jsonResponse({ ...ledger, items: [], total: ledger.items.length, untested: 0 });
+        }
+        return ledgerFor(url);
+      }
+      return jsonResponse(null);
+    }));
+
+    render(
+      <Wrapper>
+        <ProxyAccountsPage />
+      </Wrapper>,
+    );
+
+    await screen.findByText("opencode0a1b2c3d");
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "一键测试今日未测试" }));
+
+    await waitFor(() => expect(infoSpy).toHaveBeenCalledWith("今日没有未测试的账号"));
+    expect(probeBodies).toHaveLength(0);
+    expect(screen.getByRole("button", { name: "一键测试今日未测试" })).toBeEnabled();
+    infoSpy.mockRestore();
   });
 
   it("台账四态筛选、勾选账号与开关自动体检", async () => {
@@ -623,7 +660,7 @@ describe("<ProxyAccountsPage /> 账号体检", () => {
     if (!countInput) throw new Error("生成数量输入框应存在");
     await user.clear(countInput);
     await user.type(countInput, "0");
-    await user.click(screen.getByRole("button", { name: "一键测试台账" }));
+    await user.click(screen.getByRole("button", { name: "一键测试今日未测试" }));
 
     await waitFor(() => expect(probeBodies).toHaveLength(1));
     expect(probeBodies[0]).toMatchObject({ channel_id: 7, concurrency: 50 });

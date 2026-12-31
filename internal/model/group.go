@@ -16,8 +16,8 @@ type GroupRelayConfig struct {
 	MemberNonStreamResponseTimeoutSeconds int     `json:"member_non_stream_response_timeout_seconds" binding:"omitempty,min=1"` // 单个成员返回完整非流式响应的超时秒数。
 	MemberStreamFirstEventTimeoutSeconds  int     `json:"member_stream_first_event_timeout_seconds" binding:"omitempty,min=1"`  // 单个成员返回首个有效流事件的超时秒数。
 	MemberStreamIdleTimeoutSeconds        int     `json:"member_stream_idle_timeout_seconds" binding:"omitempty,min=0"`         // 流式转发期相邻事件间的空闲超时秒数, 超时终止流并按失败定稿; 0 表示不限时。
-	MemberStreamMaxBytes                  int     `json:"member_stream_max_bytes" binding:"omitempty,min=0"`                    // 单次流式转发累计事件字节数上限, 超过按失败定稿; 0 表示不限。
-	MemberStreamMaxEvents                 int     `json:"member_stream_max_events" binding:"omitempty,min=0"`                   // 单次流式转发累计事件数上限, 超过按失败定稿; 0 表示不限。
+	MemberStreamMaxBytes                  int     `json:"member_stream_max_bytes" binding:"omitempty,min=0"`                    // 单次流式转发累计事件字节数上限, 超过按失败定稿; 0 表示使用安全上限(256 MiB)。
+	MemberStreamMaxEvents                 int     `json:"member_stream_max_events" binding:"omitempty,min=0"`                   // 单次流式转发累计事件数上限, 超过按失败定稿; 0 表示使用安全上限(200 万)。
 	MemberCooldownSeconds                 int     `json:"member_cooldown_seconds" binding:"omitempty,min=1"`                    // 单个成员耗尽尝试后被跳过的秒数，仅在故障转移模式生效。
 	MemberAffinitySeconds                 int     `json:"member_affinity_seconds" binding:"omitempty,min=0"`                    // 成员亲和时间:故障切换成功后继续保持当前成员的秒数;当前成员失败会立即结束亲和,0 表示不保持。
 	MaxRequestRounds                      int     `json:"max_request_rounds" binding:"omitempty,min=1"`                         // 单个请求允许消耗的最大尝试轮次(含引用链结构性跳过),超过后请求以失败收尾,防止异常配置把请求钉成无限循环。

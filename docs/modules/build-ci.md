@@ -18,6 +18,7 @@
 - `run-local.sh`：找对应架构二进制 → 杀旧进程 → nohup 启动 → 端口等待 → `GET /` 必须 200 → 打印初始密码与版本；只换进程、保留 `data/`。
 - Compose 生产模板：`NOVAVEIL_IMAGE` 必填且建议 pin `@sha256:<digest>`；非 root 10001:10001、只读 rootfs + /tmp tmpfs、`cap_drop: ALL` + no-new-privileges、pids/mem/cpus 限额、宿主仅绑 `127.0.0.1:8888`、外部卷预置 0700@10001。
 - Dockerfile：Alpine 按 digest pin、二进制 0555 root 所有、entrypoint umask 0077、wget healthcheck；另从 `oven/bun:1.4.4-alpine`（digest pin）复制 Bun 到 `/usr/local/bin/bun`，供 OpenCode 免费档 sidecar 使用。
+- 可选 `web-router` 对 `/api/` 与 `/v1/` 边收边转发请求体，不先在代理临时目录缓冲整个上传。入口上限为普通管理请求 8 MiB、备份导入请求 129 MiB（含表单开销）、中转请求 16 MiB；文件大小与解压后的大小仍由 Go 后端检查。
 
 ### CI（9 个 workflow）
 
@@ -48,7 +49,7 @@ Go 1.27.5 / Node 22.23.5 / pnpm 11.21 在 CI 硬编码；本地开发用 `GOTOOL
 
 ## 已知边界
 
-- CI 的 `go test` 未开 `-race`（`-count=1 -timeout=10m`）：涉及并发的改动须本地 `go test -race` 自查，不要依赖 CI 兜底。
+- CI 的 `go-test` 仍跑全量单测；`go-race` 单独对 keylimit、relay、op、server/auth、server/middleware、server/handlers 跑 `-race`，其余包的并发改动仍须本地自查。
 - `docker-publish` 推 `:latest` / `:sha-<short>` 多架构 manifest，并保留 per-arch `:sha-<short>-<arch>` 标签；manifest 由 `docker manifest` 手工组装，未生成 buildx provenance（无构建出处证明）；生产必须 pin digest。
 - 运行时镜像在构建时执行 `apk upgrade` 拉取 Alpine v3.21 安全补丁；基础 rootfs 仍按 digest 固定，但包版本随仓库滚动，不保证字节级可复现。
 - `ghcr-cleanup` 每周只保留最近 20 个 GHCR 版本（`:latest` 除外）；生产 pin 的 digest 若早于该窗口会被删除，升级窗口内需跟进。

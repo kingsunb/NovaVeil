@@ -136,6 +136,29 @@ describe("api.getAPIKeySecret", () => {
   });
 });
 
+describe("api.getHeaderTemplateSecret", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("POST 按需接口并返回 value 字符串", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(ok({ value: "[]" }))),
+    );
+    await expect(api.getHeaderTemplateSecret()).resolves.toBe("[]");
+    const [url, init] = vi.mocked(fetch).mock.calls[0];
+    expect(url).toContain("/setting/header-templates/secret");
+    expect(init?.method).toBe("POST");
+  });
+
+  it("value 非字符串时返回空串", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(ok({ value: 123 }))),
+    );
+    await expect(api.getHeaderTemplateSecret()).resolves.toBe("");
+  });
+});
+
 describe("api.getChannelKeys", () => {
   afterEach(() => vi.unstubAllGlobals());
 

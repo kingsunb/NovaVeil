@@ -19,8 +19,11 @@ const (
 	ocProxyPerAccountSessions = 1
 	// ocProxySuccessTTL 内成功过的账号优先复用。
 	ocProxySuccessTTL = 7 * 24 * time.Hour
-	// 403/429 被拒账号统一冷却到下一个 UTC 零点, 上限 24 小时。
+	// 403 被拒账号冷却到下一个 UTC 零点, 上限 24 小时。
 	ocProxyRejectedCooldown = 24 * time.Hour
+	ocProxy429FirstCooldown = 10 * time.Minute
+	ocProxy429SecondCooldown = 30 * time.Minute
+	ocProxy429ThirdCooldown = 60 * time.Minute
 	// ocProxyMaxAccounts 是每渠道账号数上限, 库内按此淘汰。
 	ocProxyMaxAccounts = 30000
 	// 每成员每请求最多换号三次。
@@ -29,10 +32,6 @@ const (
 	ocPruneInterval = 10 * time.Minute
 	// ocProxySessionTTL 是会话与账号粘合的记忆时长。
 	ocProxySessionTTL = 24 * time.Hour
-	// ocProxy429VoteWindow 是 429 计票窗口。
-	ocProxy429VoteWindow = 24 * time.Hour
-	// ocProxy429Quorum 是触发冷却所需的不同会话数。
-	ocProxy429Quorum = 2
 	// ocProxyFailureWindow 是真实失败翻滚窗口。
 	ocProxyFailureWindow = 24 * time.Hour
 	// ocProxyFailureWindowLimit 是窗口内触发冷却的失败次数。
@@ -58,6 +57,8 @@ type ocProxyAccount struct {
 	// 24h 失败窗口, 落库供重启恢复。
 	failureWindowStart time.Time
 	failureWindowCount int
+	rateLimitDay       string
+	rateLimitCount     int
 }
 
 // ocProxyPool 是单渠道的账号池, 首次使用时从库加载。
@@ -73,8 +74,6 @@ type ocProxyPool struct {
 	// sessionBanned 记录会话内已被 429/403 拉黑的账号: 粘合选号时排除,
 	// 防止换号重试落回刚被拒绝的出口。带时间戳供 TTL 清理。
 	sessionBanned map[string]map[string]time.Time
-	// rateLimited 按会话累计 429 计票, 达到 quorum 才冷却账号。
-	rateLimited map[string]time.Time
 }
 
 // ocSessionBinding 是会话与账号的粘合记录, at 用于 TTL 清理。
@@ -125,7 +124,6 @@ func newOpencodeProxyPool() *ocProxyPool {
 		accounts:      make(map[string]*ocProxyAccount),
 		sessionBound:  make(map[string]ocSessionBinding),
 		sessionBanned: make(map[string]map[string]time.Time),
-		rateLimited:   make(map[string]time.Time),
 	}
 }
 
@@ -156,6 +154,8 @@ func loadOpencodeProxyPoolForKey(pool *ocProxyPool, channelID int, keyID string)
 			lastProbeAt:      row.LastProbeAt,
 			lastProbeOutcome: row.LastProbeOutcome,
 			successCount:     row.SuccessCount,
+			rateLimitDay:     row.RateLimitDay,
+			rateLimitCount:   row.RateLimitCount,
 		}
 		// 冷却行的窗口由冷却写入清零; 未冷却行按库内快照恢复, 到期后接着累计。
 		if !row.CooldownUntil.After(time.Now()) {
@@ -349,11 +349,6 @@ func (p *ocProxyPool) pruneLocked(now time.Time) {
 			delete(p.sessionBanned, session)
 		}
 	}
-	for session, at := range p.rateLimited {
-		if now.Sub(at) >= ocProxy429VoteWindow {
-			delete(p.rateLimited, session)
-		}
-	}
 }
 
 // ocProxyUsable 报告账号是否未冷却且并发未满; 实测结论只决定选号优先级。
@@ -480,7 +475,9 @@ func markOpencodeProxySuccessForKey(channelID int, keyID, account string, probe 
 		state.lastProbeAt = now
 		state.lastProbeOutcome = model.OpencodeAccountOutcomeHealthy
 	}
-	state.cooldownUntil = time.Time{}
+	if !state.cooldownUntil.After(now) {
+		state.cooldownUntil = time.Time{}
+	}
 	state.consecutiveFailures = 0
 	prune := pool.needsPrune()
 	pool.mu.Unlock()
@@ -605,41 +602,64 @@ func markOpencodeProxyRejectedForKey(channelID int, keyID, account string) {
 	markOpencodeProxyCooldownForKey(channelID, keyID, account, opencodeRejectCooldown(time.Now()))
 }
 
-// recordRateLimitedLocked 记录一次会话 429, 返回是否达到冷却 quorum; 调用方需持锁。
-func (p *ocProxyPool) recordRateLimitedLocked(session string, now time.Time) bool {
-	p.pruneLocked(now)
-	if p.rateLimited == nil {
-		p.rateLimited = map[string]time.Time{}
+func recordOpencodeProxyRateLimit(state *ocProxyAccount, now time.Time) time.Duration {
+	day := now.UTC().Format("2006-01-02")
+	if state.rateLimitDay != day {
+		state.rateLimitDay = day
+		state.rateLimitCount = 0
 	}
-	p.rateLimited[session] = now
-	if len(p.rateLimited) < ocProxy429Quorum {
-		return false
+	state.rateLimitCount++
+	cooldown := opencodeRateLimitCooldown(state.rateLimitCount)
+	until := now.Add(cooldown)
+	if state.cooldownUntil.After(until) {
+		until = state.cooldownUntil
 	}
-	p.rateLimited = map[string]time.Time{}
-	return true
+	state.cooldownUntil = until
+	state.consecutiveFailures = 0
+	state.failureWindowStart = time.Time{}
+	state.failureWindowCount = 0
+	return cooldown
 }
 
-// markOpencodeProxyRateLimited 处理 429: 24 小时窗口内两个不同会话报出才冷却账号,
-// 单会话仅计票不冷却; 无会话标识时无法计票, 回退单次冷却避免反复使用被限流账号。
-func markOpencodeProxyRateLimited(channelID int, account, session string) {
-	markOpencodeProxyRateLimitedForKey(channelID, "", account, session)
+func opencodeRateLimitCooldown(count int) time.Duration {
+	switch count {
+	case 1:
+		return ocProxy429FirstCooldown
+	case 2:
+		return ocProxy429SecondCooldown
+	default:
+		return ocProxy429ThirdCooldown
+	}
 }
 
-// markOpencodeProxyRateLimitedForKey 处理指定 Key 的 429 计票与冷却。
-func markOpencodeProxyRateLimitedForKey(channelID int, keyID, account, session string) {
-	now := time.Now()
-	if session == "" {
-		markOpencodeProxyCooldownForKey(channelID, keyID, account, opencodeRejectCooldown(now))
+func markOpencodeProxyRateLimited(channelID int, account string) {
+	markOpencodeProxyRateLimitedForKey(channelID, "", account)
+}
+
+func markOpencodeProxyRateLimitedForKey(channelID int, keyID, account string) {
+	if account == "" {
 		return
 	}
+	now := time.Now()
 	pool := ocProxyPoolForKey(channelID, keyID)
 	pool.mu.Lock()
 	loadOpencodeProxyPoolForKey(pool, channelID, keyID)
-	quorum := pool.recordRateLimitedLocked(session, now)
-	pool.mu.Unlock()
-	if quorum {
-		markOpencodeProxyCooldownForKey(channelID, keyID, account, opencodeRejectCooldown(now))
+	state, ok := pool.accounts[account]
+	if !ok {
+		state = &ocProxyAccount{account: account}
+		pool.accounts[account] = state
+		pool.trimLocked(account)
 	}
+	cooldown := recordOpencodeProxyRateLimit(state, now)
+	until := state.cooldownUntil
+	count := state.rateLimitCount
+	day := state.rateLimitDay
+	pool.mu.Unlock()
+	goSafe("opencode-proxy-rate-limit", func() {
+		if err := op.SaveOpencodeProxyRateLimitForKey(channelID, keyID, account, now, count, until); err != nil {
+			log.Warnf("opencode 代理账号 429 冷却落库失败(day=%s,count=%d,cooldown=%s): %v", day, count, cooldown, err)
+		}
+	})
 }
 
 // opencodeRejectCooldown 统一冷却到下一个 UTC 零点: 免费档配额按 UTC 天重置,
@@ -671,6 +691,9 @@ func markOpencodeProxyCooldownForKey(channelID int, keyID, account string, coold
 		pool.trimLocked(account)
 	}
 	until := time.Now().Add(cooldown)
+	if state.cooldownUntil.After(until) {
+		until = state.cooldownUntil
+	}
 	state.cooldownUntil = until
 	state.consecutiveFailures = 0
 	state.failureWindowStart = time.Time{}

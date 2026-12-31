@@ -383,3 +383,37 @@ func TestChannelUpdateWritesProxyPlaintext(t *testing.T) {
 		t.Fatalf("proxy = %v, want %q", updated.ChannelProxy, next)
 	}
 }
+
+func TestChannelUpdateRejectsRedactedChannelProxy(t *testing.T) {
+	ctx := context.Background()
+	proxy := "http://127.0.0.1:7890"
+	channel := model.Channel{
+		Name:         "proxy-sentinel-update",
+		Type:         model.ChannelProviderOpenAI,
+		Enabled:      true,
+		BaseURL:      "https://example.invalid",
+		ChannelProxy: &proxy,
+	}
+	if err := ChannelCreate(&channel, ctx); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	t.Cleanup(func() {
+		db.GetDB().Delete(&model.Channel{}, channel.ID)
+		channelCache.Del(channel.ID)
+	})
+
+	masked := model.RedactedSecret
+	if _, err := ChannelUpdate(&model.ChannelUpdateRequest{
+		ID:           channel.ID,
+		ChannelProxy: &masked,
+	}, ctx); err == nil {
+		t.Fatal("redacted channel proxy placeholder must be rejected")
+	}
+	current, err := ChannelGet(channel.ID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if current.ChannelProxy == nil || *current.ChannelProxy != proxy {
+		t.Fatalf("proxy = %v, want %q", current.ChannelProxy, proxy)
+	}
+}

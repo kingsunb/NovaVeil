@@ -435,3 +435,106 @@ describe("渠道模型集合更新", () => {
     });
   });
 });
+
+describe("渠道请求头模板", () => {
+  function templateValue(value: string) {
+    return JSON.stringify([
+      { name: "codex", headers: [{ header_key: "X-Api-Key", header_value: value }] },
+    ]);
+  }
+
+  function mountTemplateEditor(channel = sampleChannel) {
+    const editor = mountEditor(channel);
+    editor.client.setQueryData(["settings", "list"], [
+      { key: "header_templates", value: templateValue("****") },
+    ]);
+    return editor;
+  }
+
+  async function applyTemplate(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(screen.getByRole("button", { name: "高级" }));
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "选择 Header 模板" }),
+      "codex",
+    );
+    await user.click(screen.getByRole("button", { name: "一键填充" }));
+  }
+
+  it("模板头值已掩码时按需取回明文再填充", async () => {
+    mountTemplateEditor();
+    const reveal = vi.spyOn(api, "getHeaderTemplateSecret").mockResolvedValue(templateValue("real-secret"));
+    const update = vi.spyOn(api, "updateChannel").mockResolvedValue(sampleChannel);
+    const user = userEvent.setup();
+    await applyTemplate(user);
+
+    expect(await screen.findByDisplayValue("real-secret")).toBeInTheDocument();
+    expect(reveal).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    expect(update.mock.calls[0][0].custom_header).toEqual([
+      { header_key: "X-Api-Key", header_value: "real-secret" },
+    ]);
+  });
+
+  it("取回明文期间编辑不重名的请求头，保留手动编辑并丢弃模板结果", async () => {
+    const pending = deferred<string>();
+    const reveal = vi.spyOn(api, "getHeaderTemplateSecret").mockReturnValueOnce(pending.promise);
+    const update = vi.spyOn(api, "updateChannel").mockResolvedValue(sampleChannel);
+    const user = userEvent.setup();
+    mountTemplateEditor({
+      ...sampleChannel,
+      custom_header: [{ header_key: "X-Manual", header_value: "before" }],
+    });
+    await applyTemplate(user);
+    expect(reveal).toHaveBeenCalledTimes(1);
+    await user.type(screen.getByDisplayValue("before"), "-edited");
+    await act(async () => { pending.resolve(templateValue("stale-secret")); });
+
+    expect(screen.getByDisplayValue("before-edited")).toBeInTheDocument();
+    expect(screen.queryByDisplayValue("stale-secret")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    expect(update.mock.calls[0][0].custom_header).toEqual([
+      { header_key: "X-Manual", header_value: "before-edited" },
+    ]);
+  });
+
+  it("重复点击一键填充，仅最新一次应用可以回填", async () => {
+    const old = deferred<string>();
+    const current = deferred<string>();
+    const reveal = vi.spyOn(api, "getHeaderTemplateSecret")
+      .mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+    const user = userEvent.setup();
+    mountTemplateEditor();
+    await applyTemplate(user);
+    await user.click(screen.getByRole("button", { name: "一键填充" }));
+    expect(reveal).toHaveBeenCalledTimes(2);
+
+    await act(async () => { old.resolve(templateValue("stale-secret")); });
+    expect(screen.queryByDisplayValue("stale-secret")).not.toBeInTheDocument();
+    await act(async () => { current.resolve(templateValue("current-secret")); });
+    expect(screen.getByDisplayValue("current-secret")).toBeInTheDocument();
+  });
+
+  it.each(["成功", "失败"])("关闭后重开渠道，旧明文请求%s都不会提示结果", async (outcome) => {
+    const old = deferred<string>();
+    vi.spyOn(api, "getHeaderTemplateSecret").mockReturnValueOnce(old.promise);
+    const success = vi.spyOn(toast, "success");
+    const error = vi.spyOn(toast, "error");
+    const user = userEvent.setup();
+    const editor = mountTemplateEditor();
+    await applyTemplate(user);
+    await user.click(screen.getByRole("button", { name: "取消" }));
+    editor.show(null);
+    editor.show(sampleChannel);
+    await user.click(screen.getByRole("button", { name: "高级" }));
+    await act(async () => {
+      if (outcome === "成功") old.resolve(templateValue("stale-secret"));
+      else old.reject(new Error("旧请求失败"));
+    });
+
+    expect(screen.queryByDisplayValue("stale-secret")).not.toBeInTheDocument();
+    expect(success).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+  });
+});

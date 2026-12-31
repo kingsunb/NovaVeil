@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -30,11 +31,12 @@ const (
 )
 
 var (
-	mu  sync.RWMutex
-	gcm cipher.AEAD
+	mu              sync.RWMutex
+	gcm             cipher.AEAD
+	fallbackWarned  sync.Once
 )
 
-// Configure 初始化加密密钥。key 非空时优先使用配置密钥(hex 或任意字符串派生);
+// Configure 初始化加密密钥。key 非空时优先使用配置密钥(高熵随机串, 单次 SHA-256 派生; 不是密钥文件的 hex);
 // 否则从 keyFile 加载 32 字节 hex 密钥, keyFile 不存在时生成并以 0600 权限保存,
 // 保证重启后可用同一密钥解密旧数据。
 func Configure(key, keyFile string) error {
@@ -121,6 +123,9 @@ func currentGCM() (cipher.AEAD, error) {
 		return nil, err
 	}
 	gcm = g
+	fallbackWarned.Do(func() {
+		log.Warnf("seal: 未配置加密密钥，使用进程内临时密钥；重启后无法解密旧密文")
+	})
 	return gcm, nil
 }
 
@@ -144,6 +149,7 @@ func resolveKey(key, keyFile string) ([]byte, error) {
 		if _, err := rand.Read(raw[:]); err != nil {
 			return nil, fmt.Errorf("生成临时加密密钥失败: %w", err)
 		}
+		log.Warnf("seal: 未配置加密密钥文件，使用进程内临时密钥；重启后无法解密旧密文")
 		return raw[:], nil
 	}
 
@@ -152,6 +158,11 @@ func resolveKey(key, keyFile string) ([]byte, error) {
 		raw, decErr := hex.DecodeString(trimmed)
 		if decErr != nil || len(raw) != keySize {
 			return nil, fmt.Errorf("加密密钥文件 %s 内容非法: 需为 %d 字节 hex", keyFile, keySize*2)
+		}
+		if runtime.GOOS != "windows" {
+			if info, statErr := os.Stat(keyFile); statErr == nil && info.Mode().Perm()&0o077 != 0 {
+				log.Warnf("seal: 加密密钥文件 %s 权限为 %o，建议 0600", keyFile, info.Mode().Perm())
+			}
 		}
 		return raw, nil
 	} else if !os.IsNotExist(err) {

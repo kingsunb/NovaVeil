@@ -57,3 +57,20 @@ func TestChannelAdminSummaryKeepsProxyPlaintext(t *testing.T) {
 		t.Fatal("summary mutated the source proxy")
 	}
 }
+
+func TestChannelAdminSummaryMasksCustomHeader(t *testing.T) {
+	channel := model.Channel{CustomHeader: []model.CustomHeader{
+		{HeaderKey: "x-api-key", HeaderValue: "secret"},
+		{HeaderKey: "x-empty", HeaderValue: ""},
+	}}
+	summary := channelAdminSummary(channel)
+	if summary.CustomHeader[0].HeaderValue != model.RedactedSecret {
+		t.Fatalf("custom header value = %q, want redacted", summary.CustomHeader[0].HeaderValue)
+	}
+	if summary.CustomHeader[1].HeaderValue != "" {
+		t.Fatalf("empty custom header value = %q, want empty", summary.CustomHeader[1].HeaderValue)
+	}
+	if channel.CustomHeader[0].HeaderValue != "secret" {
+		t.Fatal("redaction mutated the source custom header")
+	}
+}

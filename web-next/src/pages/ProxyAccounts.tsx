@@ -1,7 +1,7 @@
 /**
  * OpenCode 账号体检页：下拉选择免费档渠道（Free 与 Old 分开记账），展示所选渠道的
  * 体检控制与账号台账。生成即落账长期保存，台账随体检与转发流量实时更新，支持三态
- * 筛选、逐账号删除与一键测试台账全部账号。自动体检按所选渠道单独开关。
+ * 筛选、逐账号删除与一键测试台账（默认只测今日未测试账号）。自动体检按所选渠道单独开关。
  */
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -228,7 +228,7 @@ function ChannelSection({ channel }: { channel: Channel }) {
     }
   }
 
-  /** 一键测试: 勾选了账号时只测勾选的, 否则测台账全部; 一次后台作业跑完。 */
+  /** 未勾选时默认只测今日未测试账号。 */
   async function runBulkTest() {
     // 勾选测试与生成数量无关, 只校验并发数。
     const parsedConcurrency = Math.floor(Number(concurrency));
@@ -240,16 +240,24 @@ function ChannelSection({ channel }: { channel: Channel }) {
       toast.error(zhCN.proxyAccounts.concurrencyInvalid(MAX_CONCURRENCY));
       return;
     }
+    const testingSelected = selectedAccounts.size > 0;
     setBulk({ done: 0, total: 0 });
     try {
-      const full = await api.listProxyAccounts(channel.id, "all", keyId || undefined);
-      const ledgerAccounts = (full.items ?? []).map((item) => item.account);
-      const accounts =
-        selectedAccounts.size > 0
-          ? ledgerAccounts.filter((account) => selectedAccounts.has(account))
-          : ledgerAccounts;
+      const scope = await api.listProxyAccounts(
+        channel.id,
+        testingSelected ? "all" : "untested",
+        keyId || undefined,
+      );
+      const ledgerAccounts = (scope.items ?? []).map((item) => item.account);
+      const accounts = testingSelected
+        ? ledgerAccounts.filter((account) => selectedAccounts.has(account))
+        : ledgerAccounts;
       if (accounts.length === 0) {
-        toast.info(zhCN.proxyAccounts.emptyLedger);
+        toast.info(
+          !testingSelected && scope.total > 0
+            ? zhCN.proxyAccounts.emptyUntested
+            : zhCN.proxyAccounts.emptyLedger,
+        );
         setBulk(null);
         return;
       }

@@ -188,6 +188,7 @@ function OpenChannelEditor({ channel, onClose, onSaved }: ChannelEditorProps) {
   const [baseline] = useState(draft);
   const openRef = useRef(true);
   const draftRevisionRef = useRef(0);
+  const headerTemplateApplyRef = useRef(0);
   useLayoutEffect(() => {
     openRef.current = true;
     return () => { openRef.current = false; };
@@ -199,7 +200,7 @@ function OpenChannelEditor({ channel, onClose, onSaved }: ChannelEditorProps) {
   const [newTag, setNewTag] = useState("");
   useLayoutEffect(() => {
     draftRevisionRef.current += 1;
-  }, [draft, newModel, newTag]);
+  }, [newModel, newTag]);
   // 拉取上游模型后进入「选择模式」：fetchedForSelect 暂存上游返回的全部模型，
   // fetchChecked 是用户当前勾选要保留的子集；点「确认」才合并进 draft.models，
   // 避免以前「全 auto 一个不留」的体验。
@@ -664,7 +665,17 @@ function OpenChannelEditor({ channel, onClose, onSaved }: ChannelEditorProps) {
   }
 
   function update<K extends keyof Draft>(k: K, v: Draft[K]) {
+    draftRevisionRef.current += 1;
     setDraft((d) => ({ ...d, [k]: v }));
+  }
+
+  function beginHeaderTemplateApply() {
+    const request = ++headerTemplateApplyRef.current;
+    const revision = draftRevisionRef.current;
+    return () =>
+      openRef.current &&
+      request === headerTemplateApplyRef.current &&
+      revision === draftRevisionRef.current;
   }
 
   function closeEditor() {
@@ -797,6 +808,7 @@ function OpenChannelEditor({ channel, onClose, onSaved }: ChannelEditorProps) {
                     <AdvancedTab
                       draft={draft}
                       update={update}
+                      beginHeaderTemplateApply={beginHeaderTemplateApply}
                     />
                   )}
                 </>
@@ -1426,7 +1438,7 @@ function ModelsTab({
         <div>
           <p className="text-sm font-medium text-ink">从上游拉取模型</p>
           <p className="text-xs text-ink-muted">
-            新建渠道填好地址即可拉取；编辑态未重填密钥时自动复用已存凭据
+            {zhCN.channelEditor.fetchHint}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -2120,9 +2132,11 @@ function LimitsTab({
 function AdvancedTab({
   draft,
   update,
+  beginHeaderTemplateApply,
 }: {
   draft: Draft;
   update: <K extends keyof Draft>(k: K, v: Draft[K]) => void;
+  beginHeaderTemplateApply: () => () => boolean;
 }) {
   // 请求头模板来自设置页维护的 header_templates 设置项，渠道表单一键填充。
   const { data: settings } = useQuery({
@@ -2153,15 +2167,32 @@ function AdvancedTab({
    * 一键按模板填充：同名 Key（不区分大小写）用模板值覆盖，新 Key 追加；
    * 同时清掉表单里未填 Key 的占位行。
    */
-  function applyHeaderTemplate(name: string) {
+  async function applyHeaderTemplate(name: string) {
     const tpl = headerTemplates.find((t) => t.name === name);
     if (!tpl) return;
+    const isCurrent = beginHeaderTemplateApply();
+    let headers = tpl.headers;
+    if (headers.some((h) => h.header_value === "****")) {
+      try {
+        const raw = await api.getHeaderTemplateSecret();
+        if (!isCurrent()) return;
+        const plain = parseHeaderTemplates(raw).find((t) => t.name === name);
+        if (!plain) {
+          toast.error("读取请求头模板失败");
+          return;
+        }
+        headers = plain.headers;
+      } catch {
+        if (isCurrent()) toast.error("读取请求头模板失败");
+        return;
+      }
+    }
     const byKey = new Map<string, Draft["custom_header"][number]>();
     for (const h of draft.custom_header ?? []) {
       const key = h.header_key.trim();
       if (key) byKey.set(key.toLowerCase(), { header_key: key, header_value: h.header_value });
     }
-    for (const h of tpl.headers) {
+    for (const h of headers) {
       const key = h.header_key.trim();
       if (!key) continue;
       byKey.set(key.toLowerCase(), { header_key: key, header_value: h.header_value });
@@ -2236,7 +2267,9 @@ function AdvancedTab({
                   variant="ghost"
                   size="sm"
                   className="h-7 px-2 text-xs"
-                  onClick={() => applyHeaderTemplate(selectedTemplate)}
+                  onClick={() => {
+                    void applyHeaderTemplate(selectedTemplate);
+                  }}
                   disabled={!selectedTemplate}
                   title="按模板一键填充（同名覆盖，其余追加）"
                 >

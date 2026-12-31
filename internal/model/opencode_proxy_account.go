@@ -46,6 +46,8 @@ type OpencodeProxyAccount struct {
 	// 24h 失败翻滚窗口, 计满触发冷却, 随失败落库供重启恢复。
 	FailureWindowStart time.Time `json:"failure_window_start"`
 	FailureWindowCount int       `json:"failure_window_count"`
+	RateLimitDay       string    `gorm:"size:10;not null;default:''" json:"-"`
+	RateLimitCount     int       `gorm:"not null;default:0" json:"-"`
 	CreatedAt          time.Time `json:"created_at"`
 	UpdatedAt          time.Time `json:"updated_at"`
 }

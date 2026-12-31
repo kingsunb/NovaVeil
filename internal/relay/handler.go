@@ -157,13 +157,17 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 		maskDone := false // 脱敏只执行一次的守卫
 		// 有会话键的映射跨请求保留(多轮同一占位符), 由 SessionStore TTL 回收;
 		// 无会话键时 Apply 使用请求级 Mapping, 不入表, 请求结束即释放。
-		// 请求级随机头与 opencode 会话头都在首次发起上游前解析一次, 之后所有重试复用。
+		// 请求级随机头与 opencode 会话头在首次发起上游前解析；429 换号时重新派生。
 		// 随机头仍按 (隔离后的会话键, 渠道, Key) 命名空间; 空会话每次请求新铸且不进缓存。
 		// x-opencode-session 单独取值, 不写入这组共享随机值。
 		var requestRandomValue string
 		var requestOpencodeSession string
+		var requestOpencodeProjectID string
+		requestOpencodeSessionRotated := false
 		var ocSessionBindingKey string // 账号粘合键: 不含账号维度的派生会话, 跨轮稳定
-		var ocSessionSignal string     // 出站会话派生的原始信号, 换号重试复用, 不重抽随机回退
+		var ocSessionSignal string     // 出站基础会话派生信号
+		var ocRotatedSignal string     // 429 换号专用会话信号
+		opencodeIdentityItemID := 0
 		requestRandomValueResolved := false
 		opencodeSessionResolved := false
 		exclude := 0                                   // 本请求已放弃的成员 ID, 重扫时跳过以免再次选中。
@@ -372,6 +376,13 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 			// 解析成功: 路由记账切到叶子分组, 统计仍记最终叶子渠道与成员。
 			group = hops[len(hops)-1].group
 			item = hops[len(hops)-1].item
+			// 换号身份只作用于当前成员
+			if opencodeIdentityItemID != 0 && item.ID != opencodeIdentityItemID {
+				requestOpencodeProjectID = ""
+				requestOpencodeSessionRotated = false
+				ocRotatedSignal = ""
+				opencodeIdentityItemID = 0
+			}
 
 			// 叶子成员经关联取得渠道模型; 关联缺失说明渠道或其模型刚被删除(缓存快照悬空),
 			// 与成员指向已删渠道同等对待: 整链归还探测占用并清除粘合后等待重扫。
@@ -502,7 +513,11 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 					// 会话↔账号粘合: 出站会话按 (信号, 账号) 派生, 同账号恒定,
 					// 换账号必换——同一会话标识跨出口复用会被上游关联标记。
 					// 复用首次提取的信号, 避免空信号的随机回退在换号重试时重抽。
-					requestOpencodeSession = opencodeid.SessionIDForAccount(callerScope, ocSessionSignal, candidate)
+					sessionSignal := ocSessionSignal
+					if requestOpencodeSessionRotated && opencodeIdentityItemID == item.ID {
+						sessionSignal = ocRotatedSignal
+					}
+					requestOpencodeSession = opencodeid.SessionIDForAccount(callerScope, sessionSignal, candidate)
 				}
 			}
 
@@ -658,9 +673,9 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 				upstreamAttempted = true
 				// 客户端与渠道协议一致时直接透传, 其余组合通过 pipeline 转换。
 				if passthrough {
-					result, err = sendPassthrough(roundCtx, format, raw, effective, outbound, metadataStreaming, requestRandomValue, requestOpencodeSession)
+					result, err = sendPassthrough(roundCtx, format, raw, effective, outbound, metadataStreaming, requestRandomValue, opencodeRequestIdentity{SessionID: requestOpencodeSession, ProjectID: requestOpencodeProjectID, FreshSession: requestOpencodeSessionRotated})
 				} else {
-					result, err = sendConverted(roundCtx, format, raw, effective, outbound, metadataStreaming, requestRandomValue, requestOpencodeSession)
+					result, err = sendConverted(roundCtx, format, raw, effective, outbound, metadataStreaming, requestRandomValue, opencodeRequestIdentity{SessionID: requestOpencodeSession, ProjectID: requestOpencodeProjectID, FreshSession: requestOpencodeSessionRotated})
 				}
 			}
 			if result != nil {
@@ -712,9 +727,7 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 						proxyAccountRejection = code == http.StatusForbidden || code == http.StatusTooManyRequests
 						if proxyAccountRejection {
 							if code == http.StatusTooManyRequests {
-								// 计票用粘合键, 不用带账号的出站号: 同一段对话换出口
-								// 不能被当成两个不同会话凑满 quorum。
-								markOpencodeProxyRateLimitedForKey(channel.ID, proxyAccountKeyID, proxyAccount, ocSessionBindingKey)
+								markOpencodeProxyRateLimitedForKey(channel.ID, proxyAccountKeyID, proxyAccount)
 								// 429 拉黑该账号并解除粘合: 重试换新出口, 出站会话随之重派。
 								banOpencodeProxyAccountForKey(channel.ID, proxyAccountKeyID, ocSessionBindingKey, proxyAccount)
 							} else {
@@ -823,8 +836,23 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 					releaseRefChainHops(hops)
 					continue
 				}
-				// 403/429 不惩罚成员, 换号同成员。
-				if (proxyAccountRejection || warpRejection || warpProxyRejection) && opencodeAccountRetries[item.ID] < ocProxyMaxRetries {
+				// OpenCode 代理账号 429 在换号时重铸 session/project。
+				retryAccount := (proxyAccountRejection || warpRejection || warpProxyRejection) && opencodeAccountRetries[item.ID] < ocProxyMaxRetries
+				if retryAccount && proxyAccountRejection {
+					if code, ok := UpstreamStatusCode(err); ok && code == http.StatusTooManyRequests {
+						projectID, rotateErr := opencodeid.GenerateProjectID()
+						if rotateErr != nil {
+							log.Warnf("opencode 429 后生成新 project ID 失败, 终止换号重试: %v", rotateErr)
+							retryAccount = false
+						} else {
+							ocRotatedSignal = opencodeid.GenerateSessionID()
+							requestOpencodeProjectID = projectID
+							requestOpencodeSessionRotated = true
+							opencodeIdentityItemID = item.ID
+						}
+					}
+				}
+				if retryAccount {
 					opencodeAccountRetries[item.ID]++
 					request.releaseRoundLifecycle()
 					releaseRefChainHops(hops)
@@ -1072,7 +1100,7 @@ func Forward(format llm.APIFormat) gin.HandlerFunc {
 					idleTimer = nil
 				}
 			}
-			// 累计事件/字节预算: 防止异常上游用无限事件流耗尽 relay 内存。0 表示不限。
+			// 累计事件/字节预算: 防止异常上游用无限事件流耗尽 relay 内存。0 表示使用安全上限。
 			maxStreamBytes := streamMaxBytes(relayConfig)
 			maxStreamEvents := streamMaxEvents(relayConfig)
 			var totalStreamBytes int
@@ -1380,22 +1408,36 @@ func streamIdleSeconds(config model.GroupRelayConfig) int {
 	return model.DefaultGroupRelayConfig().MemberStreamIdleTimeoutSeconds
 }
 
-// streamMaxBytes 返回单次流式转发累计事件字节数上限, 0 表示不限。
-// 负值视为配置非法回退默认配置, 与 NormalizeGroupRelayConfig 形成双保险。
+// 流式累计预算安全上限。
+const (
+	hardStreamMaxBytes  = 256 * 1024 * 1024
+	hardStreamMaxEvents = 2_000_000
+)
+
+// streamMaxBytes 返回单次流式转发累计事件字节数上限。
+// 0 表示使用安全上限，负值视为配置非法回退默认配置。
 func streamMaxBytes(config model.GroupRelayConfig) int {
-	if config.MemberStreamMaxBytes >= 0 {
-		return config.MemberStreamMaxBytes
+	v := config.MemberStreamMaxBytes
+	if v < 0 {
+		v = model.DefaultGroupRelayConfig().MemberStreamMaxBytes
 	}
-	return model.DefaultGroupRelayConfig().MemberStreamMaxBytes
+	if v == 0 || v > hardStreamMaxBytes {
+		return hardStreamMaxBytes
+	}
+	return v
 }
 
-// streamMaxEvents 返回单次流式转发累计事件数上限, 0 表示不限。
-// 负值视为配置非法回退默认配置, 与 NormalizeGroupRelayConfig 形成双保险。
+// streamMaxEvents 返回单次流式转发累计事件数上限。
+// 0 表示使用安全上限，负值视为配置非法回退默认配置。
 func streamMaxEvents(config model.GroupRelayConfig) int {
-	if config.MemberStreamMaxEvents >= 0 {
-		return config.MemberStreamMaxEvents
+	v := config.MemberStreamMaxEvents
+	if v < 0 {
+		v = model.DefaultGroupRelayConfig().MemberStreamMaxEvents
 	}
-	return model.DefaultGroupRelayConfig().MemberStreamMaxEvents
+	if v == 0 || v > hardStreamMaxEvents {
+		return hardStreamMaxEvents
+	}
+	return v
 }
 
 // memberTimeoutError 构造面向状态展示的超时失败原因。
@@ -1618,7 +1660,7 @@ func recordErrorLog(request *RequestState) {
 	var reqBody string
 	var maskMatchesJSON json.RawMessage
 	if seq <= completeLogQuota {
-		reqBody = request.body
+		reqBody = RequestBody(request.ID)
 		if len(request.MaskMatches) > 0 {
 			if data, mErr := json.Marshal(request.MaskMatches); mErr == nil {
 				maskMatchesJSON = json.RawMessage(data)

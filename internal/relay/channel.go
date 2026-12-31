@@ -413,9 +413,9 @@ func applyChannelModelLimits(channel model.Channel, request *httpclient.Request)
 
 // applyChannelConfig 按渠道配置覆盖上游请求的参数并追加自定义 Header; model 与 stream 由转发流程决定, 不允许覆盖。
 // randomValue 为请求级一次性解析的随机头值, 同一请求的普通动态头与所有重试复用此值。
-// opencodeSession 可选: 传入时在动态头之后覆盖 x-opencode-session, 不把该值写进其他动态头。
+// identity 可选: 覆盖本次请求的 OpenCode session 与 project。
 // 未传入时保持探测路径的旧行为(由 injectRandomHeaders 用 randomValue 占位)。
-func applyChannelConfig(channel model.Channel, request *httpclient.Request, randomValue string, opencodeSession ...string) error {
+func applyChannelConfig(channel model.Channel, request *httpclient.Request, randomValue string, identity ...opencodeRequestIdentity) error {
 	contentType := request.Headers.Get("Content-Type")
 	// opencode 渠道只保留官方头
 	if channel.OpencodeCompat {
@@ -480,12 +480,16 @@ func applyChannelConfig(channel model.Channel, request *httpclient.Request, rand
 	// 动态头在静态自定义 Header 之后注入。普通动态头共用 randomValue。
 	// 转发路径传入的 opencode 会话号在这之后覆盖 x-opencode-session, 调试日志看到的是最终值。
 	injectRandomHeaders(channel, randomValue, request)
-	if len(opencodeSession) > 0 {
-		applyResolvedOpencodeSession(channel, opencodeSession[0], request)
+	var resolvedIdentity opencodeRequestIdentity
+	if len(identity) > 0 {
+		resolvedIdentity = identity[0]
+	}
+	if resolvedIdentity.SessionID != "" {
+		applyResolvedOpencodeSession(channel, resolvedIdentity.SessionID, request)
 	}
 	// opencode 关联头在会话号最终确定之后补充: x-session-affinity / x-opencode-session-id /
 	// X-Session-Id 镜像最终会话号, x-opencode-project 无合法值时回退 global。
-	if err := injectOpencodeCorrelationHeaders(channel, request); err != nil {
+	if err := injectOpencodeCorrelationHeaders(channel, request, resolvedIdentity.ProjectID, resolvedIdentity.FreshSession); err != nil {
 		return err
 	}
 	// [debug] 打印最终发往上游的完整请求头, 便于排查 opencode 兼容头等注入是否生效。

@@ -38,6 +38,12 @@ const (
 	opencodeB3Header            = "b3"
 )
 
+type opencodeRequestIdentity struct {
+	SessionID    string
+	ProjectID    string
+	FreshSession bool
+}
+
 // opencodeSessionIDPattern 是上游接受的 x-opencode-session 整段格式:
 // ses_ + 12 位小写十六进制 + 14 位字母数字。与模型同步测试里的格式正则对齐。
 // 不接受前后空白, 调用方不得 TrimSpace 后再拿来匹配。
@@ -250,7 +256,7 @@ func applyResolvedOpencodeSession(channel model.Channel, session string, request
 // 保留客户端 child session, root 会话用于 x-opencode-session/affinity/X-Session-Id。
 // 非空父会话规范化为官方会话号并写双 parent 头, 同时把 root 切到父会话。
 // 免费档补 b3/traceparent。
-func injectOpencodeCorrelationHeaders(channel model.Channel, request *httpclient.Request) error {
+func injectOpencodeCorrelationHeaders(channel model.Channel, request *httpclient.Request, projectOverride string, freshSession bool) error {
 	if !channel.OpencodeCompat || request == nil {
 		return nil
 	}
@@ -261,9 +267,16 @@ func injectOpencodeCorrelationHeaders(channel model.Channel, request *httpclient
 	childSession := request.Headers.Get(opencodeSessionIDHeader)
 	childFallback := session
 
-	parent := request.Headers.Get(opencodeParentHeader)
-	if parent == "" {
-		parent = gjson.GetBytes(request.Body, "metadata.parent_session_id").String()
+	parent := ""
+	if freshSession {
+		request.Headers.Del(opencodeParentHeader)
+		request.Headers.Del(opencodeParentSessionHeader)
+		childSession = ""
+	} else {
+		parent = request.Headers.Get(opencodeParentHeader)
+		if parent == "" {
+			parent = gjson.GetBytes(request.Body, "metadata.parent_session_id").String()
+		}
 	}
 	if parent != "" {
 		parent = opencodeid.SessionIDFromSignal(parent)
@@ -285,14 +298,16 @@ func injectOpencodeCorrelationHeaders(channel model.Channel, request *httpclient
 		request.Headers.Set(opencodeUpstreamSessID, session)
 	}
 
-	project := request.Headers.Get(opencodeProjectHeader)
+	project := projectOverride
 	if project == "" {
-		project = gjson.GetBytes(request.Body, "metadata.project_id").String()
-	}
-	project = opencodeid.ProjectIDForLane(project)
-	if opencodeid.IsGlobalProjectID(project) {
-		// 官方恒发 40-hex, 按渠道稳定派生
-		project = opencodeid.DerivedProjectID(channel.ID)
+		project = request.Headers.Get(opencodeProjectHeader)
+		if project == "" {
+			project = gjson.GetBytes(request.Body, "metadata.project_id").String()
+		}
+		project = opencodeid.ProjectIDForLane(project)
+		if opencodeid.IsGlobalProjectID(project) {
+			project = opencodeid.DerivedProjectID(channel.ID)
+		}
 	}
 	request.Headers.Set(opencodeProjectHeader, project)
 	if isOpencodeFreeLane(channel) {

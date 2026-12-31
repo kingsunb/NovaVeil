@@ -487,7 +487,7 @@ func TestOpencodeSessionSplitFromRandomHeaders(t *testing.T) {
 	var seenSession, seenTrace []string
 	for retry := 0; retry < 4; retry++ {
 		req := newRandomHeaderRequest()
-		if err := applyChannelConfig(channel, req, randomValue, session); err != nil {
+		if err := applyChannelConfig(channel, req, randomValue, opencodeRequestIdentity{SessionID: session}); err != nil {
 			t.Fatalf("applyChannelConfig: %v", err)
 		}
 		gotSession := req.Headers.Get(opencodeSessionHeader)
@@ -517,11 +517,35 @@ func TestOpencodeSessionOnlyXSessionID(t *testing.T) {
 	randomValue := "trace-only"
 	session := resolveOpencodeSessionHeader("", validSesB, randomValue)
 	req := newRandomHeaderRequest()
-	if err := applyChannelConfig(channel, req, randomValue, session); err != nil {
+	if err := applyChannelConfig(channel, req, randomValue, opencodeRequestIdentity{SessionID: session}); err != nil {
 		t.Fatalf("applyChannelConfig: %v", err)
 	}
 	if got := req.Headers.Get(opencodeSessionHeader); got != validSesB {
 		t.Fatalf("只有 X-Session-Id 合法时上游头 = %q, 期望 %q", got, validSesB)
+	}
+}
+
+func TestOpencodeRequestIdentityOverridesProjectAndRefreshesSessionHeaders(t *testing.T) {
+	channel := model.Channel{ID: 203, OpencodeCompat: true}
+	req := newRandomHeaderRequest()
+	req.Headers.Set(opencodeProjectHeader, strings.Repeat("a", 40))
+	req.Headers.Set(opencodeParentHeader, validSesA)
+	req.Headers.Set(opencodeParentSessionHeader, validSesA)
+	req.Headers.Set(opencodeSessionIDHeader, validSesA)
+	identity := opencodeRequestIdentity{SessionID: validSesB, ProjectID: strings.Repeat("b", 40), FreshSession: true}
+	if err := applyChannelConfig(channel, req, "trace-value", identity); err != nil {
+		t.Fatalf("applyChannelConfig: %v", err)
+	}
+	if got := req.Headers.Get(opencodeProjectHeader); got != identity.ProjectID {
+		t.Fatalf("project override = %q, 期望 %q", got, identity.ProjectID)
+	}
+	for _, header := range []string{opencodeSessionHeader, opencodeSessionIDHeader, opencodeAffinityHeader, opencodeUpstreamSessID} {
+		if got := req.Headers.Get(header); got != identity.SessionID {
+			t.Fatalf("fresh session header %s = %q, 期望 %q", header, got, identity.SessionID)
+		}
+	}
+	if req.Headers.Get(opencodeParentHeader) != "" || req.Headers.Get(opencodeParentSessionHeader) != "" {
+		t.Fatal("fresh identity must not retain parent session headers")
 	}
 }
 
@@ -533,7 +557,7 @@ func TestOpencodeSessionDisabledDoesNotInject(t *testing.T) {
 	]`)
 	channel := model.Channel{ID: 202, OpencodeCompat: false}
 	req := newRandomHeaderRequest()
-	if err := applyChannelConfig(channel, req, "trace-value", validSesA); err != nil {
+	if err := applyChannelConfig(channel, req, "trace-value", opencodeRequestIdentity{SessionID: validSesA}); err != nil {
 		t.Fatalf("applyChannelConfig: %v", err)
 	}
 	if got := req.Headers.Get(opencodeSessionHeader); got != "" {
@@ -766,7 +790,7 @@ func TestInjectOpencodeTraceHeadersSkipNonFree(t *testing.T) {
 
 func mustInjectOpencodeCorrelationHeaders(t *testing.T, channel model.Channel, req *httpclient.Request) {
 	t.Helper()
-	if err := injectOpencodeCorrelationHeaders(channel, req); err != nil {
+	if err := injectOpencodeCorrelationHeaders(channel, req, "", false); err != nil {
 		t.Fatalf("injectOpencodeCorrelationHeaders: %v", err)
 	}
 }

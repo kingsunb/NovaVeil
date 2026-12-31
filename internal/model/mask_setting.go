@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -21,6 +22,18 @@ type MaskConfig struct {
 	Enabled           bool             `json:"enabled"`             // 全局总开关, 默认 false。
 	BuiltinRuleSwitch map[string]bool  `json:"builtin_rule_switch"` // 内置规则开关, key=规则标签(如 "PHONE"), 默认全 false。
 	CustomTerms       []MaskConfigTerm `json:"custom_terms"`        // 自定义敏感词(拦截词), 管理员配置的人名/项目代号/内部术语。
+}
+
+// ParseMaskConfig 只接受 JSON 对象。
+func ParseMaskConfig(raw string) (MaskConfig, error) {
+	if strings.TrimSpace(raw) == "null" {
+		return MaskConfig{}, fmt.Errorf("脱敏配置必须是 JSON 对象")
+	}
+	var cfg MaskConfig
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return MaskConfig{}, fmt.Errorf("解析脱敏配置 JSON 失败: %w", err)
+	}
+	return cfg, nil
 }
 
 // MaskConfigTerm 自定义敏感词: 管理员配置的字面拦截词(人名/项目代号/内部术语)。

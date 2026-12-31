@@ -40,7 +40,7 @@ opencode2api 在 2026-10-16（commit `076451f` + `a9470df`）将 legacy `/zen/v1
 
 ## 备选方案
 
-- **在 relay 层实现 per-request 双通道 failover（legacy → /inference）** — 在 `upstream.go` 的 `sendPassthrough` 内捕获 legacy 渠道的失败响应并自动重试 `/inference`；否掉是因为 NovaVeil 已有成熟的分组级故障转移机制（见 [docs/DEVELOPMENT_routing.md](../../../docs/DEVELOPMENT_routing.md)），在 relay 层再叠一层跨渠道重试会引入双重重试语义、计数/日志/并发槽位的复杂交互。用分组故障转移实现双通道零代码改动、零新路径，管理员还可灵活调整优先级和代理绑定。
+- **在 relay 层实现 per-request 双通道 failover（legacy → /inference）** — 在 `upstream.go` 的 `sendPassthrough` 内捕获 legacy 渠道的失败响应并自动重试 `/inference`；否掉是因为 NovaVeil 已有成熟的分组级故障转移机制（见 [docs/DEVELOPMENT_routing.md](../../../../docs/DEVELOPMENT_routing.md)），在 relay 层再叠一层跨渠道重试会引入双重重试语义、计数/日志/并发槽位的复杂交互。用分组故障转移实现双通道零代码改动、零新路径，管理员还可灵活调整优先级和代理绑定。
 - **为 legacy 渠道实现精简请求改写（只注入 read 工具）** — 新增 `shapeOpencodeLegacyFreeBody` 只确保 `read` 工具存在、不注入 shell/edit/glob/grep；否掉是因为 legacy 档不校验 schema，现有 `shapeOpencodeFreeBody` 的 5 工具注入是合法超集，上游可接受。精简改写需改 `upstream.go` 三处调用点 + 新增改写函数 + 新测试，改动面远大于加一个渠道条目，且无功能收益。
 - **通过 UI 创建自定义渠道走 legacy 端点** — 零源码变更；否掉与 [多副本笔记](2026-10-15-opencode-free-dual-channel-for-proxy.md) 同理：`ensureFreeBuiltinChannels` 每次启动强制清除非内置渠道的 `is_free` 和 `opencode_compat`，自定义渠道重启后退化为普通渠道，opencode 会话头和免费档改写均失效，上游 403。
 

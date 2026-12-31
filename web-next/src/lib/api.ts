@@ -966,9 +966,7 @@ export const api = {
     );
   },
   fetchModels: async (input: number | FetchModelPayload) => {
-    // 传渠道 ID：后端用已存配置（含密钥）请求；传完整表单 payload（未保存的
-    // 新渠道 / 编辑态改了地址）时按表单值请求，密钥为空回退已存渠道凭据，
-    // 避免「不改密钥就必须先点眼睛拿明文」的死锁。
+    // 完整表单仅对原目标回填凭据。
     const body =
       typeof input === "number"
         ? { id: input }
@@ -1234,6 +1232,15 @@ export const api = {
 
   // ----- 设置 -----
   listSettings: () => http<SettingItem[]>("/setting/list"),
+  /** 请求头模板明文：渠道表单一键填充按需取回（仅管理员会话）。 */
+  getHeaderTemplateSecret: async () => {
+    const raw = await http<unknown>("/setting/header-templates/secret", {
+      method: "POST",
+      body: "{}",
+    });
+    const v = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+    return typeof v.value === "string" ? v.value : "";
+  },
   getSetting: (key: string) =>
     http<SettingItem>(`/setting/get?key=${encodeURIComponent(key)}`),
   setSetting: (key: string, value: string) =>

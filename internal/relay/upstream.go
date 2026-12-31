@@ -66,9 +66,9 @@ func (r *upstreamResponse) Close() {
 
 // sendPassthrough 以同协议透传方式请求上游, 取得的响应无需转换即可回给客户端。
 // randomValue 为请求级一次性解析的随机头值, 同一请求的普通动态头与所有重试复用此值。
-// opencodeSession 可选, 是同一请求已经解析好的 x-opencode-session; 未传时不覆盖该头。
+// identity 可选, 是本轮上游调用使用的 OpenCode session/project。
 // 透传不改写请求体, prompt_cache_key 随正文原样上送。
-func sendPassthrough(ctx context.Context, format llm.APIFormat, raw *httpclient.Request, channel model.Channel, outbound transformer.Outbound, streaming bool, randomValue string, opencodeSession ...string) (*upstreamResponse, error) {
+func sendPassthrough(ctx context.Context, format llm.APIFormat, raw *httpclient.Request, channel model.Channel, outbound transformer.Outbound, streaming bool, randomValue string, identity ...opencodeRequestIdentity) (*upstreamResponse, error) {
 	// 渠道整体并发上限: 发起上游前领取槽位并把释放函数交给调用方持有整个生命周期
 	// (含流式窗口预读与剩余事件流的逐帧消费); 满载等待期间上下文结束立即以 ctx 错误返回,
 	// 不发起任何上游请求。释放语义由 Close 统一收口, 不再依赖 defer, 避免流式分支在
@@ -78,7 +78,7 @@ func sendPassthrough(ctx context.Context, format llm.APIFormat, raw *httpclient.
 		return nil, err
 	}
 
-	request, err := buildPassthroughRequest(format, raw, channel, randomValue, opencodeSession...)
+	request, err := buildPassthroughRequest(format, raw, channel, randomValue, identity...)
 	if err != nil {
 		releaseConcurrency()
 		return nil, err
@@ -684,6 +684,8 @@ type conversionMiddleware struct {
 	format                   llm.APIFormat // 上游渠道协议, 用于校验统一响应终态。
 	randomValue              string        // 请求级一次性解析的随机头值, 同一请求的普通动态头与所有重试复用此值。
 	opencodeSession          string        // 请求级 x-opencode-session; 空串表示不覆盖 injectRandomHeaders 的占位。
+	opencodeProjectID        string        // 本轮可覆盖 x-opencode-project, 用于代理账号 429 后的身份隔离。
+	opencodeFreshSession     bool          // 429 换账号后丢弃旧 parent/child 关联头。
 	promptCacheKey           string        // 脱敏后客户端 prompt_cache_key; 空串表示不回写。不写入日志。
 	rawBody                  string        // 上游非流式响应或错误的诊断片段(已截断), 转换/校验失败时嵌入错误。
 	usage                    *llm.Usage    // 非流式统一响应中确认的用量。
@@ -787,7 +789,7 @@ func (m *conversionMiddleware) OnOutboundRawRequest(_ context.Context, request *
 	if schemaErr != nil {
 		return nil, schemaErr
 	}
-	if err := applyChannelConfig(m.channel, request, m.randomValue, m.opencodeSession); err != nil {
+	if err := applyChannelConfig(m.channel, request, m.randomValue, opencodeRequestIdentity{SessionID: m.opencodeSession, ProjectID: m.opencodeProjectID, FreshSession: m.opencodeFreshSession}); err != nil {
 		return nil, err
 	}
 	// 回写不能绕过免费档字段过滤。
@@ -1168,9 +1170,9 @@ func (m *conversionMiddleware) OnOutboundLlmResponse(_ context.Context, response
 
 // sendConverted 经 axonhub pipeline 把客户端请求转换成渠道协议后请求上游, 响应再转换回客户端协议。
 // randomValue 为请求级一次性解析的随机头值, 同一请求的普通动态头与所有重试复用此值。
-// opencodeSession 可选, 是同一请求已经解析好的 x-opencode-session; 未传时不覆盖该头。
+// identity 可选, 是本轮上游调用使用的 OpenCode session/project。
 // prompt_cache_key 从当前 raw.Body 读取。调用方必须传入脱敏之后的正文, 不得回写脱敏前原文。
-func sendConverted(ctx context.Context, format llm.APIFormat, raw *httpclient.Request, channel model.Channel, outbound transformer.Outbound, streaming bool, randomValue string, opencodeSession ...string) (*upstreamResponse, error) {
+func sendConverted(ctx context.Context, format llm.APIFormat, raw *httpclient.Request, channel model.Channel, outbound transformer.Outbound, streaming bool, randomValue string, identity ...opencodeRequestIdentity) (*upstreamResponse, error) {
 	// 协议转换追踪: 关闭时仅一次缓存查询即短路, 不创建 ConvTrace, 不捕获转换体, 零开销。
 	traceOn := convTraceOn()
 	var ct *ConvTrace
@@ -1204,15 +1206,17 @@ func sendConverted(ctx context.Context, format llm.APIFormat, raw *httpclient.Re
 	if !streaming {
 		client = withResponseBodyLimit(client, maxRelayResponseBodyBytes)
 	}
-	session := ""
-	if len(opencodeSession) > 0 {
-		session = opencodeSession[0]
+	requestIdentity := opencodeRequestIdentity{}
+	if len(identity) > 0 {
+		requestIdentity = identity[0]
 	}
 	middleware := &conversionMiddleware{
 		channel:         channel,
 		format:          outbound.APIFormat(),
 		randomValue:     randomValue,
-		opencodeSession: session,
+		opencodeSession:   requestIdentity.SessionID,
+		opencodeProjectID: requestIdentity.ProjectID,
+		opencodeFreshSession: requestIdentity.FreshSession,
 		promptCacheKey:  promptCacheKeyFromClient(raw.Body),
 		traceEnabled:    traceOn,
 	}

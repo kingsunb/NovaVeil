@@ -9,7 +9,7 @@ import (
 
 // redactedSecret 是备份导出与渠道列表使用的精确脱敏哨兵。
 // 写入路径拒绝把该哨兵加密后当作真实凭据落库。
-const redactedSecret = "****"
+const redactedSecret = model.RedactedSecret
 
 // rejectRedactedCredential 拒绝把精确脱敏哨兵当作凭据保存。
 func rejectRedactedCredential(field, value string) error {
@@ -82,6 +82,9 @@ func sealCustomHeaders(headers []model.CustomHeader) ([]model.CustomHeader, erro
 	for i := range sealed {
 		if sealed[i].HeaderValue == "" {
 			continue
+		}
+		if err := rejectRedactedCredential("自定义请求头", sealed[i].HeaderValue); err != nil {
+			return nil, err
 		}
 		value, err := seal.Seal(sealed[i].HeaderValue)
 		if err != nil {

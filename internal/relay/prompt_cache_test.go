@@ -173,7 +173,7 @@ func TestPassthroughKeepsPromptCacheKey(t *testing.T) {
 		Key:            "sk-test",
 		OpencodeCompat: true,
 	}
-	request, err := buildPassthroughRequest(llm.APIFormatOpenAIChatCompletion, raw, channel, "trace-value", validSesA)
+	request, err := buildPassthroughRequest(llm.APIFormatOpenAIChatCompletion, raw, channel, "trace-value", opencodeRequestIdentity{SessionID: validSesA})
 	if err != nil {
 		t.Fatalf("buildPassthroughRequest: %v", err)
 	}

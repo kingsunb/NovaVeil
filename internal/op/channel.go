@@ -183,6 +183,77 @@ func ChannelUpdate(req *model.ChannelUpdateRequest, ctx context.Context) (*model
 	return channelUpdate(req, nil, "", ctx)
 }
 
+// ResolveChannelFetchCredentials 仅为原拉取目标回填凭据。
+func ResolveChannelFetchCredentials(draft model.Channel) (model.Channel, error) {
+	draft.Key = draft.PrimaryKey()
+	if err := rejectRedactedCredential("渠道密钥", draft.Key); err != nil {
+		return model.Channel{}, err
+	}
+	if err := rejectRedactedCredential("渠道代理", fetchProxyAddress(draft)); err != nil {
+		return model.Channel{}, err
+	}
+	maskedHeaders := slices.ContainsFunc(draft.CustomHeader, func(header model.CustomHeader) bool {
+		return header.HeaderValue == model.RedactedSecret
+	})
+	var stored model.Channel
+	if draft.ID != 0 && (draft.Key == "" || maskedHeaders) {
+		var err error
+		stored, err = ChannelGetCore(draft.ID)
+		if err != nil {
+			return model.Channel{}, err
+		}
+		reuseKey := draft.Key == "" && stored.PrimaryKey() != ""
+		if (reuseKey || maskedHeaders) &&
+			(strings.TrimSpace(draft.BaseURL) != strings.TrimSpace(stored.BaseURL) || draft.Type != stored.Type ||
+				draft.Proxy != stored.Proxy || fetchProxyAddress(draft) != fetchProxyAddress(stored)) {
+			return model.Channel{}, fmt.Errorf("上游地址、类型或代理配置已变更，请重新填写密钥和已脱敏的自定义请求头")
+		}
+		if reuseKey {
+			draft.Key = stored.PrimaryKey()
+			if err := rejectRedactedCredential("渠道密钥", draft.Key); err != nil {
+				return model.Channel{}, err
+			}
+		}
+	}
+	if maskedHeaders {
+		headers, err := restoreRedactedCustomHeaders(draft.CustomHeader, stored.CustomHeader)
+		if err != nil {
+			return model.Channel{}, err
+		}
+		draft.CustomHeader = headers
+	}
+	return draft, nil
+}
+
+func fetchProxyAddress(channel model.Channel) string {
+	if channel.ChannelProxy == nil {
+		return ""
+	}
+	return strings.TrimSpace(*channel.ChannelProxy)
+}
+
+// 用线上明文回填自定义头打码值。
+func restoreRedactedCustomHeaders(incoming, existing []model.CustomHeader) ([]model.CustomHeader, error) {
+	oldValues := make(map[string]string, len(existing))
+	for _, header := range existing {
+		if header.HeaderValue != "" {
+			oldValues[strings.ToLower(header.HeaderKey)] = header.HeaderValue
+		}
+	}
+	restored := make([]model.CustomHeader, 0, len(incoming))
+	for _, header := range incoming {
+		if header.HeaderValue == model.RedactedSecret {
+			value, ok := oldValues[strings.ToLower(header.HeaderKey)]
+			if !ok || value == model.RedactedSecret {
+				return nil, fmt.Errorf("自定义请求头 %s 已脱敏且无原值可恢复", header.HeaderKey)
+			}
+			header.HeaderValue = value
+		}
+		restored = append(restored, header)
+	}
+	return restored, nil
+}
+
 // ModelFilterGet 兼容缺少过滤设置的旧库。
 func ModelFilterGet() (string, error) {
 	filter, err := SettingGetString(model.SettingKeyModelFilter)
@@ -323,9 +394,16 @@ func channelUpdate(req *model.ChannelUpdateRequest, before *model.Channel, globa
 	}
 	if req.CustomHeader != nil {
 		selectFields = append(selectFields, "custom_header")
-		updates.CustomHeader = *req.CustomHeader
+		restored, err := restoreRedactedCustomHeaders(*req.CustomHeader, existingChannel.CustomHeader)
+		if err != nil {
+			return nil, err
+		}
+		updates.CustomHeader = restored
 	}
 	if req.ChannelProxy != nil {
+		if err := rejectRedactedCredential("渠道代理", *req.ChannelProxy); err != nil {
+			return nil, err
+		}
 		selectFields = append(selectFields, "channel_proxy")
 		updates.ChannelProxy = req.ChannelProxy
 	}

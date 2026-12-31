@@ -312,6 +312,8 @@ export default function ChannelsPage() {
         ...rest,
         name: newName,
         enabled: false,
+        // 列表里的自定义头值是掩码，复制时丢弃，避免把 "****" 当凭据创建。
+        custom_header: (c.custom_header ?? []).filter((h) => h.header_value !== "****"),
         keys: c.keys.map((k) => {
           const { original_id: _oid, ...keyRest } = k;
           return { ...keyRest, id: "" };
@@ -773,4 +775,3 @@ export default function ChannelsPage() {
 // ConfirmButton 已提取到 components/ui/confirm-button.tsx，本页直接复用。
 
 // ---------------- 通用 Field ----------------
-

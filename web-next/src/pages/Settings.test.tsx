@@ -713,6 +713,26 @@ describe("<SettingsPage /> Codex 版本检测", () => {
     const fetchMock = vi.fn((url: string, init?: RequestInit) => {
       const path = String(url);
       if (
+        path.endsWith("/setting/header-templates/secret") &&
+        init?.method === "POST"
+      ) {
+        return Promise.resolve(
+          jsonOk({
+            value: JSON.stringify([
+              {
+                name: "codex",
+                headers: [
+                  {
+                    header_key: "user-agent",
+                    header_value: `codex-tui/${renderedVersion}`,
+                  },
+                ],
+              },
+            ]),
+          }),
+        );
+      }
+      if (
         path.endsWith("/setting/list") &&
         (!init?.method || init.method === "GET")
       ) {
@@ -727,7 +747,7 @@ describe("<SettingsPage /> Codex 版本检测", () => {
                   headers: [
                     {
                       header_key: "user-agent",
-                      header_value: `codex-tui/${renderedVersion}`,
+                      header_value: "****",
                     },
                   ],
                 },
@@ -866,5 +886,69 @@ describe("<SettingsPage /> Codex 版本检测", () => {
     await waitFor(() => expect(checkButton).not.toBeDisabled());
     await waitFor(() => expect(toggle).not.toBeDisabled());
     expect(applyButton).toBeDisabled();
+  });
+});
+
+describe("<SettingsPage /> Header 模板", () => {
+  it("列表掩码时从按需接口加载明文，保存提交新明文", async () => {
+    const user = userEvent.setup();
+    const writes: Array<{ key: string; value: string }> = [];
+    const masked = JSON.stringify([
+      {
+        name: "codex",
+        headers: [{ header_key: "x-api-key", header_value: "****" }],
+      },
+    ]);
+    const plain = JSON.stringify([
+      {
+        name: "codex",
+        headers: [{ header_key: "x-api-key", header_value: "real-secret" }],
+      },
+    ]);
+    const secret = vi.fn(() => Promise.resolve(jsonOk({ value: plain })));
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      const path = String(url);
+      if (
+        path.endsWith("/setting/header-templates/secret") &&
+        init?.method === "POST"
+      ) {
+        return secret();
+      }
+      if (
+        path.endsWith("/setting/list") &&
+        (!init?.method || init.method === "GET")
+      ) {
+        return Promise.resolve(
+          jsonOk([{ key: "header_templates", value: masked }]),
+        );
+      }
+      if (path.endsWith("/setting/set") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as {
+          key: string;
+          value: string;
+        };
+        writes.push(body);
+        return Promise.resolve(jsonOk({ key: body.key, value: "****" }));
+      }
+      return Promise.resolve(jsonOk(null));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<SettingsPage />, { wrapper: Wrapper });
+
+    await user.click(screen.getByRole("button", { name: "Header 模板" }));
+    const valueInput = await screen.findByDisplayValue("real-secret");
+    expect(secret).toHaveBeenCalledTimes(1);
+
+    await user.clear(valueInput);
+    await user.type(valueInput, "new-secret");
+    const save = screen.getByRole("button", { name: "保存 Header 模板" });
+    await waitFor(() => expect(save).toBeEnabled());
+    await user.click(save);
+
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0].key).toBe("header_templates");
+    expect(writes[0].value).toContain("new-secret");
+    expect(writes[0].value).not.toContain("****");
+    await waitFor(() => expect(save).toBeDisabled());
   });
 });

@@ -15,6 +15,7 @@ import (
 	"github.com/kingsunb/NovaVeil/internal/db"
 	"github.com/kingsunb/NovaVeil/internal/model"
 	"github.com/kingsunb/NovaVeil/internal/op"
+	"github.com/kingsunb/NovaVeil/internal/utils/opencodeid"
 	"github.com/looplj/axonhub/llm"
 )
 
@@ -283,13 +284,13 @@ func prioritizeOpencodeProxyAccount(t *testing.T, channelID int, account string)
 	state.consecutiveFailures = 0
 }
 
-// dumpOcProxyPoolDiag 临时诊断: 打印池内计票/粘合/拉黑状态。
+// dumpOcProxyPoolDiag 临时诊断: 打印池内账号粘合与拉黑状态。
 func dumpOcProxyPoolDiag(t *testing.T, channelID int, tag string) {
 	t.Helper()
 	pool := ocProxyPoolFor(channelID)
 	pool.mu.Lock()
 	defer pool.mu.Unlock()
-	t.Logf("[diag %s] rateLimited=%v sessionBound=%v sessionBanned=%v", tag, pool.rateLimited, pool.sessionBound, pool.sessionBanned)
+	t.Logf("[diag %s] sessionBound=%v sessionBanned=%v", tag, pool.sessionBound, pool.sessionBanned)
 }
 
 func TestOpencodeProxy403RetriesAnotherAccount(t *testing.T) {
@@ -313,6 +314,16 @@ func TestOpencodeProxy403RetriesAnotherAccount(t *testing.T) {
 	}
 	if got := probe.seenAccounts(); len(got) != 2 || got[0] != "bad-account" || got[1] != "good-account" {
 		t.Fatalf("应先用坏账号再换好账号, 实际 %v", got)
+	}
+	requests := probe.proxiedRequests()
+	if len(requests) != 2 {
+		t.Fatalf("应有两次上游尝试, 实际 %d", len(requests))
+	}
+	wantProject := opencodeid.DerivedProjectID(channel.ID)
+	for _, request := range requests {
+		if got := request.Header.Get(opencodeProjectHeader); got != wantProject {
+			t.Fatalf("非 429 重试不应轮换 project, 实际 %q 期望 %q", got, wantProject)
+		}
 	}
 
 	pool := opencodeProxyPoolSnapshot(t, channel.ID)
@@ -351,7 +362,7 @@ func TestOpencodeProxy403RetriesAnotherAccount(t *testing.T) {
 	}
 }
 
-func TestOpencodeProxy429SingleSessionDoesNotCoolAccount(t *testing.T) {
+func TestOpencodeProxy429CoolsAccountAndRotatesIdentity(t *testing.T) {
 	setupFailoverTest(t)
 	resetChannelKeyHealth()
 	t.Cleanup(resetChannelKeyHealth)
@@ -361,6 +372,7 @@ func TestOpencodeProxy429SingleSessionDoesNotCoolAccount(t *testing.T) {
 		}
 		return http.StatusOK, chatCompletionBody("chatcmpl-opencode-429-retry", "ok-from-next-account", 3, 5)
 	})
+	probe.headers = http.Header{"Retry-After": []string{"3600"}}
 	channel := createOpencodeProxyTestChannel(t, probe.template,
 		model.ChannelKey{Key: "single-alpha", Remark: "alpha"},
 	)
@@ -378,15 +390,31 @@ func TestOpencodeProxy429SingleSessionDoesNotCoolAccount(t *testing.T) {
 	if got := probe.seenAccounts(); len(got) != 2 || got[0] != "bad-account" || got[1] != "good-account" {
 		t.Fatalf("应先用被限速账号再换好账号, 实际 %v", got)
 	}
+	requests := probe.proxiedRequests()
+	if len(requests) != 2 {
+		t.Fatalf("应有两次上游尝试, 实际 %d", len(requests))
+	}
+	firstSession := requests[0].Header.Get(opencodeSessionHeader)
+	secondSession := requests[1].Header.Get(opencodeSessionHeader)
+	firstProject := requests[0].Header.Get(opencodeProjectHeader)
+	secondProject := requests[1].Header.Get(opencodeProjectHeader)
+	if firstSession == secondSession || firstProject == secondProject {
+		t.Fatalf("429 后应同时更换 session/project, session=%q/%q project=%q/%q", firstSession, secondSession, firstProject, secondProject)
+	}
+	if len(secondProject) != 40 || strings.Trim(secondProject, "0123456789abcdef") != "" {
+		t.Fatalf("旋转后的 project ID 格式错误: %q", secondProject)
+	}
 
 	pool := opencodeProxyPoolSnapshot(t, channel.ID)
 	bad, ok := pool["bad-account"]
 	if !ok {
 		t.Fatalf("被限速账号应留在池内, 实际 %+v", pool)
 	}
-	if !bad.cooldownUntil.IsZero() {
-		t.Fatalf("单会话 429 只计票不应冷却账号, 实际 %v", bad.cooldownUntil)
+	if bad.rateLimitCount != 1 || bad.rateLimitDay != time.Now().UTC().Format("2006-01-02") {
+		t.Fatalf("429 应记录 UTC 日内第一次计数, 实际 day=%s count=%d", bad.rateLimitDay, bad.rateLimitCount)
 	}
+	assertOpencodeProxyCooldownDuration(t, bad.cooldownUntil, ocProxy429FirstCooldown)
+	assertOpencodeProxyPersistedCooldown(t, channel.ID, "bad-account", ocProxy429FirstCooldown)
 	if state, ok := pool["good-account"]; !ok || !state.cooldownUntil.IsZero() {
 		t.Fatalf("成功账号不应冷却, 实际 %+v", state)
 	}
@@ -407,51 +435,6 @@ func TestOpencodeProxy429SingleSessionDoesNotCoolAccount(t *testing.T) {
 	if state.Status != StatusSuccess || len(state.Attempts) != 2 || state.Attempts[0].Outcome != AttemptFailed || state.Attempts[1].Outcome != AttemptSuccess {
 		t.Fatalf("应记录失败后成功两轮, 实际 %s/%+v", state.Status, state.Attempts)
 	}
-}
-
-// 两个不同会话都报 429 才冷却账号, 前一个会话仅换号不冷却。
-func TestOpencodeProxy429QuorumCoolsAccount(t *testing.T) {
-	setupFailoverTest(t)
-	resetChannelKeyHealth()
-	t.Cleanup(resetChannelKeyHealth)
-	probe := newOpencodeProxyProbe(t, func(account string) (int, []byte) {
-		if account == "bad-account" {
-			return http.StatusTooManyRequests, []byte(`{"error":{"message":"rate limited"}}`)
-		}
-		return http.StatusOK, chatCompletionBody("chatcmpl-opencode-429-quorum", "ok-from-next-account", 3, 5)
-	})
-	channel := createOpencodeProxyTestChannel(t, probe.template,
-		model.ChannelKey{Key: "single-alpha", Remark: "alpha"},
-	)
-	seedOpencodeProxyAccounts(t, channel.ID, map[string]time.Time{
-		"bad-account":  time.Now(),
-		"good-account": time.Now().Add(-time.Hour),
-	})
-	group := createIntegrationGroup(t, "opencode-proxy-429-quorum", opencodeProxyTestConfig(), integrationLeafItem(t, channel, channel.Models[0].Name))
-
-	for i, content := range []string{"hi-quorum-1", "hi-quorum-2"} {
-		// 换号成功会刷新 good-account 的最近成功时间, 每轮先把 bad-account 置顶,
-		// 保证每个会话都先打 bad-account 再换号成功, 成员不会因持续失败被冷却。
-		prioritizeOpencodeProxyAccount(t, channel.ID, "bad-account")
-		ctx, cancel := context.WithCancel(context.Background())
-		recorder := postOpencodeProxyRequestWithContent(t, group, content, ctx)
-		cancel()
-		waitForOpencodeProxyIdle(t, channel.ID)
-		if recorder.Code != http.StatusOK {
-			t.Fatalf("第 %d 个会话换号后应成功, 实际 %d: %s", i+1, recorder.Code, recorder.Body.String())
-		}
-		dumpOcProxyPoolDiag(t, channel.ID, fmt.Sprintf("quorum-round-%d", i+1))
-		pool := opencodeProxyPoolSnapshot(t, channel.ID)
-		if i < 1 && !pool["bad-account"].cooldownUntil.IsZero() {
-			t.Fatalf("第 %d 个会话后不应冷却账号, 实际 %v", i+1, pool["bad-account"].cooldownUntil)
-		}
-	}
-
-	dumpOcProxyPoolDiag(t, channel.ID, "quorum-final")
-	pool := opencodeProxyPoolSnapshot(t, channel.ID)
-	assertOpencodeProxyCooldownDuration(t, pool["bad-account"].cooldownUntil, opencodeRejectCooldown(time.Now()))
-	assertOpencodeProxyPersistedCooldown(t, channel.ID, "bad-account", opencodeRejectCooldown(time.Now()))
-	assertOpencodeProxyKeysNotCooling(t, channel)
 }
 
 func TestOpencodeProxy429StopsAtRetryLimit(t *testing.T) {
@@ -489,8 +472,8 @@ func TestOpencodeProxy429StopsAtRetryLimit(t *testing.T) {
 		t.Fatalf("尝试过的账号应全部入池, 实际 %+v", pool)
 	}
 	for account, state := range pool {
-		if !state.cooldownUntil.IsZero() {
-			t.Fatalf("单会话 429 不应冷却账号 %s, 实际 %+v", account, state)
+		if state.rateLimitCount != 1 || state.cooldownUntil.Before(time.Now().Add(ocProxy429FirstCooldown-time.Minute)) {
+			t.Fatalf("每个新账号的首次 429 都应冷却 10 分钟: %s %+v", account, state)
 		}
 	}
 
@@ -539,9 +522,10 @@ func TestOpencodeProxy429MultiKeySwitchesAccountWithoutKeyCooldown(t *testing.T)
 	if !ok {
 		t.Fatalf("被限速账号应留在池内, 实际 %+v", pool)
 	}
-	if !bad.cooldownUntil.IsZero() {
-		t.Fatalf("单会话 429 只计票不应冷却账号, 实际 %v", bad.cooldownUntil)
+	if bad.rateLimitCount != 1 {
+		t.Fatalf("代理账号 429 应按账号计数, 实际 %d", bad.rateLimitCount)
 	}
+	assertOpencodeProxyCooldownDuration(t, bad.cooldownUntil, ocProxy429FirstCooldown)
 	assertOpencodeProxyKeysNotCooling(t, channel)
 
 	itemID := group.Items[0].ID
@@ -556,6 +540,107 @@ func TestOpencodeProxy429MultiKeySwitchesAccountWithoutKeyCooldown(t *testing.T)
 	if state.Status != StatusSuccess || len(state.Attempts) != 2 {
 		t.Fatalf("应记录一次换号后成功, 实际 %s/%+v", state.Status, state.Attempts)
 	}
+}
+
+// 429 换号身份不得泄漏到下一成员
+func TestOpencodeProxy429IdentityDoesNotLeakToNextMember(t *testing.T) {
+	setupFailoverTest(t)
+	resetChannelKeyHealth()
+	t.Cleanup(resetChannelKeyHealth)
+	probe := newOpencodeProxyProbe(t, func(string) (int, []byte) {
+		return http.StatusTooManyRequests, []byte(`{"error":{"message":"rate limited"}}`)
+	})
+	proxyChannel := createOpencodeProxyTestChannel(t, probe.template)
+	t.Cleanup(func() { ocProxyPools.Delete(proxyChannel.ID) })
+	seedOpencodeProxyAccounts(t, proxyChannel.ID, map[string]time.Time{
+		"acct-1": time.Now(),
+		"acct-2": time.Now().Add(-time.Minute),
+		"acct-3": time.Now().Add(-2 * time.Minute),
+		"acct-4": time.Now().Add(-3 * time.Minute),
+	})
+	directHeaders := make(chan http.Header, 4)
+	directUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		directHeaders <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(chatCompletionBody("chatcmpl-direct-after-429", "ok-from-direct-after-429", 3, 5))
+	}))
+	t.Cleanup(directUpstream.Close)
+	direct := createOpencodeIntegrationChannel(t, "opencode-direct-after-429", directUpstream.URL, "free-model")
+	group := createIntegrationGroup(t, "opencode-proxy-429-no-identity-leak", opencodeProxyTestConfig(),
+		integrationLeafItem(t, proxyChannel, proxyChannel.Models[0].Name),
+		integrationLeafItem(t, direct, direct.Models[0].Name))
+
+	engine, path := newIntegrationEngine(llm.APIFormatOpenAIChatCompletion)
+	parent := opencodeid.SessionIDFromSignal("opencode-parent-after-429")
+	body := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"metadata":{"parent_session_id":%q},"stream":false}`, group.Name, parent)
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(opencodeParentSessionHeader, parent)
+	recorder := httptest.NewRecorder()
+	engine.ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "ok-from-direct-after-429") {
+		t.Fatalf("换号耗尽后应故障转移到直连成员, 实际 %d: %s", recorder.Code, recorder.Body.String())
+	}
+	if seen := probe.seenAccounts(); len(seen) != ocProxyMaxRetries+1 {
+		t.Fatalf("应完成 %d 次上游尝试, 实际 %d: %v", ocProxyMaxRetries+1, len(seen), seen)
+	}
+	var headers http.Header
+	select {
+	case headers = <-directHeaders:
+	default:
+		t.Fatal("直连成员应收到上游请求")
+	}
+	if got, want := headers.Get(opencodeProjectHeader), opencodeid.DerivedProjectID(direct.ID); got != want {
+		t.Fatalf("直连成员的 project 应回到渠道派生值, 实际 %q 期望 %q", got, want)
+	}
+	if got := headers.Get(opencodeParentSessionHeader); got != parent {
+		t.Fatalf("直连成员应保留父会话头 %q, 实际 %q", parent, got)
+	}
+	if got := headers.Get(opencodeSessionHeader); got != parent {
+		t.Fatalf("直连成员会话应回到父会话 %q, 实际 %q", parent, got)
+	}
+}
+
+// 诊断 429 共用代理账号计数
+func TestOpencodeProxyDiagnostic429SharesAccountCount(t *testing.T) {
+	setupFailoverTest(t)
+	probe := newOpencodeProxyProbe(t, func(string) (int, []byte) {
+		return http.StatusTooManyRequests, []byte(`{"error":{"message":"rate limited"}}`)
+	})
+	channel := createOpencodeProxyTestChannel(t, probe.template)
+	t.Cleanup(func() { ocProxyPools.Delete(channel.ID) })
+	seedOpencodeProxyAccounts(t, channel.ID, map[string]time.Time{
+		"diag-account": time.Now(),
+	})
+	if _, err := TestChannel(context.Background(), channel.ID, channel.Models[0].Name, "", ""); err == nil {
+		t.Fatal("上游 429 时诊断应返回错误")
+	}
+	seen := probe.seenAccounts()
+	if len(seen) != 1 || seen[0] != "diag-account" {
+		t.Fatalf("诊断应使用池内代理账号, 实际 %v", seen)
+	}
+	state, ok := opencodeProxyPoolSnapshot(t, channel.ID)["diag-account"]
+	if !ok {
+		t.Fatal("诊断账号应留在池内")
+	}
+	if state.rateLimitCount != 1 {
+		t.Fatalf("诊断 429 应计一次, 实际 %d", state.rateLimitCount)
+	}
+	assertOpencodeProxyCooldownDuration(t, state.cooldownUntil, ocProxy429FirstCooldown)
+	assertOpencodeProxyPersistedCooldown(t, channel.ID, "diag-account", ocProxy429FirstCooldown)
+	waitFor(t, 2*time.Second, func() bool {
+		rows, err := op.LoadOpencodeProxyAccounts(channel.ID)
+		if err != nil {
+			return false
+		}
+		for _, row := range rows {
+			if row.Account == "diag-account" {
+				return row.RateLimitCount == 1
+			}
+		}
+		return false
+	})
 }
 
 func TestOpencodeProxy403MultiKeySwitchesAccountWithoutKeyCooldown(t *testing.T) {
@@ -769,47 +854,4 @@ func TestOpencodeProxy403ConcurrentRetry(t *testing.T) {
 	for err := range errors {
 		t.Fatalf("并发请求应全部成功: %s", err)
 	}
-}
-
-// TestOpencodeProxy429CoolsUntilUTCMidnight 两个会话报 429 触发冷却后,
-// 统一冷却到下一个 UTC 零点, 忽略上游 Retry-After。
-func TestOpencodeProxy429CoolsUntilUTCMidnight(t *testing.T) {
-	setupFailoverTest(t)
-	resetChannelKeyHealth()
-	t.Cleanup(resetChannelKeyHealth)
-	probe := newOpencodeProxyProbe(t, func(account string) (int, []byte) {
-		if account == "bad-account" {
-			return http.StatusTooManyRequests, []byte(`{"error":{"message":"rate limited"}}`)
-		}
-		return http.StatusOK, chatCompletionBody("chatcmpl-opencode-retry-after", "ok-from-next-account", 3, 5)
-	})
-	probe.headers = http.Header{"Retry-After": []string{"3600"}}
-	channel := createOpencodeProxyTestChannel(t, probe.template,
-		model.ChannelKey{Key: "single-alpha", Remark: "alpha"},
-	)
-	seedOpencodeProxyAccounts(t, channel.ID, map[string]time.Time{
-		"bad-account":  time.Now(),
-		"good-account": time.Now().Add(-time.Hour),
-	})
-	group := createIntegrationGroup(t, "opencode-proxy-429-retry-after", opencodeProxyTestConfig(), integrationLeafItem(t, channel, channel.Models[0].Name))
-
-	for _, content := range []string{"hi-retry-after-1", "hi-retry-after-2"} {
-		prioritizeOpencodeProxyAccount(t, channel.ID, "bad-account")
-		ctx, cancel := context.WithCancel(context.Background())
-		recorder := postOpencodeProxyRequestWithContent(t, group, content, ctx)
-		cancel()
-		waitForOpencodeProxyIdle(t, channel.ID)
-		if recorder.Code != http.StatusOK {
-			t.Fatalf("会话 %s 换号后应成功, 实际 %d: %s", content, recorder.Code, recorder.Body.String())
-		}
-	}
-	pool := opencodeProxyPoolSnapshot(t, channel.ID)
-	bad, ok := pool["bad-account"]
-	if !ok {
-		t.Fatalf("被限速账号应留在池内, 实际 %+v", pool)
-	}
-	want := opencodeRejectCooldown(time.Now())
-	assertOpencodeProxyCooldownDuration(t, bad.cooldownUntil, want)
-	assertOpencodeProxyPersistedCooldown(t, channel.ID, "bad-account", want)
-	assertOpencodeProxyKeysNotCooling(t, channel)
 }

@@ -843,30 +843,62 @@ function HeaderTemplatesSection() {
 
   const [templates, setTemplates] = useState<HeaderTemplate[]>([]);
   const [hydrated, setHydrated] = useState(false);
+  const [plainTemplates, setPlainTemplates] = useState<HeaderTemplate[] | null>(null);
+  const [secretSettled, setSecretSettled] = useState(false);
 
   useEffect(() => {
-    if (!settings || hydrated) return;
+    let cancelled = false;
+    api
+      .getHeaderTemplateSecret()
+      .then((raw) => {
+        // 空响应回退掩码，兼容旧后端。
+        if (!cancelled && raw.trim() !== "") {
+          setPlainTemplates(parseHeaderTemplates(raw));
+        }
+      })
+      .catch(() => {
+        // 读取失败时保留掩码值，保存由后端合并原值。
+      })
+      .finally(() => {
+        if (!cancelled) setSecretSettled(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (hydrated) return;
+    if (plainTemplates) {
+      setTemplates(plainTemplates);
+      setHydrated(true);
+      return;
+    }
+    if (!secretSettled || !settings) return;
     setTemplates(
       parseHeaderTemplates(
         settings.find((s) => s.key === HEADER_TEMPLATES_SETTING_KEY)?.value,
       ),
     );
     setHydrated(true);
-  }, [settings, hydrated]);
+  }, [settings, plainTemplates, secretSettled, hydrated]);
 
   const dirty = useMemo(() => {
     if (!hydrated || !settings) return false;
-    const initial = parseHeaderTemplates(
-      settings.find((s) => s.key === HEADER_TEMPLATES_SETTING_KEY)?.value,
-    );
+    const initial =
+      plainTemplates ??
+      parseHeaderTemplates(
+        settings.find((s) => s.key === HEADER_TEMPLATES_SETTING_KEY)?.value,
+      );
     return JSON.stringify(templates) !== JSON.stringify(initial);
-  }, [templates, settings, hydrated]);
+  }, [templates, settings, plainTemplates, hydrated]);
 
   const saveMut = useMutation({
     mutationFn: (value: string) =>
       api.setSetting(HEADER_TEMPLATES_SETTING_KEY, value),
     onSuccess: () => {
       toast.success("模板已保存");
+      setPlainTemplates(templates);
       qc.invalidateQueries({ queryKey: ["settings", "list"] });
     },
     // 服务端校验失败（超限/重名/非法头名）必须浮出，否则保存静默失败无从得知。

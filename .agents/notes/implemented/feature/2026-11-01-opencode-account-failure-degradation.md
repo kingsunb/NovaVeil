@@ -4,7 +4,7 @@ Status: implemented
 
 ## 问题
 
-OpenCode 免费档代理账号原先只有 403 单次冷却和 [429 两会话计票](2026-11-01-opencode-429-quorum-two-sessions.md)。超时、断流这类真实转发失败只加台账计数，选号仍按「已验证、最近成功」优先，同一个反复失败的出口会继续被选中。
+OpenCode 免费档代理账号除 403 冷却外，还会按 [同账号 UTC 日 429 次数执行阶梯冷却](2026-12-31-opencode-account-429-cooldown-and-identity-rotation.md)。超时、断流这类真实转发失败只加台账计数，选号仍按「已验证、最近成功」优先，同一个反复失败的出口会继续被选中。
 
 ## 决定
 

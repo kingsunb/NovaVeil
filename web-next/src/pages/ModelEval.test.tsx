@@ -29,7 +29,7 @@ beforeEach(() => {
 
 /** 拦截评估视图所需接口，其余兜底空数据。 */
 function mockEvalApis(channels: Channel[], stats: Array<{ channel_id: number; model_name: string; total_count: number; success_count: number }> = []) {
-  vi.stubGlobal("fetch", vi.fn((url: string) => {
+  const fetchMock = vi.fn((url: string) => {
     if (url.includes("/channel/list")) {
       return Promise.resolve(
         new Response(JSON.stringify({ code: 200, message: "success", data: channels }), {
@@ -60,7 +60,9 @@ function mockEvalApis(channels: Channel[], stats: Array<{ channel_id: number; mo
         headers: { "content-type": "application/json" },
       }),
     );
-  }));
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  return fetchMock;
 }
 
 function channelWith(name: string, id: number, sort: number): Channel {
@@ -87,6 +89,14 @@ describe("<ModelEvalPage /> 视图入口", () => {
     expect(screen.getByRole("button", { name: "当前评估", pressed: true })).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "选择模型" })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "评估历史" })).not.toBeInTheDocument();
+  });
+
+  it("非当前视图不请求当前评估统计", async () => {
+    const fetchMock = mockEvalApis([channelWith("channel", 1, 10)]);
+    render(<Wrapper initialEntry="/model-eval?view=history"><ModelEvalPage /></Wrapper>);
+
+    expect(await screen.findByText("没有匹配的评估记录")).toBeInTheDocument();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/model-eval/stats"))).toBe(false);
   });
 
   it("历史链接保留渠道和模型筛选，并可切回当前评估", async () => {

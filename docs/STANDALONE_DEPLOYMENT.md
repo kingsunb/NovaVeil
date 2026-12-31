@@ -234,8 +234,8 @@ bash scripts/run-local.sh
 
 ## 七、实测核对清单
 
-本次在本地独立环境（系统 Go 1.22.0 + 自动切换的 1.27.3 工具链、Node v22.23.2、
-pnpm 11.23.0）实测通过的项目：
+本次在本地独立环境（系统 Go 1.22.0 + 自动切换的 1.27.5 工具链、Node v22.23.5 或更高、
+pnpm 11.21 或更高）实测通过的项目：
 
 - [x] `pnpm install --frozen-lockfile` —— 依赖与 lockfile 一致
 - [x] `pnpm run build` —— 前端产物写入 `static/out/`，含 `.gz` 预压缩

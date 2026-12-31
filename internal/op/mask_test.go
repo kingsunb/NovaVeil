@@ -18,17 +18,32 @@ func preserveMaskSetting(t *testing.T) {
 	})
 }
 
-func TestMaskConfigGetInvalidJSONDoesNotError(t *testing.T) {
+func TestMaskConfigGetInvalidJSONFailsClosed(t *testing.T) {
 	preserveMaskSetting(t)
-	if err := SettingSetString(model.SettingKeyMaskConfig, "{not-json"); err != nil {
-		t.Fatalf("seed invalid mask config: %v", err)
-	}
-	cfg, err := MaskConfigGet()
-	if err != nil {
-		t.Fatalf("invalid JSON should not fail closed: %v", err)
-	}
-	if cfg.Enabled {
-		t.Fatal("invalid JSON must fall back to disabled default")
+	for _, tc := range []struct{ name, value string }{
+		{"malformed", "{not-json"},
+		{"null", "  null  "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setting := model.Setting{Key: model.SettingKeyMaskConfig, Value: tc.value}
+			require.Error(t, setting.Validate())
+			require.NoError(t, SettingSetString(setting.Key, setting.Value))
+
+			_, err := MaskConfigGet()
+			require.ErrorIs(t, err, ErrMaskConfigInvalid)
+			snapshot, err := MaskConfigRead(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, model.DefaultMaskConfig(), snapshot.MaskConfig)
+			require.Equal(t, maskRevision(tc.value), snapshot.Revision)
+
+			setting.Value = `{"enabled":false}`
+			require.NoError(t, setting.Validate())
+			_, err = MaskConfigSet(t.Context(), snapshot)
+			require.NoError(t, err)
+			cfg, err := MaskConfigGet()
+			require.NoError(t, err)
+			require.Equal(t, model.DefaultMaskConfig(), cfg)
+		})
 	}
 }
 

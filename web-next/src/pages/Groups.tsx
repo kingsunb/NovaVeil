@@ -296,6 +296,17 @@ export default function GroupsPage() {
     }
   }, [data, search, mode, sort]);
 
+  const sortedItemsByGroupId = useMemo(() => {
+    const sorted = new Map<number, GroupItem[]>();
+    for (const group of rows) {
+      sorted.set(
+        group.id,
+        group.items.slice().sort((a, b) => a.priority - b.priority),
+      );
+    }
+    return sorted;
+  }, [rows]);
+
   function changeSort(next: GroupSort) {
     setSort(next);
     try {
@@ -374,9 +385,7 @@ export default function GroupsPage() {
         <div className={cn("grid grid-cols-1 gap-3", viewMode === "grid" && "md:grid-cols-2 xl:grid-cols-3")}>
           {rows.map((g, idx) => {
             const routeState = runtime.get(g.id);
-            const sortedItems = g.items
-              .slice()
-              .sort((a, b) => a.priority - b.priority);
+            const sortedItems = sortedItemsByGroupId.get(g.id) ?? g.items;
             return (
             <Card key={g.id}>
               <CardHeader>

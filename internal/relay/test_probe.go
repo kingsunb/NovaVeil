@@ -88,7 +88,7 @@ func probeOnceWithAccount(ctx context.Context, channel model.Channel, modelName,
 		mu.Unlock()
 	}
 	started := time.Now()
-	built, err := buildPassthroughRequest(format, raw, effective, uuid.NewString(), generateOpencodeSessionID())
+	built, err := buildPassthroughRequest(format, raw, effective, uuid.NewString(), opencodeRequestIdentity{SessionID: generateOpencodeSessionID()})
 	if err != nil {
 		finishTestRequest(logRequest, "", nil, err)
 		return nil, fmt.Errorf("构造出站请求失败: %w", err)
@@ -151,7 +151,9 @@ func probeOnceWithAccount(ctx context.Context, channel model.Channel, modelName,
 		switch {
 		case result.Accepted:
 			markOpencodeProxySuccessForKey(channel.ID, keyID, proxyAccount, true)
-		case response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusTooManyRequests:
+		case response.StatusCode == http.StatusTooManyRequests:
+			markOpencodeProxyRateLimitedForKey(channel.ID, keyID, proxyAccount)
+		case response.StatusCode == http.StatusForbidden:
 			markOpencodeProxyRejectedForKey(channel.ID, keyID, proxyAccount)
 		}
 	}

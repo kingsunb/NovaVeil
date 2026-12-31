@@ -4,7 +4,7 @@ Status: implemented
 
 ## 问题
 
-2026-11-01 全仓静态审计（[报告](../../../../docs/audit/2026-11-01-static-audit.md)）确认四项可低成本修复的缺口：
+2026-11-01 全仓静态审计（快照原文见 git 历史，2026-12-29 从 docs/ 移除）确认四项可低成本修复的缺口：
 
 1. 已登录会话的 `change-password`、`change-username` 在旧密码错误时直接返回 400，不进入登录失败计数。管理 API 令牌桶默认关闭，拿到管理员 cookie 后可以无限撞旧密码。
 2. 认证 cookie 的 Path 为 `/`，同主机其它应用的请求会携带它；`SameSite=Lax` 挡不住同站请求。

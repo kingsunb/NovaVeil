@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/kingsunb/NovaVeil/internal/helper"
 	"github.com/kingsunb/NovaVeil/internal/model"
 	"github.com/kingsunb/NovaVeil/internal/op"
 	"github.com/looplj/axonhub/llm"
@@ -98,7 +99,7 @@ func isRetryableDiagnosticError(err error) bool {
 }
 
 // startTestRequest 在准备/发送探针前发布运行态。探针复用请求状态与轮次轨迹,
-// 但不计入业务客户端统计、用量分桶与对话留存。
+// 不参与脱敏、请求体创建即可读, 但不计入业务客户端统计、用量分桶与对话留存。
 func startTestRequest(clientModel string, rawBody []byte, target RoundTarget, cancel context.CancelFunc) *RequestState {
 	mu.Lock()
 	defer mu.Unlock()
@@ -118,6 +119,7 @@ func startTestRequest(clientModel string, rawBody []byte, target RoundTarget, ca
 		RelayMode:       "converted",
 		ProxyAddr:       target.ProxyAddr,
 		body:            truncatePreview(string(rawBody)),
+		bodyReadable:    true,
 		cancel:          cancel,
 		stopCh:          make(chan struct{}),
 	}
@@ -199,7 +201,7 @@ func TestChannel(ctx context.Context, channelID int, modelName string, message s
 		recordTestSetupFailure(channel, modelName, modelName, message, channelKeyLabel(keyIndex, key), err)
 		return nil, err
 	}
-	return sendChannelTestRequest(ctx, effective, modelName, message, channelKeyLabel(keyIndex, key), testPanelMaxTokens)
+	return sendChannelTestRequest(ctx, effective, modelName, message, channelKeyLabel(keyIndex, key), testPanelMaxTokens, testRequestOptions{source: channel, selectedKey: key})
 }
 
 // evalKeyAttemptLimit 单渠道单模型评估时最多尝试的密钥把数。密钥极多的渠道若逐把
@@ -210,7 +212,7 @@ const evalKeyAttemptLimit = 10
 // TestChannelKeyFailover 依次尝试渠道的密钥, 任一成功即返回该 Key 的结果;
 // 全部失败时返回聚合错误。供模型评估使用, 与面板逐密钥诊断(TestChannelKeys 并发全测)不同:
 // 评估只需确认渠道可服务该模型, 顺序探测避免对同一上游产生并发压力, 且首个可用 Key 即可短路。
-// 不检查冷却: 评估是主动诊断, 不受被业务流量的冷却状态遮蔽。
+// 不检查 Key 冷却: 评估是主动诊断, 代理账号仍受统一冷却约束。
 // 单渠道单模型最多尝试前 evalKeyAttemptLimit 把密钥, 避免密钥极多的渠道在评估时逐把烧计费请求。
 func TestChannelKeyFailover(ctx context.Context, channelID int, modelName string, message string) (*ChannelTestResult, error) {
 	channel, err := op.ChannelGet(channelID)
@@ -246,7 +248,7 @@ func TestChannelKeyFailover(ctx context.Context, channelID int, modelName string
 		}
 		// 评估路径需要完整的长 HTML+SVG 产物, 沿用 testMaxTokens(100k) 上限。
 		// 面板单模型/逐密钥/分组诊断路径使用 testPanelMaxTokens(4k) 控制计费。
-		result, err := sendChannelTestRequest(ctx, effective, modelName, message, channelKeyLabel(index, key), testMaxTokens)
+		result, err := sendChannelTestRequest(ctx, effective, modelName, message, channelKeyLabel(index, key), testMaxTokens, testRequestOptions{source: channel, selectedKey: key})
 		if err == nil {
 			return result, nil
 		}
@@ -259,7 +261,7 @@ func TestChannelKeyFailover(ctx context.Context, channelID int, modelName string
 }
 
 // TestChannelKeys 对渠道配置的每一把密钥各发送一条测试消息, 按配置顺序返回逐 Key 结果,
-// 供管理端一键核验全部密钥有效性。诊断入口不写冷却记录, 每把密钥独立判定互不影响。
+// 供管理端一键核验全部密钥有效性。每把密钥独立判定，代理账号 429 共用计数。
 func TestChannelKeys(ctx context.Context, channelID int, modelName string, message string) ([]ChannelKeyTestResult, error) {
 	channel, err := op.ChannelGet(channelID)
 	if err != nil {
@@ -327,7 +329,7 @@ func testChannelKeyOnce(ctx context.Context, channel model.Channel, index int, k
 		// 诊断测试不与业务流量抢并发槽位: 清零副本上的 max_concurrent,
 		// 避免业务请求占满信号量时测试在等槽位中烧掉自己的超时。
 		effective.MaxConcurrent = 0
-		err = sendKeyTestRequest(ctx, effective, modelName, message, &result)
+		err = sendKeyTestRequest(ctx, effective, modelName, message, &result, testRequestOptions{source: channel, selectedKey: key})
 	} else {
 		recordTestSetupFailure(channel, modelName, modelName, message, result.Label, err)
 	}
@@ -346,12 +348,12 @@ func testChannelKeyOnce(ctx context.Context, channel model.Channel, index int, k
 
 // sendKeyTestRequest 发送单把密钥的测试请求并把回复摘要与耗时写入 result。
 // 与单模型测试共用协议选择、日志生命周期和请求头注入。
-func sendKeyTestRequest(ctx context.Context, effective model.Channel, modelName string, message string, result *ChannelKeyTestResult) error {
+func sendKeyTestRequest(ctx context.Context, effective model.Channel, modelName string, message string, result *ChannelKeyTestResult, opts ...testRequestOptions) error {
 	keyCtx, cancel := context.WithTimeout(ctx, keyTestRequestTimeout)
 	defer cancel()
 
 	startedAt := time.Now()
-	response, err := sendChannelTestRequest(keyCtx, effective, modelName, message, result.Label, testPanelMaxTokens)
+	response, err := sendChannelTestRequest(keyCtx, effective, modelName, message, result.Label, testPanelMaxTokens, opts...)
 	result.ElapsedMS = time.Since(startedAt).Milliseconds()
 	if err != nil {
 		return err
@@ -465,11 +467,17 @@ func newTestChatRequest(modelName string, message string) (*httpclient.Request, 
 	return newTestRequest(llm.APIFormatOpenAIChatCompletion, modelName, message, testPanelMaxTokens)
 }
 
+// testRequestOptions 携带诊断请求的原始渠道与所选密钥。
+type testRequestOptions struct {
+	source      model.Channel
+	selectedKey model.ChannelKey
+}
+
 // sendChannelTestRequest 发送单模型测试请求并聚合回复摘要、耗时与 token 用量。
 // maxTokens 由调用方按场景传入: 面板诊断用 testPanelMaxTokens, 模型评估用 testMaxTokens。
 // 客户端协议取渠道/模型的生效协议; keyLabel 标识所用密钥。
-func sendChannelTestRequest(ctx context.Context, channel model.Channel, modelName string, message string, keyLabel string, maxTokens int) (*ChannelTestResult, error) {
-	return sendTestRequest(ctx, channel, modelName, modelName, message, keyLabel, maxTokens)
+func sendChannelTestRequest(ctx context.Context, channel model.Channel, modelName string, message string, keyLabel string, maxTokens int, opts ...testRequestOptions) (*ChannelTestResult, error) {
+	return sendTestRequest(ctx, channel, modelName, modelName, message, keyLabel, maxTokens, opts...)
 }
 
 // testRequestTarget 与真实转发共用生效协议规则, 包括 OpenCode 的模型协议覆盖。
@@ -508,10 +516,36 @@ func recordTestSetupFailure(channel model.Channel, clientModel, modelName, messa
 
 // sendTestRequest 统一单模型、逐密钥、分组与评估探针的出站和可观察生命周期。
 // clientModel 仅用于日志展示(分组测试为分组名), modelName 是实际上游模型。
-func sendTestRequest(ctx context.Context, channel model.Channel, clientModel, modelName, message, keyLabel string, maxTokens int) (*ChannelTestResult, error) {
-	format, channelModel, target := testRequestTarget(channel, modelName, keyLabel)
+func sendTestRequest(ctx context.Context, channel model.Channel, clientModel, modelName, message, keyLabel string, maxTokens int, opts ...testRequestOptions) (*ChannelTestResult, error) {
 	testCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	proxyChannelID := 0
+	proxyKeyID := ""
+	proxyAccount := ""
+	if len(opts) > 0 {
+		source := opts[0].source
+		if !isWarpProxy(source) && proxyNeedsOpencodeAccount(source) {
+			proxyChannelID = source.ID
+			if source.Keyed {
+				proxyKeyID = opts[0].selectedKey.ID
+			}
+			candidate := pickOpencodeProxyAccountForKey(testCtx, source.ID, proxyKeyID, "")
+			if candidate == "" {
+				err := fmt.Errorf("免费渠道无可用代理账号")
+				recordTestSetupFailure(source, clientModel, modelName, message, keyLabel, err)
+				return nil, err
+			}
+			resolved, resolveErr := helper.ResolveProxyTemplate(*source.ChannelProxy, candidate)
+			if resolveErr != nil {
+				recordTestSetupFailure(source, clientModel, modelName, message, keyLabel, errProxyTemplateInvalid)
+				return nil, errProxyTemplateInvalid
+			}
+			addr := resolved.String()
+			channel.ChannelProxy = &addr
+			proxyAccount = candidate
+		}
+	}
+	format, channelModel, target := testRequestTarget(channel, modelName, keyLabel)
 	raw, err := newTestRequest(format, modelName, message, maxTokens)
 	if err != nil {
 		recordTestSetupFailure(channel, clientModel, modelName, message, keyLabel, err)
@@ -537,9 +571,9 @@ func sendTestRequest(ctx context.Context, channel model.Channel, clientModel, mo
 		var response *upstreamResponse
 		var sendErr error
 		if passthrough {
-			response, sendErr = sendPassthrough(testCtx, format, raw, channel, outbound, false, randomValue, opencodeSession)
+			response, sendErr = sendPassthrough(testCtx, format, raw, channel, outbound, false, randomValue, opencodeRequestIdentity{SessionID: opencodeSession})
 		} else {
-			response, sendErr = sendConverted(testCtx, format, raw, channel, outbound, false, randomValue, opencodeSession)
+			response, sendErr = sendConverted(testCtx, format, raw, channel, outbound, false, randomValue, opencodeRequestIdentity{SessionID: opencodeSession})
 		}
 		if sendErr == nil {
 			request.finishRound(AttemptSuccess, "", "")
@@ -558,6 +592,11 @@ func sendTestRequest(ctx context.Context, channel model.Channel, clientModel, mo
 		return response, sendErr
 	})
 	if err != nil {
+		if proxyAccount != "" {
+			if code, ok := UpstreamStatusCode(err); ok && code == http.StatusTooManyRequests {
+				markOpencodeProxyRateLimitedForKey(proxyChannelID, proxyKeyID, proxyAccount)
+			}
+		}
 		// HTTP 错误体供日志详情按需读取, 不把原文塞进状态流。
 		var failure *httpclient.Error
 		responseBody := ""
@@ -767,7 +806,7 @@ func testGroupMember(ctx context.Context, channelModelID int, groupName, message
 	defer cancel()
 
 	startedAt := time.Now()
-	resp, err := sendTestRequest(testCtx, effective, groupName, cm.Name, message, target.KeyLabel, testPanelMaxTokens)
+	resp, err := sendTestRequest(testCtx, effective, groupName, cm.Name, message, target.KeyLabel, testPanelMaxTokens, testRequestOptions{source: channel, selectedKey: key})
 	elapsed := time.Since(startedAt)
 	if err != nil {
 		return GroupTestResult{ChannelName: channel.Name, Model: cm.Name, Status: "fail", Error: err.Error(), LatencyMS: elapsed.Milliseconds(), RelayMode: relayMode}

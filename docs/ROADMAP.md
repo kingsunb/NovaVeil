@@ -1,6 +1,6 @@
 # NovaVeil 当前状态与下一阶段规划
 
-> 更新：2026-11-01（2026-11 文档同步轮校对状态句；原基线 `b38e340`，2026-09-22）。本轮核对源码和本地参考仓库，没有跑测试或 Compose。
+> 更新：2026-12-29（对照 c16072f 及之前的主分支校对状态句；原基线 `b38e340`，2026-09-22）。本轮核对源码，没有跑测试或 Compose。
 > 本文是跨模块优先级。OpenCode 三项的实施细节分别在专项计划里，这里不复制任务清单。
 > 2026-09-16 及更早的路线图条目已被本页取代。历史审计快照已从 docs/ 移除，仍开放的问题记录在各主模块文档的「已知边界」（[modules/](modules/)）。
 
@@ -22,7 +22,7 @@
 - Cookie 在 `cookie_secure`、直接 TLS，或入站 `X-Forwarded-Proto: https` 时带 Secure。管理 API 令牌桶有开关，默认关闭。
 - 评估队列有 panic 恢复、条件更新、running 租约和单实例互斥。路由骨架、滚动复位、导航预加载已在前端。
 - 渠道 `sort` 可以写成 0。完全透传不跳过分组路由、故障转移和 Key 轮询。
-- OpenCode 免费渠道（V1/V2 两条 lane）与官方渠道均为内置渠道。自定义渠道的 `opencode_compat` 被强制关掉。Chat、Responses、Anthropic 的转换在现有 relay，不需要第二套协议栈。
+- OpenCode 免费渠道均为内置渠道，只保留 V2 lane（Free V2 / 备用1 / 备用2）；V1 lane 与 v1 兼容已于 2026-12-28 移除，存量库启动时自动删除退役的 V1 内置渠道。官方渠道同为内置渠道。自定义渠道的 `opencode_compat` 被强制关掉。Chat、Responses、Anthropic 的转换在现有 relay，不需要第二套协议栈。
 
 参考 [gpt-load](https://github.com/tbphp/gpt-load) 和本地的 opencode2api 时：只借鉴行为，不复制源码，不引入第二套数据库、`auth.key` 或无库配置面。不移植订阅 OAuth、Responses WebSocket、CLI 指纹或双 Key 池。免费档的 Agent 形态请求改写（强制 stream + 注入核心工具、非流式折叠回 JSON）已按「只借鉴行为」落地，见 [OpenCode 免费档改写](../.agents/notes/implemented/bug-fix/2026-09-29-opencode-free-tier-agent-shape-rewrite.md)。
 
@@ -30,18 +30,18 @@
 
 ### 3.1 凭据
 
-库内渠道 Key、多 Key、自定义头、头模板、JWT 密钥、全局代理和渠道代理都是 `nv1:`。列表对渠道 Key 只出掩码，渠道代理出明文。数据库备份里的渠道 Key 与 API Key 是明文；代理和自定义头值仍是 `****`。`channel_proxy` 与 `BaseURL` 均不做目标地址范围限制，内网代理/内网上游都可直连。导入拒绝精确 `****`。
+库内渠道 Key、多 Key、自定义头、头模板、JWT 密钥、全局代理和渠道代理都是 `nv1:`。管理列表与单条查询对渠道 Key、多 Key、自定义头值与头模板头值只出掩码，自定义头与模板编辑提交 `****` 时保留线上原值，设置页与渠道表单经按需接口取明文；全局代理与渠道代理仍明文。数据库备份里的渠道 Key 与 API Key 是明文；代理和自定义头值仍是 `****`。`channel_proxy` 与 `BaseURL` 均不做目标地址范围限制，内网代理/内网上游都可直连。导入与渠道写路径均不把精确 `****` 当真实凭据落库。
 
 前端眼睛按钮不把密钥放进 `useQuery`。渠道保存和创建 API Key 的明文也不进 mutation state。渠道代理在列表与编辑页直接显示完整明文。
 
-- [x] 上述列已加密。数据库备份的渠道 Key 与 API Key 是明文。渠道文本导出包含全部渠道（含内置渠道和没有 Key 的渠道），写出明文渠道名、明文 BaseURL 和明文 Key。列表接口对渠道 Key 只出掩码，渠道代理出明文。
+- [x] 上述列已加密。数据库备份的渠道 Key 与 API Key 是明文。渠道文本导出包含全部渠道（含内置渠道和没有 Key 的渠道），写出明文渠道名、明文 BaseURL 和明文 Key。列表接口对渠道 Key、多 Key、自定义头值与头模板头值只出掩码，全局代理与渠道代理出明文。
 - [x] 保存和创建成功后清掉 mutation 里的明文，创建结果只留在组件状态。渠道代理明文经列表进入 React Query 缓存（管理员界面直接显示）。
-- [x] 数据库导入拒绝渠道 Key 和代理上的精确 `****`。文本导入已经拒绝。
+- [x] 数据库导入拒绝 Key、多 Key 与 API Key 的精确 `****` 并丢弃代理 / 自定义头掩码项；渠道创建 / 更新拒绝 Key、多 Key 与代理上的精确 `****`，文本导入已经拒绝。
 - [x] `channel_proxy` 与渠道 `BaseURL` 均不做出口地址范围限制。内网代理/内网上游都可写，说明在 `docs/SECURE_DEPLOYMENT.md`。
 
 ### 3.2 请求体并发内存
 
-单请求仍是压缩 16 MiB、解压 64 MiB。进程内总预算默认 128 MiB。超额返回 413，不进成员冷却。取消、解压失败、脱敏失败和 panic 都会归还额度；后两条把请求状态里的全文截到 64 KiB。
+单请求仍是压缩 16 MiB、解压 64 MiB。进程内总预算默认 128 MiB。超额返回 413，不进成员冷却。取消、解压失败、脱敏失败和 panic 都会归还额度；脱敏前失败、取消或拒绝会清空请求状态里的原文，脱敏后终态保留 64 KiB 预览。
 
 - [x] 读入和解压共用可取消的进程级预算，结束路径释放并截断。
 
@@ -70,7 +70,7 @@
 |---|---|
 | [按模型、按档的原生协议](modules/relay.md) | 已落地。`upstream_protocol` 为空则按渠道类型。出厂免费种子模型中六个是 `chat`，muse-spark 两个是 `responses`。官方 Go 渠道出厂无模型。思考档位仍按渠道类型注入。 |
 | [合法 ses_ 与 prompt_cache_key](modules/relay.md) | 已落地。官方 minted 的 `ses_` 原样保留，其余按调用方 scope 与进程盐派生。`prompt_cache_key` 只在 Chat/Responses 转换后回写。 |
-| [能力快照](OPENCODE_MODEL_CAPABILITY_PLAN.md) | 已实施。不单独打目录，不计价；落地差异见该文档第 0 节。 |
+| [能力快照](modules/relay.md) | 已实施。不单独打目录，不计价；同步写入 `context_window` / `max_output` / `reasoning` / `tool_call` / `input_modalities` / `max_reasoning_effort`，仅作展示，路由只认 `model_limits`。 |
 
 ## 6. 第四批：文档、界面和低优先级代码
 
@@ -85,17 +85,22 @@
 - [ ] Cookie 是否只在可信代理之后才承认 `X-Forwarded-Proto`，要改代码。当前任意该头都会把 Cookie 设得更严，不会放宽客户端 IP。未配置 `trusted_proxies` 时，反代后的登录限速桶会塌成代理地址。
 - [x] 半开恢复候选的提交后失败已归还探测占用与紧急兜底额度，回归测试 `TestPostCommitClientGoneReleasesProbeHold`；探测 goroutine panic 兜底与测试竞态修复已落地。
 
-**审计遗留·未来项**：
-
-- [ ] seal 轮换 / re-seal 工具。
-- [ ] `seal` 包单测（`db/migrate` 已有编号迁移单测）。
-- [ ] Chat SSE 解析器单测。
-- [ ] 请求体内存预算按实际 3 份拷贝修正口径。
-
 明确不做，除非另开一项并写明客户端：Gemini 入站、Rerank 互转、订阅 OAuth、Responses WebSocket、提示词软亲和、水平扩展、多实例部署 / 迁移互斥、models.dev 自动计价。gpt-load 里值得以后单独立项、但排在本页四批之后的，是凭据加模型的短冷却、API Key 协议白名单、`previous_response_id` 钉扎，以及上游没回成本时的手动单价。
 
 ## 7. 完成门槛
 
 - [x] 已落地项有对应 Agent Note。Cookie 只信可信代理仍未做，本页保持未勾；能力快照已实施。
-- [x] 2026-09-22 本地 `go build ./...` 与 `go test -count=1 ./...` 通过。`pnpm verify-notes` 通过（48 篇）。修完抽屉焦点空值、代理请求类型和创建密钥断言后，`pnpm typecheck` 通过，`pnpm lint` 仅余 `upstream-protocol.tsx` 的 react-refresh 警告，`pnpm exec vitest run` 为 51 个文件、533 个测试通过。未跑浏览器验收，也未执行 Compose。
+- [x] 2026-09-22 本地构建与测试、前端类型检查/lint/单测通过；具体文件与用例数随代码演进，以最近一次 CI 结果为准，不再在此维护易过期的统计数字。未跑浏览器验收，也未执行 Compose。
 - [ ] 部署、队列和流式改动有对应的失败路径测试，不只靠阅读。
+
+## 8. 审计遗留
+
+以下问题在 2026-11-01 全仓静态审计中列出，源码核对后仍开放；事实已写入对应模块文档的「已知边界」，此处只做跨模块索引。
+
+- [ ] 管理接口对全局代理（`proxy_url` / `proxy_pool`）与渠道代理仍明文返回；渠道自定义头与头模板头值已打码并提供按需明文接口（[server-auth.md](modules/server-auth.md)）。
+- [ ] 上游错误文本进入请求状态、管理台 SSE 与对话留档时不脱敏（[relay.md](modules/relay.md)）。
+- [ ] 渠道自定义头头名不做敏感名拦截（[storage-secrets.md](modules/storage-secrets.md)）。
+- [ ] 主密钥派生为单次无盐 SHA-256；debug 日志对非标准命名的凭据头不截断（[server-auth.md](modules/server-auth.md)）。
+- [ ] seal 轮换 / re-seal 工具与 `seal` 包单测（`db/migrate` 已有编号迁移单测）（[storage-secrets.md](modules/storage-secrets.md)）。
+- [ ] Chat SSE 解析器专项单测（[web-next.md](modules/web-next.md)）。
+- [ ] 请求体内存预算按实际 3 份拷贝修正口径（[relay.md](modules/relay.md)）。

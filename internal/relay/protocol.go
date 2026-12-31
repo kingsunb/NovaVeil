@@ -108,8 +108,8 @@ func multipartFormField(contentType string, body []byte, field string) string {
 // 无密钥渠道(PrimaryKey 为空)不构造任何认证: Auth 保持 nil 时 FinalizeAuthHeaders 直接跳过认证头写入,
 // 上游收到的是完全免认证的请求。
 // randomValue 为请求级一次性解析的随机头值, 透传给 applyChannelConfig 注入普通动态头。
-// opencodeSession 可选, 原样转给 applyChannelConfig; 未传时不覆盖 x-opencode-session。
-func buildPassthroughRequest(format llm.APIFormat, raw *httpclient.Request, channel model.Channel, randomValue string, opencodeSession ...string) (*httpclient.Request, error) {
+// identity 可选, 原样转给 applyChannelConfig。
+func buildPassthroughRequest(format llm.APIFormat, raw *httpclient.Request, channel model.Channel, randomValue string, identity ...opencodeRequestIdentity) (*httpclient.Request, error) {
 	// BaseURL 以 ## 结尾表示地址已完整, 不再追加版本号和协议路径。
 	base := strings.TrimSuffix(channel.BaseURL, "##")
 	rawURL := base != channel.BaseURL
@@ -154,7 +154,7 @@ func buildPassthroughRequest(format llm.APIFormat, raw *httpclient.Request, chan
 	if err != nil {
 		return nil, err
 	}
-	if err := applyChannelConfig(channel, request, randomValue, opencodeSession...); err != nil {
+	if err := applyChannelConfig(channel, request, randomValue, identity...); err != nil {
 		return nil, err
 	}
 	return request, nil

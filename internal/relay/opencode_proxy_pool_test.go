@@ -200,19 +200,21 @@ func TestReleaseOpencodeProxyAccountSession(t *testing.T) {
 	assert.Empty(t, pool.accounts["a"].sessions)
 }
 
-// 两个不同会话在 24 小时窗口内报 429 才冷却, 重复会话不计票, 过期票作废。
-func TestOcProxyRateLimitedQuorum(t *testing.T) {
-	now := time.Now()
-	pool := &ocProxyPool{accounts: map[string]*ocProxyAccount{}}
+// UTC 日内 429 次数决定冷却阶梯, 跨日从第一次重新累计。
+func TestOcProxyRateLimitCooldownEscalationResetsAtUTCMidnight(t *testing.T) {
+	state := &ocProxyAccount{account: "a"}
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	for count, want := range []time.Duration{ocProxy429FirstCooldown, ocProxy429SecondCooldown, ocProxy429ThirdCooldown, ocProxy429ThirdCooldown} {
+		got := recordOpencodeProxyRateLimit(state, now.Add(time.Duration(count)*time.Minute))
+		assert.Equal(t, want, got)
+		assert.Equal(t, count+1, state.rateLimitCount)
+		assert.False(t, ocProxyUsable(state, now.Add(time.Duration(count)*time.Minute)), "冷却期应对所有会话生效")
+	}
 
-	assert.False(t, pool.recordRateLimitedLocked("s1", now), "单会话不应冷却")
-	assert.False(t, pool.recordRateLimitedLocked("s1", now), "重复会话不计票")
-	assert.True(t, pool.recordRateLimitedLocked("s2", now), "两个不同会话应触发冷却")
-	assert.Empty(t, pool.rateLimited, "触发后计票应清零")
-
-	fresh := &ocProxyPool{accounts: map[string]*ocProxyAccount{}}
-	fresh.recordRateLimitedLocked("s1", now)
-	assert.False(t, fresh.recordRateLimitedLocked("s2", now.Add(ocProxy429VoteWindow+time.Minute)), "窗口过期后旧票不应累计")
+	nextDay := time.Date(2027, 1, 1, 0, 1, 0, 0, time.UTC)
+	assert.Equal(t, ocProxy429FirstCooldown, recordOpencodeProxyRateLimit(state, nextDay))
+	assert.Equal(t, "2027-01-01", state.rateLimitDay)
+	assert.Equal(t, 1, state.rateLimitCount)
 }
 
 func accountAt(name string, failures int, verified bool, success time.Time) *ocProxyAccount {

@@ -4,7 +4,41 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/kingsunb/NovaVeil/internal/model"
 )
+
+func TestConversationOmitsRequestBeforeMask(t *testing.T) {
+	setupFailoverTest(t)
+	stubFailureRing(t)
+	previous := captureConversation
+	var captured []model.ConversationRecord
+	captureConversation = func(record model.ConversationRecord) {
+		captured = append(captured, record)
+	}
+	t.Cleanup(func() { captureConversation = previous })
+
+	const raw = `{"messages":[{"role":"user","content":"secret-before-mask"}]}`
+	failed := newRequestState("conv-before-mask", raw, "", "", "")
+	failed.markFailed(errors.New("mask config invalid"), "", nil)
+	if len(captured) != 1 || captured[0].RawRequest != "" {
+		t.Fatalf("脱敏前失败不应留存请求体: %+v", captured)
+	}
+	if failed.body != "" {
+		t.Fatalf("脱敏前失败的状态不应保留原始请求体: %q", failed.body)
+	}
+
+	const masked = `{"messages":[{"role":"user","content":"{{REDACTED_API_KEY_aaaaaa}}"}]}`
+	finished := newRequestState("conv-after-mask", raw, "", "", "")
+	finished.applyMaskResult(masked, nil, false)
+	finished.markSucceeded("{}", nil)
+	if len(captured) != 2 || captured[1].RawRequest != masked {
+		t.Fatalf("脱敏后应留存占位符请求体: %+v", captured)
+	}
+	if strings.Contains(captured[1].RawRequest, "secret-before-mask") {
+		t.Fatalf("对话留存不应包含原始明文: %q", captured[1].RawRequest)
+	}
+}
 
 func TestMarkFailedKeepsRawErrorForAdmin(t *testing.T) {
 	setupFailoverTest(t)

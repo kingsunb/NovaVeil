@@ -2,9 +2,11 @@ package op
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/kingsunb/NovaVeil/internal/db"
@@ -71,7 +73,11 @@ func SettingList(ctx context.Context) ([]model.Setting, error) {
 			if renderErr != nil {
 				return nil, renderErr
 			}
-			value = rendered
+			masked, maskErr := maskHeaderTemplateSecrets(rendered)
+			if maskErr != nil {
+				return nil, maskErr
+			}
+			value = masked
 		}
 		settings = append(settings, model.Setting{
 			Key:   key,
@@ -103,6 +109,18 @@ func SettingGetString(key model.SettingKey) (string, error) {
 		return settingReadValue(key, value)
 	}
 	return "", errSettingNotFound
+}
+
+// 管理端展示值；头模板打码。
+func SettingGetStringMasked(key model.SettingKey) (string, error) {
+	value, err := SettingGetString(key)
+	if err != nil {
+		return "", err
+	}
+	if key != model.SettingKeyHeaderTemplates {
+		return value, nil
+	}
+	return maskHeaderTemplateSecrets(value)
 }
 
 // settingGetInternal 提供给进程内部使用 (例如 JWT 签名密钥读取), 不走
@@ -155,6 +173,13 @@ func SettingSetString(key model.SettingKey, value string) error {
 	if !ok {
 		return fmt.Errorf("设置项不存在")
 	}
+	if key == model.SettingKeyHeaderTemplates {
+		merged, err := restoreHeaderTemplateRedacted(value, valueCache)
+		if err != nil {
+			return err
+		}
+		value = merged
+	}
 	if valueCache == value {
 		return nil
 	}
@@ -195,6 +220,14 @@ func settingSetMany(updates ...model.Setting) error {
 			return fmt.Errorf("设置项重复: %s", update.Key)
 		}
 		seen[update.Key] = struct{}{}
+		if update.Key == model.SettingKeyHeaderTemplates {
+			existing, _ := settingCache.Get(update.Key)
+			merged, err := restoreHeaderTemplateRedacted(update.Value, existing)
+			if err != nil {
+				return err
+			}
+			update.Value = merged
+		}
 		cached, ok := settingCache.Get(update.Key)
 		if !ok {
 			return fmt.Errorf("设置项不存在")
@@ -233,6 +266,48 @@ func settingSetMany(updates ...model.Setting) error {
 		publishSetting(item.key, item.plain)
 	}
 	return nil
+}
+
+// 用线上明文回填模板打码值。
+func restoreHeaderTemplateRedacted(incoming, existing string) (string, error) {
+	if !strings.Contains(incoming, model.RedactedSecret) {
+		return incoming, nil
+	}
+	var next []model.HeaderTemplate
+	if err := json.Unmarshal([]byte(incoming), &next); err != nil {
+		return "", fmt.Errorf("请求头模板 JSON 非法: %w", err)
+	}
+	var current []model.HeaderTemplate
+	if existing != "" {
+		if err := json.Unmarshal([]byte(existing), &current); err != nil {
+			return "", fmt.Errorf("现有请求头模板 JSON 非法: %w", err)
+		}
+	}
+	old := make(map[string]map[string]string, len(current))
+	for _, template := range current {
+		values := make(map[string]string, len(template.Headers))
+		for _, header := range template.Headers {
+			values[strings.ToLower(header.HeaderKey)] = header.HeaderValue
+		}
+		old[template.Name] = values
+	}
+	for i := range next {
+		for j := range next[i].Headers {
+			if next[i].Headers[j].HeaderValue != model.RedactedSecret {
+				continue
+			}
+			value, ok := old[next[i].Name][strings.ToLower(next[i].Headers[j].HeaderKey)]
+			if !ok || value == "" {
+				return "", fmt.Errorf("请求头模板 %s 的 %s 已脱敏且无原值可恢复", next[i].Name, next[i].Headers[j].HeaderKey)
+			}
+			next[i].Headers[j].HeaderValue = value
+		}
+	}
+	out, err := json.Marshal(next)
+	if err != nil {
+		return "", fmt.Errorf("序列化请求头模板失败: %w", err)
+	}
+	return string(out), nil
 }
 
 func publishSetting(key model.SettingKey, value string) {

@@ -2,8 +2,8 @@
 
 > 目标：改善 `web-next` 页面切换时的空窗、布局跳变、滚动位置异常和高频重渲染问题。
 > 范围：仅规划前端体验与运行时性能改造，不改变业务接口和视觉品牌方向。
-> 现状依据：2026-09-16 对 `web-next/src` 的源码复核（原规划形成于 2026-09-15）。
-> 验证边界：本次未安装依赖、构建、运行测试或启动服务；P0 四项目前已落地、待验收，其余据此区分“代码已有”“仍待实施”，均不代表性能或交互验收通过。
+> 现状依据：2026-12-29 对照 `web-next/src` 复核（原规划形成于 2026-09-15）。
+> 验证边界：本次未安装依赖、构建、运行测试或启动服务；P0 四项已落地、待验收，其余据此区分“代码已有”“仍待实施”，均不代表性能或交互验收通过。
 
 ---
 
@@ -62,100 +62,14 @@
 
 ### 阶段一：切换稳定性基础（P0）
 
-目标是先消除最明显的“空窗、跳变、错位”。
+四项 P0 已全部落地，待浏览器验收；实现事实见 [modules/web-next.md](../modules/web-next.md)。
 
-#### 3.1 路由级稳定 pending 结构
+- 路由 pending 容器：`App.tsx` 的 `LazyPage` 按路由传入 `TableSkeleton` / `CardGridSkeleton` / `LogsSkeleton` / `SettingsSkeleton`，未登录分支用 `LoginSkeleton`；失败仍由 `ErrorBoundary` 接管。
+- 滚动复位：`AppShell.tsx` 监听 `pathname`，切换时把 `main.scrollTop` 即时复位到 0；按路由保存滚动位置不在本规划内。
+- chunk 预加载：页面 loader 收敛到 `lib/page-loaders.ts` 的 `createPageLoader`（缓存 Promise、失败清 pending），`Sidebar.tsx` 在导航项 `onMouseEnter` / `onFocus` 时预加载；移动端保留点击后的正常加载路径。
+- 匿名灰度桶：`flags.ts` 的 `getAnonymousBucket()` 用 `sessionStorage` 固定匿名 bucket，存储不可用时由模块内存兜底；粘性用户仍按 `userBucket(userId)` 哈希。`shouldUseNewWeb` 现为 `sticky-bucket ? (userId ? userBucket(userId) : getAnonymousBucket()) : userBucket(Math.random().toString())`，非粘性语义保留。命令面板已于 2026-11-07 的后续需求中移除，不再属于本规划范围。
 
-涉及：
-
-- `web-next/src/App.tsx`
-- `web-next/src/components/ui/skeleton.tsx`（如需复用或补充 skeleton）
-- 可选新增 `web-next/src/components/layout/RoutePending.tsx`
-
-方案：
-
-1. 保留现有 `ErrorBoundary` 和按页面动态 import 的代码分割策略。
-2. 复用 `skeleton.tsx` 中已有的分类骨架——`TableSkeleton`（列表页）、`CardGridSkeleton`（Groups）、`SettingsSkeleton`、`LogsSkeleton` 均已存在。**本项已接线完成**：`LazyPage` 现接受骨架类型参数（`fallback`），各路由传入与目标页面匹配的骨架。
-3. 修正 skeleton 与目标页面的对应关系：
-   - Dashboard：`PageSkeleton`（现状正确）。
-   - Channels / CustomModels / Keys / ModelEval / Mask 等列表页：`TableSkeleton`。
-   - Groups：`CardGridSkeleton`。
-   - Settings：`SettingsSkeleton`。
-   - Logs：`LogsSkeleton`。
-   - Login：未登录分支已改用 `LoginSkeleton`（`skeleton.tsx` 中的轻量居中卡片骨架），不再复用 `PageSkeleton`。
-4. 骨架只承担等待期间的占位，不新增大范围动画；继续遵守现有 reduced-motion 规则。
-5. 对已加载数据的页面，后续优先让 Query 保留旧数据并在后台 refetch，避免页面先清空再加载。
-
-验收：
-
-- 从任一页面切换到任一目标页面时，主区宽度、高度和内边距保持稳定。
-- 首次加载和网络较慢时，显示的 skeleton 与目标页面结构一致。
-- 失败时由 ErrorBoundary 显示错误状态，不会卡在 skeleton。
-
-#### 3.2 路由滚动复位
-
-涉及：
-
-- `web-next/src/components/layout/AppShell.tsx`
-- `react-router-dom` 的 `useLocation`
-
-方案：
-
-1. 给 `main` 增加 `ref`。
-2. 在 `pathname` 变化时将 `scrollTop` 复位到 0。
-3. 初始版本使用即时复位，避免页面切换时出现缓慢滚动造成误解。
-4. 如果后续发现列表页返回位置具有明显价值，再单独设计按 pathname 保存/恢复，不在本阶段混用两种行为。
-
-验收：
-
-- 从长列表底部切换到新页面，新页面从顶部开始。
-- 浏览器前进/后退行为没有被全局滚动逻辑破坏。
-- 移动端抽屉关闭和路由切换不出现 body 滚动锁残留。
-
-#### 3.3 高频路由 chunk 预加载
-
-涉及：
-
-- `web-next/src/App.tsx`
-- `web-next/src/components/layout/Sidebar.tsx`
-
-方案：
-
-1. 将高频页面的动态 import 提取为具名 loader，例如 `loadDashboardPage`、`loadGroupsPage`。
-2. `lazy(loader)` 继续作为实际渲染入口，保证现有错误边界和 Suspense 行为不变。
-3. 侧栏导航项在 `onMouseEnter` 和 `onFocus` 时调用对应 loader；移动端点击前无法依赖 hover，因此保留点击后的正常加载路径。
-4. 只预加载高频且体积可控的页面，不在首屏一次性加载全部页面。
-5. 预加载函数要具备幂等性；动态 import 自身会缓存 Promise，不另建复杂缓存层。
-
-验收：
-
-- 鼠标悬停或键盘聚焦导航项后，目标 chunk 开始请求。
-- 实际导航仍能正常工作，预加载失败时不阻断跳转。
-- 首屏网络请求数量没有明显增加到影响登录和首屏渲染。
-
-#### 3.4 固定匿名灰度 bucket
-
-涉及：
-
-- `web-next/src/lib/flags.ts`
-- `web-next/src/App.tsx`
-
-方案：
-
-1. 已登录用户优先使用稳定的用户标识参与灰度计算；需要明确保留 `sticky-bucket: false` 时的非粘性语义，不能把所有登录用户都无条件固定。
-2. 匿名用户在首次计算时生成随机 bucket，并保存到 `sessionStorage`；同一浏览器会话内保持一致。
-3. 当 `sticky-bucket` 为 true 但用户未登录时，使用该匿名 bucket；当 `sticky-bucket` 为 false 时，保持每次计算随机的现有语义，或由产品明确决定是否改为会话固定，不能静默改变灰度策略。
-4. 读取 `sessionStorage` 失败时使用模块级或组件级 ref 兜底，避免同一挂载周期内重新随机。
-5. 不在 URL 中暴露灰度实现细节，也不改变服务端 flags 的字段含义。
-6. 保持 flags 拉取失败时的既有默认行为。
-
-> 注意：当前 `shouldUseNewWeb` 的实现是 `sticky-bucket && userId ? userId : Math.random()`，因此 `sticky-bucket` 关闭时即使是已登录用户也会随机。实现前需要先确认产品是否要修复为稳定用户桶，避免将“匿名桶稳定化”和“sticky-bucket 语义变更”混成同一改动。
-
-验收：
-
-- flags 加载完成、认证状态刷新或无关状态更新不会导致新旧前端来回切换。
-- 清理会话存储后允许重新分桶，行为符合灰度预期。
-- 已登录用户的分桶结果不受匿名 bucket 影响。
+回归用例：`App.route-transition.test.tsx`。
 
 ---
 
@@ -276,29 +190,9 @@
 
 ---
 
-## 4. 建议的实施顺序与提交拆分
+## 4. 实施顺序与提交拆分
 
-每个主题独立提交，便于回滚和定位体验变化：
-
-1. `perf(frontend): stabilize route pending layout and scroll reset`
-   - 路由 pending 容器
-   - 分类型 skeleton
-   - 路由滚动复位
-2. `perf(frontend): preload frequently visited route chunks`
-   - 具名 dynamic import loader
-   - Sidebar 预加载
-3. `fix(frontend): persist anonymous rollout bucket`
-   - 匿名灰度 bucket 稳定化
-4. `perf(logs): isolate live stream updates`
-   - Logs 组件拆分
-   - SSE 批处理和 memo
-5. `perf(groups): reduce filtering and list rerenders`
-   - Groups 拆分、debounce、派生计算优化
-6. `perf(frontend): preserve cached query content during refetch`
-   - Query loading 状态统一
-7. 后续单独评估 Auth Context、Dashboard 和 blur 合成优化
-
-不得将 P2 的架构改动与 P0 的体验修复强行合并，避免难以判断收益来源。
+P1 / P2 仍按「一个主题一个提交」推进，便于回滚和定位体验变化；不得把 P2 的架构改动与 P1 的体验修复强行合并，避免难以判断收益来源。P0 已落地的提交见 git 历史。
 
 ---
 

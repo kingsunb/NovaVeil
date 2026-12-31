@@ -35,6 +35,10 @@ func init() {
 				Handle(getSetting),
 		).
 		AddRoute(
+			router.NewRoute("/header-templates/secret", http.MethodPost).
+				Handle(getHeaderTemplateSecret),
+		).
+		AddRoute(
 			router.NewRoute("/set", http.MethodPost).
 				Use(middleware.RequireJSON()).
 				Handle(setSetting),
@@ -88,6 +92,18 @@ func getSettingList(c *gin.Context) {
 	resp.Success(c, settings)
 }
 
+// 返回头模板明文。
+func getHeaderTemplateSecret(c *gin.Context) {
+	resp.NoStore(c)
+	log.Warnf("header template reveal ip=%s", c.ClientIP())
+	value, err := op.SettingGetString(model.SettingKeyHeaderTemplates)
+	if err != nil {
+		resp.Error(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	resp.Success(c, gin.H{"value": value})
+}
+
 type tokenDensityDeleteRequest struct {
 	ChannelID int    `json:"channel_id" binding:"required"`
 	Model     string `json:"model" binding:"required"`
@@ -136,7 +152,7 @@ func getSetting(c *gin.Context) {
 		resp.Error(c, http.StatusBadRequest, "缺少 key 参数")
 		return
 	}
-	value, err := op.SettingGetString(model.SettingKey(key))
+	value, err := op.SettingGetStringMasked(model.SettingKey(key))
 	if err != nil {
 		resp.Error(c, http.StatusNotFound, err.Error())
 		return

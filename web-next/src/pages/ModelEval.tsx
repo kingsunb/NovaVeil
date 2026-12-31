@@ -109,6 +109,7 @@ export default function ModelEvalPage() {
   const statsQuery = useQuery({
     queryKey: ["model-eval", "stats"],
     queryFn: ({ signal }) => api.listEvalStats(signal),
+    enabled: view === "current",
     staleTime: 0,
     refetchInterval: 5000,
   });

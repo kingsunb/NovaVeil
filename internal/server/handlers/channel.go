@@ -109,7 +109,7 @@ func channelKeyMasked(secret string) string {
 	return "****" + string(runes[len(runes)-4:])
 }
 
-// channelAdminSummary 返回可编辑的管理快照：Key 只给掩码，渠道代理保留明文。
+// channelAdminSummary 返回可编辑的管理快照：Key 与自定义头值只给掩码，渠道代理保留明文。
 // Key ID/Account/Remark 保留，前端提交 id+空 key 表示保留原 secret。
 func channelAdminSummary(channel model.Channel) model.Channel {
 	summary := channel
@@ -121,6 +121,15 @@ func channelAdminSummary(channel model.Channel) model.Channel {
 			key.KeyMasked = channelKeyMasked(key.Key)
 			key.Key = ""
 			summary.Keys[i] = key
+		}
+	}
+	if len(channel.CustomHeader) > 0 {
+		summary.CustomHeader = make([]model.CustomHeader, len(channel.CustomHeader))
+		for i, header := range channel.CustomHeader {
+			if header.HeaderValue != "" {
+				header.HeaderValue = model.RedactedSecret
+			}
+			summary.CustomHeader[i] = header
 		}
 	}
 	return summary
@@ -197,10 +206,6 @@ func deleteChannel(c *gin.Context) {
 }
 
 func fetchModel(c *gin.Context) {
-	// 兼容两种客户端形态:
-	//  1. 仅传渠道 ID(新控制台): 全部连接配置以 DB 缓存为准, 避免前端伪造 base_url/type。
-	//  2. 传完整渠道表单(含未保存的新渠道): 直接用提交的表单值拉取; 编辑已有渠道
-	//     而未重填密钥时, 回退已存渠道的凭据, 避免"不改密钥就必须先点眼睛拿明文"的死锁。
 	var request model.Channel
 	if err := c.ShouldBindJSON(&request); err != nil {
 		resp.Error(c, http.StatusBadRequest, resp.ErrInvalidJSON)
@@ -232,16 +237,10 @@ func fetchModel(c *gin.Context) {
 		resp.Error(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	request.Key = request.PrimaryKey() // 前端只提交 keys 数组时回退取第一把, 兼容旧客户端直接传 key 字段。
-	if request.Key == "" && request.ID != 0 {
-		// 编辑已有渠道时管理端默认不回传密钥明文, 允许仅带渠道 ID 拉取模型:
-		// 回退使用已存渠道的凭据, 避免"不改密钥就必须先点眼睛拿明文"的死锁。
-		stored, err := op.ChannelGetCore(request.ID)
-		if err != nil {
-			resp.Error(c, http.StatusBadRequest, err.Error())
-			return
-		}
-		request.Key = stored.PrimaryKey()
+	request, err := op.ResolveChannelFetchCredentials(request)
+	if err != nil {
+		resp.Error(c, http.StatusBadRequest, err.Error())
+		return
 	}
 	models, err := helper.FetchModels(c.Request.Context(), request)
 	if err != nil {

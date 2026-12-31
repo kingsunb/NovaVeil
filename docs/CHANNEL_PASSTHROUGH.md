@@ -27,9 +27,7 @@
 
 ## 透传跳过 / 保留的内容
 
-**跳过**：请求体协议转换（`ConvertOpenAIRequest` 等）、字段过滤（`RemoveDisabledFields`）、参数覆盖（`ApplyParamOverride`）、推理强度转换（`ReasoningEffort`）、系统提示词注入、响应解析与校验。
-
-**保留**：渠道选择 + 故障转移、Model mapping（模型名替换）、Header 透传（独立机制）、多 Key 轮询（Key 选择在 `sendPassthrough` 之前完成）、用量分桶记录（依赖响应 usage，见边界情况 1）。
+**跳过**：请求体协议转换（`ConvertOpenAIRequest` 等）、响应解析与校验（`TransformResponse` / `validateResponse` / `validateRoundUsage` / `validateRoundAnswer`）。**保留**：渠道选择 + 故障转移、Model mapping（模型名替换）、Header 透传（独立机制）、多 Key 轮询（Key 选择在 `sendPassthrough` 之前完成）、用量分桶记录（依赖响应 usage，见边界情况 1），以及 `applyChannelConfig` 中的自定义头与 `ParamOverride`（见下文）。OpenCode 免费档的请求整形与工具别名还原在透传下仍执行。
 
 ## Header 透传（独立机制）
 

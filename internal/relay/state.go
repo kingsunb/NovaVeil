@@ -121,7 +121,8 @@ type RequestState struct {
 	Class                ErrClass        `json:"class,omitempty"`    // 终态错误分类, 请求结束后写入。
 	Attempts             []AttemptRecord `json:"attempts,omitempty"` // 每轮尝试轨迹, 按轮次递增追加。
 
-	body              string             // 客户端原始请求体, 体积大故不进状态流, 由独立接口按需拉取。
+	body              string             // 仅脱敏后对外提供, 不进状态流。
+	bodyReadable      bool               // 请求体可对外提供（脱敏后或探针自建）。
 	responseBody      string             // 聚合后的完整最终响应体, 同样按需拉取。
 	cancel            context.CancelFunc // 中止最新一轮上游请求, 仅在该轮等待响应期间非空。
 	stopRequested     bool               // 管理端请求整体终止标记: 置位后转发循环在最近的安全点退出, 不再发起任何新尝试。
@@ -191,6 +192,9 @@ const retryJitterRatio = 0.2  // 重试等待的正向抖动比例。
 // errAdminStopped 管理端对单个请求发起整体终止时的终态原因。
 var errAdminStopped = errors.New("管理端已停止请求")
 
+// 测试可替换对话留存入口。
+var captureConversation = op.CaptureConversation
+
 // maxBodyPreview 已结束请求常驻内存的请求体/响应体预览上限(字节)。
 // 完整报文仅在请求进行期间存在, 终态定稿后即截断, 避免大上下文负载下数百 MB 的长期驻留。
 const maxBodyPreview = 64 * 1024
@@ -239,6 +243,7 @@ func newRequestState(model, body, clientIP, apiKeyRaw, keyName string) *RequestS
 func (r *RequestState) applyMaskResult(masked string, matches []MaskMatch, truncated bool) {
 	mu.Lock()
 	r.body = masked
+	r.bodyReadable = true
 	r.MaskMatches = matches
 	r.MaskMatchesTruncated = truncated
 	publishRequestLocked(r)
@@ -645,11 +650,12 @@ func (r *RequestState) markSucceeded(responseBody string, usage *llm.Usage) {
 	r.Sending = false
 	r.cancel = nil
 	body := r.body
+	bodyReadable := r.bodyReadable
 	status := r.Status
 	class := r.Class
 	errText := r.Error
 	mu.Unlock()
-	r.finish(body, responseBody, status, class, errText, usage)
+	r.finish(body, responseBody, status, class, errText, bodyReadable, usage)
 }
 
 // abandonUnfinishedRequest 在 panic 等绕过正常 return 的路径上定稿请求。
@@ -679,11 +685,12 @@ func (r *RequestState) markFailed(err error, responseBody string, usage *llm.Usa
 	r.Sending = false
 	r.cancel = nil
 	body := r.body
+	bodyReadable := r.bodyReadable
 	status := r.Status
 	class := r.Class
 	errText := r.Error
 	mu.Unlock()
-	r.finish(body, responseBody, status, class, errText, usage)
+	r.finish(body, responseBody, status, class, errText, bodyReadable, usage)
 }
 
 // markCanceled 以取消终态定稿请求, 用于客户端提前断开或主动取消。
@@ -696,11 +703,12 @@ func (r *RequestState) markCanceled(err error, responseBody string, usage *llm.U
 	r.Sending = false
 	r.cancel = nil
 	body := r.body
+	bodyReadable := r.bodyReadable
 	status := r.Status
 	class := r.Class
 	errText := r.Error
 	mu.Unlock()
-	r.finish(body, responseBody, status, class, errText, usage)
+	r.finish(body, responseBody, status, class, errText, bodyReadable, usage)
 }
 
 // finish 完成终态定稿的收尾工作, 分两个阶段执行:
@@ -709,15 +717,19 @@ func (r *RequestState) markCanceled(err error, responseBody string, usage *llm.U
 // 登记轮次/状态发布/人工中止全部卡在全局锁上。字符串不可变, 锁外读取锁内快照的引用安全。
 // 阶段二(锁内): 回写展示字段, 截断常驻报文为预览, 发布终态并裁剪历史。
 // 期间终态已在阶段一之前置位, StopRequest/stopAllRunningRequests 按状态跳过本请求,
-// 阶段间窗口内面板可经由 RequestBody/ResponseBody 拉取完整报文。
+// 阶段间窗口内面板可经由 RequestBody/ResponseBody 拉取可读的完整报文。
 // 与零输出重试(errZeroOutput)的整轮无效判定互不干扰: 那是轮次级判定, 这里是请求级定稿。
-func (r *RequestState) finish(body, responseBody string, status Status, class ErrClass, errText string, usage *llm.Usage) {
+func (r *RequestState) finish(body, responseBody string, status Status, class ErrClass, errText string, bodyReadable bool, usage *llm.Usage) {
 	density := requestTokenDensitySnapshot(r.TargetChannelID, r.TargetBaseURL, r.TargetModel)
 	usage, estimated := sanitizeUsage(usage, body, density)
 	if status == StatusSuccess && !estimated && !r.AccountProbe && usage != nil && usage.PromptTokens > 0 {
 		observeTokenDensity(r.tokenDensity, usage.PromptTokens, body)
 	}
 	// 对话留存: 截断前零拷贝移交完整报文引用(字符串不可变), 编码与落盘全部异步。
+	conversationBody := ""
+	if bodyReadable {
+		conversationBody = body
+	}
 	record := model.ConversationRecord{
 		RequestID:    r.ID,
 		CreatedAt:    time.Now(),
@@ -732,7 +744,7 @@ func (r *RequestState) finish(body, responseBody string, status Status, class Er
 		Outcome:      conversationOutcome(status),
 		ErrClass:     string(class),
 		ErrBrief:     truncateErrBrief(errText),
-		RawRequest:   body,
+		RawRequest:   conversationBody,
 		Response:     responseBody,
 	}
 	if usage != nil {
@@ -741,7 +753,7 @@ func (r *RequestState) finish(body, responseBody string, status Status, class Er
 			CompletionTokens: int(usage.CompletionTokens),
 		}
 	}
-	op.CaptureConversation(record)
+	captureConversation(record)
 
 	// 用量分桶落库: sanitize 修正后的用量 UPSERT 累加到 (小时 × 目标模型) 桶,
 	// 仅计入上游真实上报的用量; 估算值(UsageEstimated)只用于日志展示, 不进分桶,
@@ -774,7 +786,11 @@ func (r *RequestState) finish(body, responseBody string, status Status, class Er
 	if usage != nil {
 		r.Usage = *usage
 	}
-	r.body = truncatePreview(body)
+	if bodyReadable {
+		r.body = truncatePreview(body)
+	} else {
+		r.body = ""
+	}
 	r.responseBody = truncatePreview(responseBody)
 	r.Duration = time.Since(r.StartedAt)
 	if status == StatusFailed {
@@ -1153,12 +1169,12 @@ func CloseRequestStream(stream chan RequestState) {
 	}
 }
 
-// RequestBody 返回指定请求保存的原始请求体, 记录不存在时返回空串。
+// 仅当请求体可读（脱敏完成或探针自建）时返回。
 func RequestBody(id uint64) string {
 	mu.Lock()
 	defer mu.Unlock()
 
-	if request := requests[id]; request != nil {
+	if request := requests[id]; request != nil && request.bodyReadable {
 		return request.body
 	}
 	return ""

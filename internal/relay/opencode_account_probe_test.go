@@ -94,6 +94,51 @@ func TestProbeOpencodeAccountsClassifiesAndSeedsPool(t *testing.T) {
 	}
 }
 
+// 体检单次 429 只计一次
+func TestProbeOpencodeAccount429CountsOnce(t *testing.T) {
+	ocProbePinQuestion(t)
+	setupFailoverTest(t)
+	probe := newOpencodeProxyProbe(t, func(string) (int, []byte) {
+		return http.StatusTooManyRequests, []byte(`{"error":{"message":"rate limited"}}`)
+	})
+	channel := createOpencodeProxyTestChannel(t, probe.template)
+	t.Cleanup(func() { ocProxyPools.Delete(channel.ID) })
+
+	report, err := ProbeOpencodeAccounts(context.Background(), channel.ID, "", []string{"user_limited"}, 0, 1, 0, "")
+	if err != nil {
+		t.Fatalf("批量体检失败: %v", err)
+	}
+	if len(report.Results) != 1 || report.Results[0].Status != http.StatusTooManyRequests || report.Results[0].Outcome != ocProbeOutcomeRejected {
+		t.Fatalf("体检结论应为 rejected/429: %+v", report.Results)
+	}
+	state, ok := opencodeProxyPoolSnapshot(t, channel.ID)["user_limited"]
+	if !ok {
+		t.Fatal("被限速账号应留在池内")
+	}
+	if state.rateLimitCount != 1 {
+		t.Fatalf("单次体检 429 应只计一次, 实际 %d", state.rateLimitCount)
+	}
+	assertOpencodeProxyCooldownDuration(t, state.cooldownUntil, ocProxy429FirstCooldown)
+	var persisted model.OpencodeProxyAccount
+	waitFor(t, 2*time.Second, func() bool {
+		rows, loadErr := op.LoadOpencodeProxyAccounts(channel.ID)
+		if loadErr != nil {
+			return false
+		}
+		for _, row := range rows {
+			if row.Account == "user_limited" {
+				persisted = row
+				return !row.CooldownUntil.IsZero()
+			}
+		}
+		return false
+	})
+	if persisted.RateLimitCount != 1 {
+		t.Fatalf("落库 429 计数应为 1, 实际 %d", persisted.RateLimitCount)
+	}
+	assertOpencodeProxyCooldownDuration(t, persisted.CooldownUntil, ocProxy429FirstCooldown)
+}
+
 // TestProbeOpencodeAccountsGenerateAndValidate 验证随机生成模式与入参校验。
 func TestProbeOpencodeAccountsGenerateAndValidate(t *testing.T) {
 	ocProbePinQuestion(t)
@@ -635,7 +680,7 @@ func TestProbeOpencodeAccountsRecordsProbeSuccessCounter(t *testing.T) {
 }
 
 // TestOpencodeLedgerHistoricFilterAndSplitCounters 验证「历史可用」筛选口径
-// (累计成功过且不受伪造最近成功时间干扰)、默认排序与成功清冷却。
+// (累计成功过且不受伪造最近成功时间干扰)、默认排序与成功保留未到期冷却。
 func TestOpencodeLedgerHistoricFilterAndSplitCounters(t *testing.T) {
 	setupFailoverTest(t)
 	probe := newOpencodeProxyProbe(t, func(string) (int, []byte) {
@@ -719,7 +764,7 @@ func TestOpencodeLedgerHistoricFilterAndSplitCounters(t *testing.T) {
 		t.Fatalf("默认排序异常: %v", order)
 	}
 
-	// 成功落库清除冷却: 冷却中的好号再次成功后, 库内冷却归零、状态回到可用。
+	// 成功保留未到期冷却与不可用态。
 	if err := op.SaveOpencodeProxySuccess(channel.ID, "good_then_cool", now); err != nil {
 		t.Fatalf("写成功记录失败: %v", err)
 	}
@@ -731,8 +776,8 @@ func TestOpencodeLedgerHistoricFilterAndSplitCounters(t *testing.T) {
 		if row.Account != "good_then_cool" {
 			continue
 		}
-		if !row.CooldownUntil.IsZero() {
-			t.Fatalf("成功后应清除库内冷却: %+v", row)
+		if !row.CooldownUntil.After(now) {
+			t.Fatalf("成功后不应清除未到期冷却: %+v", row)
 		}
 		if row.RealSuccessCount != 2 || row.SuccessCount != 3 {
 			t.Fatalf("成功计数异常: %+v", row)
@@ -743,8 +788,8 @@ func TestOpencodeLedgerHistoricFilterAndSplitCounters(t *testing.T) {
 		t.Fatalf("读台账失败: %v", err)
 	}
 	for _, row := range after.Items {
-		if row.Account == "good_then_cool" && row.State != "usable" {
-			t.Fatalf("清冷却后应为可用: %+v", row)
+		if row.Account == "good_then_cool" && row.State != "unusable" {
+			t.Fatalf("冷却保留期间应仍不可用: %+v", row)
 		}
 	}
 }

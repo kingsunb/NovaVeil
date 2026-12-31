@@ -2,6 +2,9 @@ package model
 
 import "time"
 
+// RedactedSecret 是导出、管理列表与写路径共用的精确脱敏哨兵。
+const RedactedSecret = "****"
+
 // DBDumpSensitiveNote 写入导出文件头部的敏感信息提示:
 // 渠道 Key 与 API Key 是明文，导入后可直接还原调用。代理地址、自定义头值和请求头模板值仍是 "****"。
 // auth_jwt_secret、proxy_url、proxy_pool 整行不出现。用户表(含 bcrypt 密码哈希)本来就不参与导出。

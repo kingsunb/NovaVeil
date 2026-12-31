@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"math/big"
 	"regexp"
 	"strconv"
@@ -17,6 +18,15 @@ import (
 	"sync/atomic"
 	"time"
 )
+
+// GenerateProjectID 生成符合 OpenCode 项目头格式的随机 40 位小写十六进制 ID。
+func GenerateProjectID() (string, error) {
+	var value [20]byte
+	if _, err := rand.Read(value[:]); err != nil {
+		return "", fmt.Errorf("生成 OpenCode project ID: %w", err)
+	}
+	return hex.EncodeToString(value[:]), nil
+}
 
 // opencodeIDCharset opencode ID 随机后缀使用的字符集: [0-9A-Za-z], 共 62 个字符。
 // 与 opencode 二进制中的字符表完全一致。

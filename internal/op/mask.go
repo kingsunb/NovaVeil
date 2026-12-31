@@ -39,17 +39,15 @@ func MaskConfigGet() (model.MaskConfig, error) {
 		}
 		return model.DefaultMaskConfig(), err
 	}
-	return decodeMaskConfig(raw), nil
+	return decodeMaskConfig(raw)
 }
 
-func decodeMaskConfig(raw string) model.MaskConfig {
-	var cfg model.MaskConfig
-	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
-		// 坏 JSON 回退全关且不视为错误: 默认本就是关闭, 不应把整条 /v1 打挂。
-		log.Warnf("mask config JSON invalid, treating as disabled: %v", err)
-		return model.DefaultMaskConfig()
+func decodeMaskConfig(raw string) (model.MaskConfig, error) {
+	cfg, err := model.ParseMaskConfig(raw)
+	if err != nil {
+		return model.MaskConfig{}, fmt.Errorf("%w: %w", ErrMaskConfigInvalid, err)
 	}
-	return cfg
+	return cfg, nil
 }
 
 func maskRevision(raw string) string {
@@ -66,7 +64,15 @@ func MaskConfigRead(ctx context.Context) (MaskConfigSnapshot, error) {
 	if err != nil {
 		return MaskConfigSnapshot{}, fmt.Errorf("读取脱敏配置失败: %w", err)
 	}
-	return MaskConfigSnapshot{MaskConfig: decodeMaskConfig(row.Value), Revision: maskRevision(row.Value)}, nil
+	cfg, err := decodeMaskConfig(row.Value)
+	if err != nil {
+		log.Warnf("mask config invalid, admin read returns disabled default: %v", err)
+		return MaskConfigSnapshot{
+			MaskConfig: model.DefaultMaskConfig(),
+			Revision:   maskRevision(row.Value),
+		}, nil
+	}
+	return MaskConfigSnapshot{MaskConfig: cfg, Revision: maskRevision(row.Value)}, nil
 }
 
 // 仅在版本匹配时保存整份配置。

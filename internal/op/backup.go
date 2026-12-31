@@ -143,15 +143,15 @@ func dropRedactedNonKeyCredentials(ch *model.Channel) {
 	ch.CustomHeader = kept
 }
 
-// omitUnrestorableSettings 去掉整份都是打码头值的请求头模板。
-// 现行导出会把模板头值写成 "****"。按 key upsert 会覆盖线上仍在使用的模板。
+// 跳过含打码头值的模板。
+// 混合模板整份跳过。
 func omitUnrestorableSettings(rows []model.Setting) []model.Setting {
 	if len(rows) == 0 {
 		return rows
 	}
 	kept := make([]model.Setting, 0, len(rows))
 	for _, row := range rows {
-		if row.Key == model.SettingKeyHeaderTemplates && headerTemplateFullyRedacted(row.Value) {
+		if row.Key == model.SettingKeyHeaderTemplates && headerTemplateHasRedactedValue(row.Value) {
 			continue
 		}
 		kept = append(kept, row)
@@ -159,7 +159,8 @@ func omitUnrestorableSettings(rows []model.Setting) []model.Setting {
 	return kept
 }
 
-func headerTemplateFullyRedacted(raw string) bool {
+// 模板是否含打码头值。
+func headerTemplateHasRedactedValue(raw string) bool {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return false
@@ -168,19 +169,17 @@ func headerTemplateFullyRedacted(raw string) bool {
 	if err := json.Unmarshal([]byte(raw), &templates); err != nil {
 		return false
 	}
-	sawValue := false
 	for _, template := range templates {
 		for _, header := range template.Headers {
 			if header.HeaderValue == "" {
 				continue
 			}
-			sawValue = true
-			if header.HeaderValue != redactedSecret {
-				return false
+			if header.HeaderValue == redactedSecret {
+				return true
 			}
 		}
 	}
-	return sawValue
+	return false
 }
 
 // redactNonKeyCredentialsForExport 备份里仍打码的是代理地址和自定义头值，不是 Key。

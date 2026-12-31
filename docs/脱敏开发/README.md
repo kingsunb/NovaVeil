@@ -1,20 +1,17 @@
 # NovaVeil 请求脱敏与还原功能
 
-> **状态：核心链路与日志命中明细已实现，审计增强待实施**（2026-09-17 源码核对，对应需求 REQ-015）。核心代码位于 `internal/relay/mask/`，已接入 `internal/relay/handler.go` 与 `internal/relay/mask_integration.go`；配置管理、预览页与日志命中明细均已接通，命中明细下发命中原文片段并带条数/字节上限与截断标记。出厂默认全关，详见第八节。
-> 本次以当前工作区为准：包含已提交的 MAC/USCC 规则及测试源码，保留既有改动；未安装环境、构建、运行测试或启动服务。下文“已有实现”不等于测试通过或运行验收完成。旧设计中的行号以实际代码为准。
-> 参考项目：[Data Maskit（数据面具）](https://github.com/xiaYuTian11/maskit)（Python + mitmproxy 实现）。
-> 本文件为总纲，详细设计见同目录其余文档。
+> 状态：核心链路、日志命中明细与规则扩展均已实现（对应需求 REQ-015 / REQ-023）。核心代码位于 `internal/relay/mask/`，接入点在 `internal/relay/handler.go` 与 `internal/relay/mask_integration.go`；配置管理、预览页与日志命中明细均已接通。出厂默认全关，详见 [默认关闭保证](#默认关闭保证硬约束)。
+> 当前运行事实以 [modules/mask.md](../modules/mask.md) 为准；本目录是设计与实现细节的深入阅读。参考项目：[Data Maskit（数据面具）](https://github.com/xiaYuTian11/maskit)（Python + mitmproxy 实现）。
 
 ## 文档索引
 
 | 文档 | 内容 |
 |---|---|
-| `README.md` | 本文件——总纲、实现边界、后续顺序与验收清单 |
-| `01-架构与插入点.md` | NovaVeil 请求/响应链路分析与脱敏/还原精确插入点 |
-| `02-规则引擎设计.md` | Go 版脱敏规则引擎、占位符规范、多轮会话一致性设计 |
-| `03-流式还原设计.md` | SSE 跨 chunk 增量还原（最难模块）的缓冲拼接方案 |
-| `04-配置与前端.md` | 规则开关、自定义敏感词、前端管理页与审计可视化 |
-| `07-日志详情命中明细.md` | 日志详情命中明细设计：下发规则标签/命中原文片段/占位符，带条数/字节上限与截断标记（已实施） |
+| `01-架构与插入点.md` | NovaVeil 请求/响应链路与脱敏/还原精确插入点 |
+| `02-规则引擎设计.md` | Go 版脱敏规则引擎、占位符规范、内置 12 类 + 扩展 15 条规则、多轮会话一致性 |
+| `03-流式还原设计.md` | SSE 跨 chunk 增量还原的缓冲拼接方案 |
+| `04-配置与前端.md` | 规则开关、自定义敏感词、管理 API 契约与前端管理页 |
+| `07-日志详情命中明细.md` | 日志详情命中明细：下发规则标签/命中原文片段/占位符，带条数/字节上限与截断标记 |
 
 > maskit 源码借鉴与思路参考（原 `05-借鉴思路总结.md` / `06-关键源码参考.md`）已从 docs/ 移除，历史参考见 git 历史。
 
@@ -22,144 +19,65 @@
 
 ## 一、背景与目标
 
-### 1.1 问题
-使用 Cursor、Claude Code、Codex 等 AI 编程助手时，代码中的高危敏感信息（API Key、数据库连接串、内网 IP、手机号/身份证等）会随请求发往外部模型服务商。
+使用 Cursor、Claude Code、Codex 等 AI 编程助手时，代码中的高危敏感信息（API Key、数据库连接串、私钥、手机号/身份证等）会随请求发往外部模型服务商。NovaVeil 本身就是 LLM API 网关，客户端的 `base_url` 已指向它，天然处于请求必经之路：无需 mitmproxy 中间人代理、无需安装自签名 CA、无需多端口反代，且已有会话（`X-Session-Id`）与日志基建可复用。目标是**请求出网前在本地自动打码成结构化占位符，模型回答时流式无感还原成原文**。选型因果见 [网关层脱敏决定](../../.agents/notes/implemented/feature/2026-09-10-gateway-native-request-masking.md)。
 
-### 1.2 目标
-在 NovaVeil 网关层实现：**请求出网前在本地自动打码成结构化占位符，模型回答时流式无感还原成原文**，开发体验完全不受影响。
-
-### 1.3 为什么在 NovaVeil 做而不是另起 maskit
-
-> 注：本节为历史因果/选型理由（已过实施期），量化工作量的取舍见 agent note；当前事实见其余章节。
-
-NovaVeil 本身就是 LLM API 网关，客户端的 `base_url` 已经指向它，**天然处于请求必经之路**：
-- **无需 mitmproxy 中间人代理**——maskit 的核心复杂度之一
-- **无需向操作系统安装自签名 CA 根证书**
-- **无需多端口反代与 Passthrough 兜底**——NovaVeil 已有故障转移机制
-- **Go 性能更高**——脱敏在每请求热路径，Go 正则比 Python 快
-- **已有会话（`X-Session-Id`）、审计、日志 redact 基建**可直接复用
-
----
-
-## 二、参考 maskit 的能力对照
-
-> 注：本节为历史对照快照，「工作量」列为当时估算，量化工作量已失效；当前事实见其余章节，因果见 agent note。
-
-| maskit 能力 | maskit 源位置 | NovaVeil 移植方式 | 工作量 |
-|---|---|---|---|
-| 规则库（原参考 19 类） | `engine/transparent.py:52` RULES | 当前工作区收敛为 12 类，含新增 MAC/USCC；准确清单见 [02](02-规则引擎设计.md) | 已有源码 |
-| 占位符 `{{REDACTED_<类型>_<6位辅音>}}` | `transparent.py` 原始生成逻辑 | 新格式保留完整类型名并兼容旧格式 | 小 |
-| 请求体脱敏 | mitmproxy addon `request` 钩子 | `handler.go:88` 拿到请求体后、`sendPassthrough` 前插入 | 小 |
-| 非流式响应还原 | mitmproxy `response` 钩子 | `handler.go:552` `c.Writer.Write` 前还原 | 小 |
-| **流式 SSE 跨 chunk 还原** | `transparent.py` 缓冲拼接 | `handler.go:713/792` 写每个 event 前增量还原 | **大（最难）** |
-| 多轮会话占位符复用 | 滑动窗口映射 | 挂到 NovaVeil 已有的 `X-Session-Id` 会话 | 中 |
-| Fail-Closed 熔断 | 异常→503 不放明文 | 契合 NovaVeil 现有 `rejectRequest` 错误路径 | 小 |
-| 凭据只存哈希 | `event_store.py` 摘要 | NovaVeil 已有 `op/error_log.go:350` 日志 redact，强化即可 | 小 |
-| 安全审计信号 | `audit_signals.py` 纯函数 | Go 重写为审计模块（可选增强） | 中 |
-| 规则开关/自定义词 | `config.json` | 放 `model/setting.go` 系统设置 + 前端管理页 | 中 |
-
----
-
-## 三、核心原理
+## 二、核心原理
 
 ```
-你的输入: 排查数据库 mysql://root:Pass123@192.168.1.50:3306  联系人李四 13800138000
-  ↓ NovaVeil 本地脱敏（handler.go:88 插入点）
-上游收到: 排查数据库 mysql://root:{{REDACTED_CONNECTION_PASSWORD_zkpmqx}}@192.168.1.50:3306  联系人{{REDACTED_CUSTOM_SENSITIVE_TEXT_fnqtsw}} {{REDACTED_PHONE_NUMBER_bcdfgh}}
+你的输入: 排查数据库 mysql://root:Pass123@192.168.1.50:3306  联系人李四
+  ↓ NovaVeil 本地脱敏（requestMask 插入点，handler.go）
+上游收到: 排查数据库 mysql://root:{{REDACTED_CONNECTION_PASSWORD_zkpmqx}}@192.168.1.50:3306  联系人 {{REDACTED_CUSTOM_SENSITIVE_TEXT_fnqtsw}}
   ↓ 模型推理
 上游回答: 建议 {{REDACTED_CUSTOM_SENSITIVE_TEXT_fnqtsw}} 核对 mysql://root:{{REDACTED_CONNECTION_PASSWORD_zkpmqx}}@192.168.1.50:3306 的连通性
-  ↓ NovaVeil 本地还原（handler.go:552 / 713 插入点）
+  ↓ NovaVeil 本地还原（restoreNonStream / restoreStreamEvent）
 你看到:  建议 李四 核对 mysql://root:Pass123@192.168.1.50:3306 的连通性
 ```
 
----
-
-## 四、实施阶段与工作量
-
-> 注：本节为历史规划快照（已过实施期），P1-P6 阶段与工作量为当时规划，量化工作量已失效；当前实施状态见本节下方与其余章节，因果见 agent note。
-
-| 阶段 | 内容 | 量级 | 依赖 |
-|---|---|---|---|
-| **P1** | Go 版规则引擎 + 占位符生成（译 12 类正则） | 中 | 无 |
-| **P2** | 请求脱敏注入 + 非流式还原（2 处插入点） | 小 | P1 |
-| **P3** | 流式 SSE 增量还原（跨 chunk 缓冲拼接） | **大** | P1 |
-| **P4** | 会话级映射表 + 多轮一致性 | 中 | P1 |
-| **P5** | 配置持久化 + 前端管理 UI 与日志命中明细已有；审计增强待实施 | 中 | P1-P4 |
-| **P6** | 已有单测源码；流式冒烟、回归结果待后续实际验收 | 待验收 | P1-P5 |
-
-以上为原阶段拆分，不再作为剩余工期估算。P1-P4 已有实现；流式工具参数已按 tool-call 槽位独立通道跨 chunk 缓冲还原（`mask_integration.go:restoreToolCallArgs`）。
-
-### 后续顺序与验收清单
-
-1. **先固化规则与安全边界**：保留当前 MAC/USCC 改动，按 [02](02-规则引擎设计.md) 对齐 12 类规则；日志命中明细下发命中原文片段（非整份请求体），可见性边界与日志详情/错误日志原有管理员可见性一致，详见 [07](07-日志详情命中明细.md)。
-2. **实时日志最小闭环已接通**：`Apply` → 请求脱敏封装 → `RequestState`/自定义序列化/快照 → `TraceSheet`，已补齐数量和字节上限、缺省兼容及状态发布。
-3. **持久化与协议边界已接通**：错误日志命中明细已覆盖入队清洗、建列升级、配额与清理；流式工具参数跨事件还原已实现（按 tool-call 槽位独立通道缓冲）。
-
-以下为后续验收项，命中明细相关项已实施，其余待实际运行验收：
-
-- [ ] 12 类规则及元信息一致、默认全关；MAC 格式/边界、USCC 独立权威样本与非法校验位验证，不仅依赖同一校验函数生成的样本。
-- [ ] 全局/分组关闭与未命中无脱敏标记；两级开启、内置规则全关时自定义词仍生效；配置缺失与损坏 JSON 的现有回退语义分别覆盖。
-- [ ] 请求脱敏、非流式与三类 SSE 文本还原、会话复用/TTL、异常拒绝路径回归；工具参数跨事件还原回归。
-- [x] 日志摘要与本请求占位符一致、不夹带历史会话命中；实时发布和重连快照一致；命中原文以片段下发，条数/字节上限生效（128 条 / label 32B / original 256B / placeholder 64B / 总 32KB），超限置截断标记，截断不影响实际替换。
-- [x] 错误日志明细：旧库升级（AutoMigrate）、NULL/空串/坏 JSON 由 `normalizeMaskMatches` 归一、摘要截断、每类完整请求体配额、保留/删除策略均已实现。
+请求侧占位符与响应侧占位符后缀不同是正常的：会话映射表以 `apiKeyID + ":" + sessionKey` 隔离，同一会话内同一原文复用同一占位符。
 
 ---
 
-## 五、关键工程约束（移植自 maskit，须单测守死）
+## 三、关键工程约束（须单测守死）
 
 1. **100% 本地运算零遥测**：脱敏与还原全部在本地进程内，严禁任何用户追踪/云端日志。
-2. **Fail-Closed 严格熔断**：脱敏管线未捕获异常或请求体超限时，立即回退阻断，**绝不放行未脱敏明文出网**。
+2. **Fail-Closed 严格熔断**：配置读取或引擎异常时拒绝请求并截断流，**绝不放行未脱敏明文出网**。
 3. **占位符规范 `{{REDACTED_<类型>_<6位辅音>}}`**：明确标记本地脱敏及被替换内容；后缀使用 6 位纯辅音随机串，多轮会话复用同一占位符。
 4. **流式中途无事件返回空**：严禁返回空字节导致 chunked 语法提前断连。
-5. **凭据安全红线（2026-09-17 决策翻转后的边界）**：凭据类命中与普通命中一致，命中原文片段现随命中明细下发（label+original+placeholder），受最多 128 条 / label 32 字符 / original 256 字符 / placeholder 64 字符 / 总 32KB 上限约束，超限置 `mask_matches_truncated` 截断标记；错误日志落库存 label+original+placeholder（不 redact 原文）。如需 preview + sha256，须另行评估预览泄露与低熵原文可枚举的风险。
-6. **安全拷贝兼容**：脱敏生成新切片，不原地改写 `raw.Body`，契合 `handler.go:88` 现有 `string(raw.Body)` 安全拷贝模式（原 `unsafe.String` 零拷贝已在安全审计 C-1 中改为安全拷贝）。
+5. **命中原文有界下发**：命中明细以 `label + original + placeholder` 随日志详情与错误日志下发，受 128 条 / label 32 字符 / original 256 字符 / placeholder 64 字符 / 总 32KB 上限约束，超限置 `mask_matches_truncated` 截断标记；不 redact 原文（见 [07](07-日志详情命中明细.md)）。
+6. **安全拷贝**：脱敏生成新切片，不原地改写 `raw.Body`。
 
 ---
 
-## 六、目录规划
+## 四、代码位置
 
 ```
-internal/relay/mask/          # 脱敏核心包（已实现）
-  ├── rules.go                # 12 类正则规则定义（译自 maskit transparent.py:52）
-  ├── placeholder.go          # 占位符生成（6 位辅音串）+ 映射表
-  ├── engine.go               # 脱敏引擎：扫描请求体 → 替换占位符
-  ├── restore.go              # 还原引擎：占位符 → 原文（非流式）
-  ├── stream_restore.go       # 流式增量还原：跨 chunk 缓冲拼接（最难）
-  ├── session.go              # 会话级映射表 + 滑动窗口复用
-  └── *_test.go               # 单测
-internal/model/mask_setting.go  # 脱敏配置模型（规则开关/自定义词）— 已实现
-internal/op/mask.go             # 脱敏配置读写 op — 已实现
-internal/server/handlers/mask.go # 脱敏配置管理 API — 已实现
-web-next/src/pages/Mask.tsx     # 前端脱敏管理页 — 已实现
+internal/relay/mask/              # 脱敏核心包
+  ├── rules.go                    # 内置 12 类正则规则 + 校验函数
+  ├── rules_crypto.go             # 扩展：加密钱包私钥/助记词 11 条
+  ├── rules_personal.go           # 扩展：SSN/IBAN/公网 IP/护照号 4 条
+  ├── placeholder.go              # 占位符生成（6 位辅音串）+ 映射表
+  ├── engine.go                   # 脱敏引擎：扫描请求体 → 替换占位符
+  ├── restore.go                  # 还原引擎：占位符 → 原文（非流式）
+  ├── stream_restore.go           # 流式增量还原：跨 chunk 缓冲拼接
+  ├── session.go                  # 会话级映射表 + 滑动窗口复用
+  └── *_test.go                   # 单测
+internal/relay/mask_integration.go # 与转发循环的耦合点
+internal/model/mask_setting.go     # 脱敏配置模型
+internal/op/mask.go                # 脱敏配置读写
+internal/server/handlers/mask.go   # 脱敏配置管理 API
+web-next/src/pages/Mask.tsx        # 前端脱敏管理页
 ```
 
 ---
 
-## 七、风险与待决策
-
-> 注：本节为风险与决策记录。「规则默认开关」已锁定（默认全关，见第八节）；「脱敏作用范围」「流式协议差异」「性能影响」「与现有日志 redact 关系」仍为开放评估项。量化结论见 agent note。
-
-| 项 | 说明 | 倾向 |
-|---|---|---|
-| 规则默认开关 | maskit 默认开 7 类核心、关 12 类高误报。NovaVeil 面向网关多用户，误报影响更大 | **已锁定：默认全关**（见第八节保证），管理员按需开 |
-| 脱敏作用范围 | 已有全局总开关 + 分组开关 | 两级均开时执行内置规则/自定义词；无独立渠道开关 |
-| 流式协议差异 | 已有 OpenAI Chat/Responses、Anthropic 文本路径 | 工具参数按 OpenAI Chat 槽位独立通道跨 chunk 缓冲还原 |
-| 性能影响 | 当前对整个请求体字符串扫描，不是字段级筛选 | 特征预检减少无效扫描；实际耗时/内存需后续测量 |
-| 与现有日志 redact 关系 | `op/error_log.go:350` 已有日志字段脱敏 | 互补：日志 redact 管记录，请求脱敏管出网 |
-
----
-
-## 八、默认关闭保证（硬约束）
+## 五、默认关闭保证（硬约束）
 
 本功能出厂状态恒为**全关**，且此为不可退化的硬约束，非可配置倾向：
 
-1. **全局开关**：`MaskConfig.Enabled` 默认 `false`。`MaskConfigGet` 使用 `SettingGetString(SettingKeyMaskConfig)` 读取 JSON；**setting 行不存在即视为关，无需初始化写入任何默认行**。当前损坏 JSON 也回退全关且不返回错误；这与引擎异常 fail-closed 不同，应单独评估并验收。
-2. **分组开关**：`GroupRelayConfig.MaskEnabled` 为 `bool` 零值 `false`。旧分组持久化 JSON 反序列化自动得到关，**无需数据迁移**。
-3. **单规则开关**：`BuiltinRuleSwitch` 出厂恒为全 `false`，不提供任何默认开启项（区别于 maskit 默认开 7 类）。
-4. **短路语义**：全局或分组关闭时不进入引擎；单条内置规则关闭只跳过该规则，两级总开关开启时自定义词仍可生效。关闭路径仍先读取/解析配置，不能宣称仅一次 bool 判断或零开销。启用但零命中（引擎未产生任何命中明细）时原样返回请求体原始字节 + nil 映射，不展示“已脱敏”标记、不接还原器；「是否脱敏」以命中明细为准而非字节是否变化——JSON 请求体即使零命中也会被 `mapJSONStringValues` 重序列化（去空格、HTML 转义）改变字节，故不能按字节相等判定，零命中时须逐字节透传。
-5. **热生效**：开关走 `settingCache`，管理台改写即刷新，**无需重启**。
-6. **部署期熔断（可选）**：若需保证某些部署根本不允许开启脱敏，可加一个 env/配置文件级 kill switch，优先级高于管理台设置。（待评估）
+1. **全局开关**：`MaskConfig.Enabled` 默认 `false`。`MaskConfigGet` 读取 `SettingKeyMaskConfig`；setting 行不存在即视为关，无需初始化写入任何默认行；JSON 损坏按失败处理，拒绝中转而不是静默关闭脱敏。
+2. **分组开关**：`GroupRelayConfig.MaskEnabled` 为 `bool` 零值 `false`，旧分组持久化 JSON 反序列化自动得到关，无需数据迁移。
+3. **单规则开关**：`BuiltinRuleMeta` 中全部规则 `default_enabled` 恒为 `false`，不提供任何默认开启项（区别于 maskit 默认开 7 类）。
+4. **短路语义**：全局或分组关闭时不进入引擎；单条内置规则关闭只跳过该规则，两级总开关开启时自定义词仍可生效。关闭路径仍先读取/解析配置。启用但零命中时原样返回请求体原始字节与 nil 映射，不接还原器；「是否脱敏」以命中明细为准，而非字节是否变化。
+5. **热生效**：开关走 `settingCache`，管理台改写即刷新，无需重启。
 
----
-
-详细设计见同目录 `01` ~ `04` 文档。
+详细设计见本目录 `01` ~ `04`、`07` 文档。

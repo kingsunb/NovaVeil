@@ -63,8 +63,8 @@ func TestMaskFailureFinalizesBodyAndReleasesBudget(t *testing.T) {
 	if state.Status != StatusFailed {
 		t.Fatalf("脱敏失败应以失败定稿, 实际 %s", state.Status)
 	}
-	if n := len(RequestBody(expectedID)); n > maxBodyPreview {
-		t.Fatalf("失败定稿后请求体应截断, 实际 %d 字节", n)
+	if got := RequestBody(expectedID); got != "" {
+		t.Fatalf("脱敏前失败不应提供请求体, 实际 %d 字节", len(got))
 	}
 }
 
@@ -113,7 +113,7 @@ func TestPanicFinalizesBodyAndReleasesBudget(t *testing.T) {
 	if state.Status != StatusFailed {
 		t.Fatalf("panic 路径应以失败定稿, 实际 %s", state.Status)
 	}
-	if n := len(RequestBody(expectedID)); n > maxBodyPreview {
-		t.Fatalf("panic 定稿后请求体应截断, 实际 %d 字节", n)
+	if got := RequestBody(expectedID); got != "" {
+		t.Fatalf("脱敏前 panic 不应提供请求体, 实际 %d 字节", len(got))
 	}
 }

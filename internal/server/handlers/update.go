@@ -59,20 +59,15 @@ func getNowVersion(c *gin.Context) {
 	forever := rangeKey == "forever"
 	since := op.UsageWindowSince(rangeKey) // forever 时为零值, 表示全量
 
-	// total_requests + Token 用量共用一次 usage_buckets 聚合:
-	//   - forever: total_requests 用进程累计全量(relay.TotalRequestCount), token 用 UsageTotals 全表聚合;
-	//   - 非 forever: 二者均取自 UsageKPIsByRange 的窗口聚合, total_requests 用 request_count 合计
-	//     (仅计有用量上报的请求, 是窗口内请求数的近似)。
+	// Token 与窗口内请求数复用详细指标聚合, 避免重复扫描 usage_buckets。
+	// forever 的请求数沿用进程累计口径; 其它窗口只计有用量上报的请求, 是近似值。
+	detail, detailErr := op.UsageDetailByRange(ctx, rangeKey)
+	kpiInput, kpiOutput := detail.InputTokens, detail.OutputTokens
 	var totalRequests uint64
-	var kpiInput, kpiOutput int64
-	var kpiErr error
 	if forever {
 		totalRequests = relay.TotalRequestCount()
-		kpiInput, kpiOutput, kpiErr = op.UsageTotals(ctx)
 	} else {
-		var reqCnt int64
-		kpiInput, kpiOutput, reqCnt, kpiErr = op.UsageKPIsByRange(ctx, rangeKey)
-		totalRequests = uint64(reqCnt)
+		totalRequests = uint64(detail.RequestCount)
 	}
 
 	// client_ip_count: forever 用内存缓存去重数(含本进程未刷增量, 与历史行为一致);
@@ -96,11 +91,10 @@ func getNowVersion(c *gin.Context) {
 	}
 
 	tokensByModel, byModelErr := op.UsageTotalsByModelRange(ctx, rangeKey)
-	detail, detailErr := op.UsageDetailByRange(ctx, rangeKey)
 	// 任一指标失败都不能展示为零。
-	statsAvailable := kpiErr == nil && clientIPErr == nil && errorCountErr == nil && byModelErr == nil && detailErr == nil
+	statsAvailable := clientIPErr == nil && errorCountErr == nil && byModelErr == nil && detailErr == nil
 	if !statsAvailable {
-		log.Warnf("usage stats unavailable: kpi=%v client_ips=%v errors=%v byModel=%v detail=%v", kpiErr, clientIPErr, errorCountErr, byModelErr, detailErr)
+		log.Warnf("usage stats unavailable: client_ips=%v errors=%v byModel=%v detail=%v", clientIPErr, errorCountErr, byModelErr, detailErr)
 	}
 	resp.Success(c, gin.H{
 		"version":             conf.Version,

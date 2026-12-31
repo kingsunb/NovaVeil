@@ -7,6 +7,7 @@ export const zhCN = {
   channelEditor: {
     unchanged: "渠道配置未修改",
     noModels: "上游未返回任何模型",
+    fetchHint: "按当前表单拉取。上游地址、类型和代理未改动时，可复用已存凭据。",
     fetchFailed: (mode: "manual" | "auto", reason: string) =>
       `${mode === "auto" ? "自动" : ""}拉取模型失败，${reason}`,
     draftChanged: (mode: "manual" | "auto") =>
@@ -90,7 +91,7 @@ export const zhCN = {
     concurrencyHint: (max: number) => `1-${max}；同一时刻在途的体检请求数`,
     run: "开始体检",
     running: "后台体检中…",
-    bulkTest: "一键测试台账",
+    bulkTest: "一键测试今日未测试",
     bulkRunning: (done: number, total: number) => `一键测试中 ${done}/${total}`,
     probeCancelled: "体检超时，未完成的账号已取消",
     runDone: (healthy: number, rejected: number, failed: number) =>
@@ -143,6 +144,7 @@ export const zhCN = {
     deleteDone: (count: number) => `已删除 ${count} 个账号`,
     deleteFailed: "删除失败",
     emptyLedger: "台账为空：先在上面生成或粘贴账号并体检",
+    emptyUntested: "今日没有未测试的账号",
     ledgerLoading: "台账加载中…",
     autoProbeTitle: "自动体检",
     autoProbeDescription: "开启后每 24 小时只对当前所选渠道的到期账号并发体检一轮：健康入池复用，被拒冷却 24 小时。",
